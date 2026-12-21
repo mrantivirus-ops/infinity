@@ -1,12 +1,11 @@
-
 # IC23
 # THE EXTREME C++23 PERFORMANCE, PORTABILITY, AND ENGINEERING STANDARD
 
-**Edition:** 3.0  
+**Edition:** 4.0  
 **Classification:** Mandatory, Universal Engineering Specification  
 **Language:** ISO C++23  
-**Primary objective:** Maximum achievable performance with minimum computational overhead.  
-**Secondary objectives:** Portability, hardware adaptability, memory safety, numerical correctness, scalability, and reproducibility.  
+**Primary objective:** Maximum formally verified performance with minimum computational overhead.  
+**Secondary objectives:** Unbounded formal verification, complete failure-condition accounting, portability, hardware adaptability, memory safety, numerical correctness, scalability, and reproducibility.  
 **Enforcement:** Mandatory for every production component.
 
 ---
@@ -1438,11 +1437,318 @@ Complexity must provide measurable or necessary engineering value.
 
 The same engineering standard applies everywhere.
 
+
+---
+
+# PART XX: UNIVERSAL FORMAL VERIFICATION
+
+# 20. FORMAL CORRECTNESS, UNBOUNDED PROOF, AND FAILURE COMPLETENESS
+
+Formal verification is a mandatory release condition for every production artifact. Testing, code review, static analysis, sanitizers, fuzzing, benchmarks, and operational monitoring remain REQUIRED, but none of them substitutes for a proof obligation.
+
+The requirement applies to every production and production-supporting artifact, regardless of size, complexity, visibility, or perceived importance. This includes application code, libraries, headers, templates and every relevant template instantiation, generated code, build scripts, compiler and linker configuration, deployment code, runtime components, device kernels, assembly, test infrastructure that can affect release decisions, and third-party code that executes within the product's trust boundary.
+
+A component is not formally verified merely because its algorithm has a proof. The proof must establish that the implemented artifact satisfies its specification under an explicit model of the compiler, toolchain, runtime, operating system, hardware, dependencies, and environment on which the claim depends.
+
+## 20.1 Absolute verification requirements
+
+The following are REQUIRED:
+
+1. Every production component must have a formal specification before implementation is certified.
+2. Every externally callable function, public interface, state transition, and externally observable behavior must have a formal contract.
+3. Every internal function and code path must be covered by a refinement or compositional proof that connects it to the component contract.
+4. Every state invariant, ownership rule, lifetime condition, synchronization rule, numerical condition, and resource constraint must be stated formally and proved.
+5. Every possible result category and failure transition within the declared system model must be specified and accounted for.
+6. Every compiler transformation and build stage must be covered by a verified toolchain, a verified translation, or independently checked translation validation for the produced artifact.
+7. Every proof must be reproducible from pinned source, specifications, dependencies, tool versions, proof scripts, and build inputs.
+8. A missing, incomplete, stale, inconclusive, or uncheckable proof is a verification failure. It blocks release.
+
+No component is exempt because it is small, simple, generated, temporary, performance-critical, difficult to specify, or written by a trusted developer.
+
+## 20.2 Meaning of unbounded verification
+
+**UNBOUNDED VERIFICATION IS REQUIRED.** A proof must cover every admissible input, every admissible initial state, every execution length, and every behavior permitted by the declared concurrency and environment model. It must not rely on an arbitrary finite test limit, maximum loop count, bounded input sample, fixed number of threads, or enumerated subset of execution traces unless that bound is itself an explicit requirement of the system and is enforced at the relevant boundary.
+
+Unbounded verification does not mean enumerating infinitely many executions. It means proving a general mathematical statement that covers them. Acceptable techniques include induction, invariant proofs, ranking functions, coinduction, refinement, parametric proofs, sound abstraction, and compositional reasoning.
+
+The following are BANNED as substitutes for an unbounded proof:
+
+- Testing only a finite set of inputs or execution traces.
+- Bounded model checking without a proof that the bound is complete for the property.
+- Exhaustive testing over an arbitrarily selected finite range.
+- Assuming a loop, queue, input, collection, or execution trace has a maximum size that the specification does not enforce.
+- Treating a successful benchmark, fuzz run, sanitizer run, or static-analysis run as a correctness proof.
+- Treating a solver timeout, `unknown` result, incomplete search, or unverified solver output as success.
+- Treating an observed absence of failure as proof that failure is impossible.
+
+For every loop or recursive definition, prove the invariant for all iterations. Where termination is required, also prove a well-founded termination argument for all admissible inputs. Where an operation is intentionally nonterminating, such as a service loop, prove the required safety properties for every finite execution prefix and state the exact liveness and fairness assumptions under which individual requests must progress. Unspecified divergence is a failure.
+
+A resource bound may depend on input size and runtime configuration. It must be a proved function or invariant, not an arbitrary constant introduced to make verification easier. If the system has a hard resource budget, the budget must be specified, validated, and enforced.
+
+## 20.3 Mandatory verification toolchain
+
+The formal verification toolchain consists of Lean 4, HOL4, and Z3. Their responsibilities are distinct; they are not interchangeable proof badges.
+
+### 20.3.1 Lean 4 — normative specification and proof layer
+
+Lean 4 is the primary formal specification and proof environment. Each production component must have Lean definitions for its relevant abstract state, input domain, output domain, transition relation, invariants, contracts, and failure outcomes.
+
+Lean proofs must establish, as applicable:
+
+- Preconditions and postconditions.
+- Functional correctness and refinement to the specification.
+- State and data-structure invariants.
+- Memory ownership, object lifetime, bounds, and aliasing properties represented by the chosen formal memory model.
+- Arithmetic safety and numerical properties.
+- Error propagation and failure-state correctness.
+- Termination, or the explicitly permitted divergence contract.
+- Resource bounds and absence of unbounded growth under the declared assumptions.
+- Concurrency safety and permitted observable behaviors.
+- Security properties and enforcement of trust boundaries.
+
+Proofs must be checked by the standard Lean kernel. `sorry`, `admit`, unapproved axioms, unchecked external oracles, and untrusted kernel modifications are BANNED in certification artifacts. The axiom dependencies of every certified theorem must be audited against an explicit project-approved foundation. Any use of classical principles or other foundational assumptions must be visible in the proof dependency record.
+
+### 20.3.2 HOL4 — independent formal assurance
+
+HOL4 must provide an independently checked formalization for each component's externally observable contract and for all designated high-assurance properties. This includes, at minimum, safety-critical invariants, security boundaries, arithmetic and representation invariants, concurrent state transitions, and the correctness claims on which the component's certification depends.
+
+The HOL4 model must be independently reviewable and semantically related to the Lean specification through a proved correspondence. Merely translating Lean proof output into HOL4, importing the same unverified result, or duplicating a theorem name without establishing semantic correspondence is NOT independent verification.
+
+HOL4 theorems must be derived through the approved HOL4 logical kernel. The axiom base, definitional extensions, imported theories, and any oracle dependencies must be recorded and audited. Unapproved axioms or external oracles are BANNED for certification.
+
+### 20.3.3 Z3 — automated verification-condition discharge
+
+Z3 must be used to discharge applicable verification conditions, including suitable integer and bit-vector arithmetic, array and map properties, bounds, path conditions, and constraint obligations.
+
+Every Z3 query must be generated from a traceable formal obligation. The record must include the exact query, logic, solver version, options, assumptions, and result. A `sat` result is a counterexample or unresolved obligation unless the obligation explicitly asks for satisfiability. An `unknown`, timeout, interruption, unsupported theory, or resource-limit result is a FAILURE, never a pass.
+
+An `unsat` result is accepted as proof only when its proof object or certificate is independently checked by an approved checker, or when the result is reconstructed as a theorem in Lean or HOL4. A plain solver response is not a trusted proof. Solver assumptions must match the formal specification exactly; silently omitted assumptions or mismatched integer, bit-vector, overflow, or floating-point semantics invalidate the result.
+
+### 20.3.4 Required combination
+
+Lean 4 is the normative specification and proof record. HOL4 provides independent assurance for the component contract and designated critical properties. Z3 discharges applicable automated obligations, with proof evidence checked independently.
+
+For every component, the verification report must identify which obligations were handled by each system and why any obligation is not suitable for Z3 or independent HOL4 formalization. A tool's inability to express or solve an obligation does not waive that obligation. The obligation must be proved by another approved method or recorded as an unresolved verification failure.
+
+Exact versions of Lean, mathlib and other Lean dependencies, HOL4, Z3, certificate checkers, proof libraries, and all supporting tools must be pinned. Tool upgrades require complete proof regeneration and validation.
+
+## 20.4 Source-to-executable refinement
+
+A proof of source-level intent is insufficient unless it is connected to the executable artifact. Every release must establish the following chain, with each arrow covered by a verified theorem or independently checked validation result:
+
+\[
+\text{Requirements}
+\Rightarrow \text{Formal Specification}
+\Rightarrow \text{Source Semantics}
+\Rightarrow \text{Compiled Object Code}
+\Rightarrow \text{Linked Executable}
+\Rightarrow \text{Execution Model}
+\]
+
+The chain must account for:
+
+- Parsing, preprocessing, macro expansion, module and header handling, and template instantiation.
+- The formal semantics of the C++23 subset and extensions actually used.
+- Compiler optimizations, including link-time optimization and profile-guided optimization.
+- Code generation, assembly, object-file generation, linking, loading, and ABI behavior.
+- Runtime libraries, standard-library implementations, allocators, exception mechanisms, and system-call interfaces.
+- Inline assembly, intrinsics, device code, generated code, and foreign-function interfaces.
+- Target instruction-set semantics and the hardware assumptions required by the proof.
+
+The project must use a formally verified compiler/toolchain or perform sound, independently checked translation validation on the exact produced artifacts. A compiler's reputation, test history, conformance score, or successful build is not a proof of semantic preservation.
+
+Where the behavior of an operating system, device, firmware, hardware component, or external service is outside the proof boundary, it must be represented by a precise interface model and explicit assumptions. The component must prove that it remains correct when those assumptions hold, and must detect and handle violations where detection is possible. Unstated environmental assumptions are BANNED.
+
+Every release binary must be cryptographically identified and bound to its proof record. A proof for a different source revision, compiler configuration, dependency set, target, or binary does not certify the release.
+
+## 20.5 Complete contracts and failure-condition accounting
+
+Every component must define its normal behavior and its complete failure behavior relative to the declared system model. Failure conditions must not be left to comments, convention, exception accidents, or undocumented runtime behavior.
+
+At minimum, each component must analyze and formally account for the following failure classes where applicable:
+
+| Failure class | Required formal treatment |
+|---|---|
+| Input and protocol | Invalid, malformed, truncated, oversized, out-of-range, unsupported, duplicated, reordered, or adversarial input. |
+| Arithmetic and representation | Overflow, underflow, division by zero, invalid shifts, narrowing, representation mismatch, invalid conversion, NaN, infinity, signed zero, and precision loss. |
+| Memory and lifetime | Allocation failure, exhaustion, invalid access, out-of-bounds access, use-after-free, double destruction, dangling reference or view, invalid alignment, invalid lifetime, aliasing violations, and leaks. |
+| Ownership and resources | Ownership transfer failure, resource acquisition failure, handle exhaustion, descriptor exhaustion, pool exhaustion, quota exhaustion, and resource leaks. |
+| Concurrency | Data races, deadlock, livelock, starvation, priority inversion, cancellation races, lost wakeups, invalid memory ordering, and every permitted interleaving. |
+| Asynchronous execution | Task rejection, queue saturation, cancellation, timeout, partial completion, callback failure, and shutdown during outstanding work. |
+| Exceptions and errors | Every declared error value, exception source, propagation path, translation, recovery path, and boundary behavior. |
+| I/O and persistence | Short reads or writes, partial operations, corruption, permission failure, unavailable devices, interrupted operations, durability failure, and inconsistent persisted state. |
+| Network and distributed execution | Loss, duplication, delay, reordering, partition, peer failure, malformed messages, serialization failure, partial commit, retry, and replay. |
+| Environment and configuration | Missing, malformed, contradictory, stale, unsupported, or changed configuration; missing capabilities; unavailable services; and environmental assumption violations. |
+| Security | Authentication and authorization failure, trust-boundary violations, malformed or hostile data, replay, privilege misuse, information disclosure, and resource-exhaustion attacks within the threat model. |
+| Numerical and nondeterministic behavior | Rounding, unstable results, nondeterministic ordering, random-source failure, floating-point environment changes, and reproducibility violations. |
+| Lifecycle | Initialization failure, partial initialization, shutdown failure, reinitialization, crash recovery, and invalid state transitions. |
+| Build and deployment | Missing or altered inputs, dependency mismatch, stale generated files, incorrect flags, artifact substitution, signature failure, and configuration drift. |
+| Verification infrastructure | Missing proof artifacts, proof-checker failure, solver `unknown`, timeout, certificate rejection, version mismatch, corrupted cache, and stale proof dependencies. |
+
+This table is a minimum taxonomy, not permission to ignore a failure class that does not fit its labels. Each project must extend it to include every failure mode admitted by its requirements, interfaces, threat model, dependencies, and execution environment.
+
+For each failure condition, the formal specification must define:
+
+1. The exact triggering predicate or event.
+2. Whether it is expected, recoverable, fatal, or outside the declared operating envelope.
+3. The observable result and state transition.
+4. Whether state changes are atomic, partial, rolled back, or indeterminate.
+5. Resource ownership and cleanup obligations.
+6. Whether retry is permitted, and its termination and idempotency conditions.
+7. Whether the condition is detectable, and the consequences if it is not detectable.
+8. The proof obligation establishing that the condition cannot violate another invariant or expose an unsafe state.
+
+A failure condition not represented in the model is an unmodeled behavior and therefore a verification failure. “Should never happen” is not a specification. Where a condition is proved unreachable, the proof must be included; otherwise its behavior must be defined and proved.
+
+## 20.6 Failure completeness and closed-world claims
+
+The requirement to define every failure condition is interpreted as **exhaustive coverage of every failure condition admitted by the declared system model**. It is not legitimate to claim universal knowledge of failures outside an unspecified environment.
+
+Each component must therefore have a closure argument showing that:
+
+- All inputs and states are covered by the formal domains or are rejected at a proved boundary.
+- All state transitions are represented by the transition relation.
+- All external calls and environmental interactions are represented by interface contracts.
+- All concurrency behaviors permitted by the memory and scheduling model are covered.
+- All error, exception, cancellation, interruption, and resource-failure outcomes are represented.
+- All assumptions are explicit, justified, and either enforced or monitored.
+- No unmodeled behavior can cross the component boundary without being rejected or treated as a verification failure.
+
+If the project cannot establish this closure argument, it cannot claim failure completeness and the component is NOT CERTIFIED.
+
+## 20.7 Impossibility exception — strict and narrow
+
+The only permitted exception to a particular formal proof obligation is demonstrated impossibility. **Impracticality is not impossibility.** The following are not valid reasons for an exception:
+
+- The proof is large, expensive, or time-consuming.
+- The implementation is legacy code.
+- The required tool is inconvenient or unfamiliar.
+- The proof would delay a release.
+- The code is short, well-tested, or believed to be correct.
+- The property is difficult to express in the current model.
+- A solver times out or returns `unknown`.
+- No one has yet found a proof.
+- The compiler or dependency is proprietary or unavailable for inspection.
+
+An impossibility claim must contain:
+
+1. The exact obligation and the formal assumptions under which it is stated.
+2. A mathematical or technical argument demonstrating that the requested proof cannot be established within those assumptions, such as a relevant undecidability or independence result. Lack of tooling or expertise is insufficient.
+3. Independent review of the impossibility argument.
+4. The smallest possible isolation boundary around the unproved property.
+5. A formal proof of all properties that remain provable at that boundary, including containment, input validation, state invariants, and failure behavior.
+6. A documented residual-risk statement and explicit certification status.
+7. Evidence that no feasible design change, restricted language subset, stronger contract, verified replacement, or decomposition removes the impossibility.
+
+An impossibility exception does not convert an unproved property into a proved property. The affected component must be marked **FORMALLY UNVERIFIED — IMPOSSIBILITY EXCEPTION**, must not be represented as fully certified, and must not be used where the missing proof is a release-critical safety, security, or correctness requirement. If the requirement itself cannot be satisfied, the design must be changed or the release blocked.
+
+The default response to an unproved obligation is failure, not waiver. The burden of proof rests entirely on the party requesting the exception.
+
+## 20.8 Trusted computing base and proof integrity
+
+Every certification must enumerate its trusted computing base (TCB), including proof kernels, certificate checkers, compiler and translation-validation mechanisms, parsers, runtime assumptions, hardware models, and any axioms or external interfaces.
+
+The TCB must be minimized and independently reviewed. Each TCB element must have a stated purpose, version, integrity mechanism, and assurance argument. Any component outside the TCB must be verified against a formal contract; it must not be trusted merely because it is widely used.
+
+The following are BANNED in certification proofs:
+
+- Untracked axioms or assumptions.
+- Unchecked proof or solver oracles.
+- Proof holes, placeholders, or admitted theorems.
+- Stale proof artifacts or artifacts not bound to the release revision.
+- Silent weakening of specifications to fit an implementation.
+- Circular reasoning between implementation and specification.
+- Treating tests, static-analysis output, or tool reputation as proof evidence.
+- Unreviewed changes to the proof kernel, certificate checker, formal semantics, or trusted axioms.
+
+Proof caches may be used only when cache integrity, provenance, dependency identity, and theorem identity are validated. A cache hit alone is not proof validation.
+
+## 20.9 Required proof artifacts and traceability
+
+Every certified component must ship with a machine-checkable verification package containing:
+
+- Unique component and requirement identifiers.
+- Formal preconditions, postconditions, invariants, and transition semantics.
+- Complete input, state, output, and failure domains.
+- Lean 4 source and kernel-checked theorem artifacts.
+- HOL4 source, theorem artifacts, and Lean-to-HOL correspondence evidence.
+- Z3 queries, solver logs, proof certificates, and independent certificate-check results where applicable.
+- Source-to-binary refinement or translation-validation evidence.
+- Explicit environment, platform, compiler, ABI, hardware, and dependency assumptions.
+- A complete proof dependency graph and audited axiom/TCB report.
+- Termination, liveness, resource, numerical, concurrency, and security proofs as applicable.
+- Proof coverage and closure arguments, including all non-applicable tool justifications.
+- Reproducible commands and pinned toolchain manifests.
+- A record of every impossibility exception and its certification impact.
+
+Every source artifact, generated artifact, requirement, contract, theorem, verification condition, and release binary must be traceable in both directions. A changed source file invalidates every dependent proof until the affected proof graph has been regenerated and checked. No unverified code may enter a production binary through generated code, macros, templates, assembly, libraries, plugins, scripts, or build steps.
+
+## 20.10 Verification failure conditions and release gate
+
+The verification process itself is subject to formal release conditions. Certification MUST FAIL when any of the following occurs:
+
+- A production artifact has no formal specification or traceable proof coverage.
+- An input, state, transition, output, or admitted failure condition is unmodeled.
+- An unbounded claim is supported only by finite testing or bounded exploration.
+- A required invariant, refinement, termination, liveness, or resource proof is absent.
+- Lean or HOL4 reports a kernel, elaboration, or theorem-checking failure.
+- A theorem depends on an unapproved axiom, proof hole, or unchecked oracle.
+- Z3 returns `sat` for a required unsatisfiability obligation, `unknown`, timeout, or an unchecked proof result.
+- The independent HOL4 model or correspondence proof is missing where required.
+- Source-to-binary correspondence is not established for the exact release artifact.
+- Tool versions, dependencies, assumptions, or proof inputs differ from the certified manifest.
+- A proof artifact is stale, corrupted, unavailable, or cannot be reproduced and checked.
+- An environment assumption is unstated, unenforced, or violated without a proved safe response.
+- An impossibility exception lacks its required proof, isolation, independent review, or certification label.
+- Any proof failure is suppressed, bypassed, downgraded, or excluded from the release decision.
+
+There are only two permitted outcomes for each obligation: **PROVED** or **NOT PROVED**. “Mostly verified,” “verified by testing,” “assumed correct,” “probably unreachable,” and “verification pending” are not passing states.
+
+A release may be certified only when every mandatory obligation is PROVED and every permitted impossibility exception is explicitly isolated and disclosed under Section 20.7. A component with an unresolved obligation is NOT CERTIFIED. A production build containing a non-certified component is rejected unless the component is removed from the build or the formal requirement is satisfied.
+
+## 20.11 Continuous verification and change control
+
+Formal verification is continuous, not a one-time review. Every code, specification, compiler, dependency, build configuration, target, or environment change must trigger regeneration of all affected verification conditions and proofs.
+
+CI must fail closed. No manual override, emergency label, branch protection bypass, or release-manager approval may transform a failed or missing proof into a successful certification. Emergency deployment, where separately authorized by organizational policy, must remain explicitly uncertified and must never be described as compliant with IC23.
+
+The proof system, verification scripts, failure taxonomy, and release gate are themselves part of the standard's verified engineering system. Changes to them require formal review and proof that they do not weaken the standard.
+
+## 20.12 Non-negotiable formal verification directives
+
+**DIRECTIVE 016: NO UNPROVED PRODUCTION CODE.**
+
+Every production artifact must be covered by machine-checked formal proof or an explicitly isolated impossibility exception.
+
+**DIRECTIVE 017: UNBOUNDED PROOF IS THE DEFAULT.**
+
+All admissible inputs, states, execution lengths, and permitted behaviors must be covered mathematically. Finite testing is supplementary only.
+
+**DIRECTIVE 018: NO UNMODELED FAILURES.**
+
+Every failure admitted by the declared system model must have a formally specified and proved outcome.
+
+**DIRECTIVE 019: NO UNCHECKED PROOF ORACLES.**
+
+Lean and HOL4 kernel checking and independently checked Z3 proof evidence are mandatory. Tool output alone is not proof.
+
+**DIRECTIVE 020: PROVE THE EXECUTABLE, NOT JUST THE IDEA.**
+
+The exact release binary must be connected to the formal specification through a verified compiler or checked translation validation.
+
+**DIRECTIVE 021: IMPOSSIBLE DOES NOT MEAN INCONVENIENT.**
+
+Only a rigorously demonstrated impossibility can invoke Section 20.7. Cost, complexity, schedule, and missing expertise are not exceptions.
+
+**DIRECTIVE 022: UNRESOLVED MEANS REJECTED.**
+
+Any missing, inconclusive, stale, or failed proof blocks certification and production release.
+
 ---
 
 # FINAL ENGINEERING OBJECTIVE
 
-IC23 requires every production implementation to achieve the lowest reasonably attainable computational cost while satisfying its correctness, security, portability, numerical, and resource requirements.
+IC23 requires every production implementation to achieve the lowest reasonably attainable computational cost while satisfying its correctness, security, portability, numerical, and resource requirements. Every production artifact must also satisfy Part XX: its correctness and complete failure behavior must be established by unbounded formal verification, with the exact executable tied to its formal specification.
 
 The software must adapt to the machine rather than assume the machine.
 
@@ -1452,6 +1758,6 @@ It must scale from one processor to large distributed systems where the workload
 
 It must not waste instructions, memory, bandwidth, synchronization, or computational resources without a documented reason.
 
-**The target is maximum verified performance, minimum unnecessary overhead, universal hardware adaptability, and zero tolerance for avoidable engineering defects.**
+**The target is maximum formally verified performance, minimum unnecessary overhead, universal hardware adaptability, exhaustive failure accounting within a declared system model, and zero tolerance for unproved production behavior except a rigorously demonstrated impossibility exception.**
 
-**END OF IC23 — EDITION 3.0**
+**END OF IC23 — EDITION 4.0**
