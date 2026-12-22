@@ -1,0 +1,94 @@
+// LogicalIR: the first canonical, semantically resolved IR.
+// Contract basis: INFINITY Design Document v0.4 §8.1/§29 (stage 1). LogicalIR
+// records the resolved semantic program: every identifier refers to a symbol,
+// every value expression has a semantic TypeId and value category, every
+// implicit conversion is an explicit conversion node, assignment is an
+// operation on a place, evaluation order is recorded, and high-level
+// constructs are preserved for later stages. Invariants: §29.10. LogicalIR
+// contains no target registers, stack offsets, or machine opcodes.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "compiler/diagnostics/diagnostics.hpp"
+#include "compiler/ir/common/ids.hpp"
+#include "compiler/ir/common/type_table.hpp"
+#include "compiler/semantic/semantic.hpp"
+#include "compiler/source/source_manager.hpp"
+
+namespace infinity::ir::logical {
+
+// Node opcodes (§29.4 expression model + statement/module model).
+enum class LOp : std::uint16_t {
+    // Module and declarations
+    Module, Function, Param,
+    // Statements
+    VarDecl, GlobalDecl, Assign, ExprStmt, If, While, For,
+    Block, Return, Break, Continue,
+    // Places and values
+    LitInt, LitFloat, LitBool, LitNull,
+    SymRead,       // read of a symbol's current value (place -> value)
+    AddrOf,        // address of a symbol place
+    Deref,         // place through pointer value
+    PtrOffset,     // pointer + integer, element-scaled (§4.4)
+    PtrDiff,       // pointer - pointer
+    Conv,          // explicit conversion record node (§29.7)
+    Unary,         // Neg/Not/BitNot on values
+    Binary,        // arithmetic/bitwise/comparison on values
+    LogicalAnd, LogicalOr,  // short-circuit preserved (§3.4)
+    Call,          // resolved call (callee FunctionId)
+    CastAs,         // source-level `as` conversion
+    Index,          // language-level indexing (lowered later)
+};
+
+enum class LValueCategory : std::uint8_t { Value, WritablePlace, ReadOnlyPlace };
+
+struct LNode {
+    LOp op{LOp::Module};
+    ir::TypeId type{ir::TypeId::Invalid};  // semantic type where applicable
+    LValueCategory category{LValueCategory::Value};
+    ir::SymbolId symbol{ir::SymbolId::Invalid};
+    ir::FunctionId function{ir::FunctionId::Invalid};
+    std::int64_t intImm{0};
+    double floatImm{0.0};
+    semantic::ConvKind convKind{semantic::ConvKind::Identity};
+    std::uint8_t operandCount{0};
+    static constexpr std::uint8_t kMaxOperands = 4;
+    ir::NodeId operands[kMaxOperands] = {};
+    source::SourceSpan span{};  // provenance (§27.3.6, §29.4)
+};
+
+struct LogicalModule {
+    std::vector<LNode> nodes;   // NodeId indexes this vector (1-based)
+    ir::NodeId root{ir::NodeId::Invalid};  // Module node
+};
+
+// Builds LogicalIR from an analyzed translation unit. Reports IrLoweringError
+// diagnostics for unresolvable input and returns nullptr in that case.
+[[nodiscard]] std::unique_ptr<LogicalModule> buildLogicalIR(
+    const frontend::TranslationUnit&, const semantic::AnalysisResult&,
+    ir::TypeTable&, const source::SourceManager&, diag::DiagnosticEngine&);
+
+// Deterministic textual dump (§28.6). One node per line with numeric IDs,
+// semantic types, symbol references, and spans.
+[[nodiscard]] std::string dump(const LogicalModule&, const ir::TypeTable&);
+
+// Verifier (§28.5, §29.10). Checks: single Module root; every reference is
+// a valid prior declaration (symbol/function ids resolve); every typed node
+// has a valid TypeId; operands exist and are defined before use in
+// construction order; control nesting is legal (Break/Continue only inside
+// loops); Call argument count matches the resolved function; no machine-level
+// constructs are present. A verifier failure is a compiler defect and is
+// reported with the owning node ID and span.
+struct VerificationResult { bool ok{false}; std::string reason; };
+[[nodiscard]] VerificationResult verify(const LogicalModule&,
+                                        const semantic::AnalysisResult&,
+                                        const ir::TypeTable&);
+
+// Pass-transition verification (§28.5): verifies the output and checks that
+// every function/global in the input has a corresponding node in the output.
+[[nodiscard]] VerificationResult verifyPassTransition(const LogicalModule& input,
+                                                      const LogicalModule& output);
+
+}  // namespace infinity::ir::logical
