@@ -26,4 +26,8 @@
 
 ## Validation run
 | Command / test | Result | Notes |
-|---|---|---n
+|---|---|---|
+
+## Not run / unknown
+
+## Regression risk and residual assumptions

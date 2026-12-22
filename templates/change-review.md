@@ -22,4 +22,18 @@
 
 ## Evidence
 | Check | Command / artifact | Result |
-|---|---|---n
+|---|---|---|
+
+## Performance
+- Baseline and target:
+- Benchmark evidence:
+- Binary identity:
+
+## Formal status
+- Obligations affected:
+- PROVED / NOT PROVED:
+- Exact source and binary identity:
+
+## Unresolved items
+
+## Reviewer / owner approval still required
