@@ -35,11 +35,11 @@ all: $(BIN)/infc $(BIN)/unit_tests
 
 $(BIN)/infc: $(COMPILER_SRC) $(call rwildcard,compiler/,*.hpp)
 	@mkdir -p $(BIN)
-	$(CXX) $(CXXFLAGS) $(COMPILER_SRC) compiler/driver/main.cpp -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(COMPILER_SRC) -o $@ $(LDFLAGS)
 
 $(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC)
 	@mkdir -p $(BIN)
-	$(CXX) $(CXXFLAGS) $(COMPILER_SRC) $(UNIT_SRC) tests/unit/test_main.cpp -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(COMPILER_SRC) $(UNIT_SRC) -o $@ $(LDFLAGS)
 
 test: all
 	$(BIN)/unit_tests
