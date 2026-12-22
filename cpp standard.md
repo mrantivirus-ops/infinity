@@ -1,1021 +1,712 @@
-# IC23
-# THE EXTREME C++23 PERFORMANCE, PORTABILITY, AND ENGINEERING STANDARD
+# IC23-PX
+# THE PERFORMANCE-FIRST C++23 ENGINEERING STANDARD
 
-**Edition:** 4.0  
-**Classification:** Mandatory, Universal Engineering Specification  
-**Language:** ISO C++23  
-**Primary objective:** Maximum formally verified performance with minimum computational overhead.  
-**Secondary objectives:** Unbounded formal verification, complete failure-condition accounting, portability, hardware adaptability, memory safety, numerical correctness, scalability, and reproducibility.  
-**Enforcement:** Mandatory for every production component.
+**Edition:** 5.1  
+**Classification:** Mandatory engineering specification  
+**Language:** ISO C++23, with explicitly declared target-specific extensions where justified  
+**Primary objective:** Minimize execution cost for a declared workload on a declared hardware target.  
+**Secondary objectives:** Correctness, memory safety, numerical integrity, security, bounded resource use, reproducibility, and maintainability.  
+**Execution model:** Ahead-of-time compiled native machine code.  
+**Enforcement:** Mandatory for production components.
 
 ---
 
-# 0. THE FUNDAMENTAL PHILOSOPHY
+# 0. FUNDAMENTAL PHILOSOPHY
 
-IC23 is not a conventional coding style guide.
+IC23-PX is a performance engineering standard, not a collection of stylistic preferences. Its purpose is to produce the fastest correct implementation for a defined workload and target machine.
 
-It is a set of engineering restrictions designed to prevent programmers from introducing unnecessary computational costs, inefficient algorithms, poor memory layouts, unsafe operations, and unoptimized implementations.
+Performance is determined by the executable and its behavior on hardware. Source-code appearance, abstraction count, benchmark anecdotes, and assumptions about compiler behavior are not performance evidence.
 
-The standard applies universally.
+The standard prioritizes:
 
-There are:
-- No performance tiers.
-- No privileged functions.
-- No unimportant production code.
-- No automatic exemptions for small components.
-- No permission to write inefficient code because optimization is supposedly unnecessary.
-- No permission to assume that a compiler will fix poor source code.
-- No permission to assume that faster-looking source code generates faster machine code.
+1. Correct algorithm and computational formulation.
+2. Minimal data movement and optimal data representation.
+3. Short dependency chains and effective instruction-level parallelism.
+4. Effective use of registers, caches, TLBs, and memory bandwidth.
+5. Appropriate SIMD and target instruction-set utilization.
+6. Minimal branch, allocation, synchronization, and dispatch overhead.
+7. Controlled code size, startup cost, and operating-system interaction.
+8. Reproducible measurement and regression prevention.
 
-Every production component must satisfy the same requirements.
+Correctness and security are hard constraints. Undefined behavior, data races, invalid object lifetimes, or security defects are never optimization techniques.
 
-## 0.1 Target hardware
+## 0.1 Define what is being optimized
 
-The standard must accommodate:
+A project MUST declare its primary performance objective. These objectives are not interchangeable:
 
-| Hardware | Required objective |
-|---|---|
-| Extremely low-powered computers | Minimize resource requirements and remain functional. |
-| Older CPUs | Avoid unsupported instructions and unnecessary hardware assumptions. |
-| Modern desktops | Exploit available instruction-level and memory-level performance. |
-| Workstations | Use available parallelism and memory bandwidth effectively. |
-| Servers | Maximize throughput and control resource contention. |
-| Multi-socket systems | Account for NUMA and memory locality. |
-| HPC systems | Support large-scale computation and parallel execution. |
-| Computing clusters | Support distributed workloads and communication-efficient algorithms. |
-| Heterogeneous systems | Use available CPUs, GPUs, and other supported accelerators. |
+| Objective | Primary measurements | Typical concern |
+|---|---|---|
+| Minimum latency | cycles/op, p50, p95, p99, worst-case bound where required | Critical path and jitter |
+| Maximum throughput | operations/s, bytes/s, jobs/s | Parallel efficiency and resource saturation |
+| Real-time behavior | deadline-miss rate, worst-case execution time, jitter | Bounded execution and interference |
+| Startup performance | process start-to-ready, initialization time, page faults | Initialization and loading |
+| Memory efficiency | peak resident memory, bytes/op, bandwidth | Working-set size and locality |
+| Energy efficiency | joules/op, performance/W | Work completed per unit energy |
+| Binary efficiency | executable size, loaded pages, instruction-cache footprint | Deployment and front-end pressure |
 
-The program must not require the most powerful hardware to function.
+A project MAY declare secondary objectives and hard resource limits. It MUST NOT claim to maximize mutually competing objectives without defining their trade-off.
 
-The program must not unnecessarily restrict itself to the weakest hardware when faster capabilities are available.
+## 0.2 Target contract
 
-## 0.2 The universal optimization principle
+Every release configuration MUST identify:
 
-Every implementation must minimize:
+- CPU architecture and minimum instruction-set level.
+- Target microarchitecture or supported microarchitecture family.
+- Operating system and ABI.
+- Compiler, linker, standard library, and their exact versions.
+- Relevant memory, alignment, page-size, and NUMA assumptions.
+- Workload types, representative input sizes, and input distributions.
+- Required latency, throughput, memory, startup, or energy targets.
+- Numerical accuracy and determinism requirements.
+- Whether the binary is target-specific or intended for multiple machines.
 
-1. Algorithmic complexity.
-2. Instruction count.
-3. Dependency-chain length.
-4. Memory traffic.
-5. Unnecessary cache misses.
-6. Branch mispredictions.
-7. Dynamic allocations.
-8. Data copying.
-9. Pointer indirection.
-10. Synchronization overhead.
-11. System-call overhead.
-12. Unnecessary abstraction overhead.
-13. Resource contention.
-14. Communication overhead.
-15. Binary size where it affects deployment or execution.
+There is no meaningful claim of “fastest” without a target and workload.
 
-These are optimization objectives, not excuses to compromise correctness.
-
-## 0.3 Rule classification
+## 0.3 Rule classifications
 
 | Classification | Meaning |
 |---|---|
-| BANNED | Prohibited in production code. |
-| RESTRICTED | Requires explicit technical justification and review. |
-| ALLOWED | Permitted when its documented conditions are satisfied. |
-| REQUIRED | Mandatory. |
-| PREFERRED | Default choice unless evidence supports another approach. |
+| REQUIRED | Mandatory for every applicable production component. |
+| BANNED | Prohibited in the declared production configuration. |
+| RESTRICTED | Requires explicit technical justification and measured evidence. |
+| PREFERRED | Default when it is appropriate for the workload. |
+| OPTIONAL | Permitted but not required. |
 
-No rule may be bypassed through undocumented compiler settings, macros, external scripts, or dependencies.
+A rule may not be bypassed through undocumented flags, macros, generated code, dependencies, or deployment settings.
 
 ---
 
-# PART I: PORTABILITY AND HARDWARE ADAPTATION
+# PART I — EXECUTION MODEL
 
-# 1. UNIVERSAL EXECUTION ARCHITECTURE
+# 1. NATIVE AHEAD-OF-TIME EXECUTION
 
-## 1.1 Portable baseline
+## 1.1 AOT is mandatory
 
-Every application must have a valid portable implementation.
+Production code MUST be compiled ahead of time into native machine code for the declared target.
 
-The portable implementation must:
-- Use standard C++23 facilities.
-- Avoid mandatory architecture-specific instructions.
-- Avoid assumptions about processor vendor.
-- Avoid assumptions about cache size.
-- Avoid assumptions about memory capacity.
-- Avoid assumptions about core count.
-- Avoid assumptions about operating-system scheduling.
-- Avoid assumptions about hardware vector width.
-- Avoid assumptions about endianness.
-- Avoid assumptions about pointer width.
-- Avoid assumptions about alignment beyond documented guarantees.
+The following are BANNED in the production execution path:
 
-The portable implementation establishes the minimum supported execution environment.
+- Just-in-time compilation.
+- Runtime compilation of application code.
+- Runtime machine-code generation.
+- Runtime code specialization or recompilation.
+- Bytecode interpretation for performance-critical application logic.
+- A virtual machine used to execute application logic.
+- Dynamic binary translation.
+- Runtime optimizer or adaptive compiler services.
+- Runtime loading of generated executable code.
+- A network service required to compile, optimize, or specialize the running program.
 
-## 1.2 Runtime hardware detection
+AOT compilation, link-time optimization, profile-guided optimization, post-link optimization, static code generation, and compile-time evaluation are permitted. They occur before the resulting executable is deployed and run.
 
-Hardware-specific optimizations must be selected according to verified capabilities.
+## 1.2 Mandatory offline formal verification; no solver in compilation or execution
 
-Permitted detection mechanisms include:
+For this standard, **SMT** means *Satisfiability Modulo Theories*. SMT solving, Lean 4, HOL4, and the other formal-verification requirements in Part XX remain MANDATORY. Their required responsibilities, proof obligations, independence requirements, evidence, and release-gate status are preserved from Edition 4.0.
 
-- Standard-library facilities where available.
-- Operating-system capability interfaces.
-- Compiler-supported CPU feature detection.
-- Architecture-specific feature detection.
-- Device discovery interfaces.
+The formal-verification toolchain MUST operate as a separate, offline engineering and certification workflow. It MUST NOT be invoked by the compiler or linker, embedded as a compiler phase, required to perform an ordinary C++ compilation, or run as part of application startup or production execution. The build and link process produces the candidate native artifacts; the separate verification workflow consumes the declared source, formal specifications, build manifest, and exact candidate artifacts to establish the required proofs and source-to-executable correspondence.
 
-Hardware detection must never execute an unsupported instruction merely to determine whether that instruction is supported.
+The following are BANNED in the compilation process and in the deployed production execution path:
 
-## 1.3 Runtime dispatch
+- Invoking Z3 or another SMT solver from the compiler, linker, or application.
+- Running Lean 4, HOL4, or another theorem prover as a compiler or linker phase.
+- Requiring a proof assistant or SMT solver to compile an ordinary translation unit or link a binary.
+- Linking a proof assistant or SMT solver into the production executable.
+- Starting a solver, theorem prover, proof checker, or proof-search process from the production application.
+- Runtime generation and solving of verification conditions.
+- Runtime proof search, theorem proving, or constraint solving used to decide ordinary program behavior.
+- Requiring the deployed executable to contact an online or remote proof or solver service.
 
-The implementation may contain multiple implementations of an algorithm.
+The separate formal-verification workflow MUST still complete successfully before a production release can be certified. A missing, incomplete, stale, inconclusive, or failed proof blocks certification under Part XX. Separating formal verification from compilation does not make formal verification optional, reduce its scope, or waive any tool requirement.
 
-For example:
+A compiler MAY perform ordinary compile-time semantic analysis, constant evaluation, type checking, and optimization. These are compiler operations, not the mandatory formal-verification workflow described in Part XX.
 
-```cpp
-enum class ComputeBackend {
-    Portable,
-    ScalarOptimized,
-    Vectorized,
-    Accelerator
-};
-```
+**Terminology note:** CPU simultaneous multithreading is a separate hardware feature and is not what “SMT solver” means in this section. CPU topology and SMT sibling usage are governed by the target and benchmark profile in Part VII.
 
-The selection must be based on:
+## 1.3 No hidden runtime machinery
 
-- Hardware support.
-- Workload size.
-- Memory availability.
-- Execution cost.
-- Required numerical behavior.
-- Available parallelism.
+Production behavior MUST NOT depend on:
 
-The selection mechanism must itself be efficient.
+- Background compilation threads.
+- Adaptive optimization daemons.
+- Runtime profiling that triggers recompilation.
+- Remote configuration that changes generated machine code.
+- An external service that selects or builds executable code.
 
-Repeatedly performing expensive hardware detection inside an inner computational loop is BANNED.
+Ordinary operating-system services, dynamic linking, memory management, I/O, and explicitly declared application services remain permitted when required by the product. Their costs MUST be measured when material.
 
-## 1.4 No hardware assumptions
+## 1.4 Startup and initialization
+
+Startup work MUST be minimized and documented.
+
+- Perform invariant initialization before latency-critical operation where feasible.
+- Avoid unnecessary static initialization and dynamic initialization order dependencies.
+- Avoid repeated capability discovery.
+- Avoid loading unused libraries and large unused data sections.
+- Avoid first-use allocation or one-time compilation in latency-critical paths.
+- Precompute immutable tables at build time when doing so reduces total deployment or execution cost and does not create an excessive binary or cache footprint.
+- Measure cold-start and warm-start behavior separately.
+
+## 1.5 Linking policy
+
+Static linking is PREFERRED when it improves startup predictability, deployment reliability, or hot-path performance without unacceptable binary-size or security-update costs.
+
+Dynamic linking is ALLOWED when its deployment, update, memory-sharing, or binary-size benefits justify its costs. Dynamic symbol lookup, lazy binding, relocation work, and library initialization MUST NOT occur unexpectedly in latency-critical paths.
+
+---
+
+# PART II — TARGET-SPECIFIC COMPILATION
+
+# 2. HARDWARE TARGETING
+
+## 2.1 Performance builds target real hardware
+
+A high-performance release MUST be compiled for a declared architecture and instruction-set level. A lowest-common-denominator binary is not mandatory.
+
+The project SHOULD produce separate target-specific binaries when doing so yields better code than a single general-purpose binary.
+
+Architecture-specific instructions and compiler extensions are ALLOWED when:
+
+- The deployment target guarantees support.
+- The build identifies the required instruction set.
+- The generated binary cannot accidentally execute on an unsupported target.
+- Correctness and numerical behavior are validated.
+- The specialization has a credible performance purpose.
+
+## 2.2 Portable builds are separate products
+
+A portable baseline MAY be provided for compatibility. It MUST NOT impose code-generation restrictions on a target-specific performance build.
+
+The portable implementation MUST NOT be included in a performance binary merely to satisfy a theoretical portability objective when it increases code size, dispatch cost, or maintenance complexity without serving an actual deployment requirement.
+
+## 2.3 Runtime dispatch
+
+Runtime dispatch is RESTRICTED to products that genuinely need one binary to support multiple hardware targets.
+
+When required:
+
+- Detect capabilities once during initialization.
+- Select the implementation once per process, module, or coarse-grained operation.
+- Keep feature detection and dispatch out of inner loops.
+- Avoid indirect calls in hot paths when compile-time specialization or direct selection is possible.
+- Verify that every selected implementation is supported by the executing CPU and operating system.
+
+Separate target-specific binaries are PREFERRED when deployment permits them.
+
+## 2.4 Target configuration is explicit
+
+Build configuration MAY specify the target microarchitecture, ISA extensions, vector width, ABI, alignment guarantees, and operating-system interfaces. These values MUST describe the actual deployment contract.
 
 The following are BANNED:
 
-```cpp
-constexpr std::size_t CPU_CORES = 16;
-constexpr std::size_t CACHE_SIZE = 32 * 1024;
-constexpr std::size_t SIMD_WIDTH = 8;
-```
+- Treating one machine's core count as universal.
+- Treating one cache size or cache-line size as universal.
+- Assuming a specific frequency or turbo state.
+- Assuming all CPUs implement the same vector instruction set.
+- Assuming NUMA topology is identical across deployments.
+- Treating a build-host property as a deployment guarantee without an explicit target contract.
 
-These values must not be treated as universal hardware properties.
+## 2.5 Hardware capability degradation
 
-Configuration constants are allowed when they represent actual application requirements rather than fabricated hardware facts.
+A high-performance target-specific binary may require its declared hardware features. A separate portable build may provide broader compatibility.
 
-## 1.5 Graceful capability degradation
-
-If an optimized implementation is unavailable, the application must use a valid alternative.
-
-Missing SIMD support must not prevent execution.
-
-Missing accelerator support must not prevent execution.
-
-Missing distributed-computing infrastructure must not prevent execution in the supported standalone configuration.
-
-## 1.6 Operating-system portability
-
-Platform-specific code must be isolated behind clearly defined interfaces.
-
-Platform-specific implementations must not leak assumptions into portable application code.
-
-Required supported platform configurations must be declared by the project.
-
-Portability does not mean claiming support for an operating system on which the application has never been built or tested.
+A performance binary MUST fail safely or be rejected by deployment validation when its required CPU features are unavailable. It MUST NOT silently execute unsupported instructions.
 
 ---
 
-# PART II: ABSOLUTE PROHIBITIONS
+# PART III — ALGORITHMS AND COMPUTATIONAL WORK
 
-# 2. UNIVERSAL BANNED PRACTICES
+# 3. ALGORITHMIC OPTIMALITY
 
-The following are prohibited unless a specific rule explicitly authorizes an exception.
+## 3.1 Algorithm selection precedes micro-optimization
 
-## 2.1 Language and syntax
+The first optimization question is whether the program performs the minimum necessary work.
 
-| Practice | Status |
-|---|---|
-| Undefined behavior | BANNED |
-| Unspecified behavior relied upon for correctness | BANNED |
-| Implementation-defined behavior relied upon without a documented platform contract | BANNED |
-| C-style casts | BANNED |
-| `goto` | BANNED |
-| Variable-length arrays | BANNED |
-| Uncontrolled macros | BANNED |
-| Macro-based functions | BANNED |
-| Macro-based generic algorithms | BANNED |
-| `const_cast` | BANNED |
-| Unsafe type punning | BANNED |
-| Unnecessary `volatile` | BANNED |
-| Uncontrolled inline assembly | BANNED |
-| Unnecessary compiler-specific extensions | BANNED |
-| Unjustified forced inlining | BANNED |
-| Unnecessary template complexity | BANNED |
-| Unnecessary template instantiation | BANNED |
-| Hidden control flow | BANNED |
-| Unexplained compiler attributes | BANNED |
-| Compiler-specific assumptions without validation | BANNED |
+Every significant algorithm MUST document:
 
-## 2.2 Memory management
-
-| Practice | Status |
-|---|---|
-| Use-after-free | BANNED |
-| Double free | BANNED |
-| Double destruction | BANNED |
-| Dangling references | BANNED |
-| Dangling views | BANNED |
-| Out-of-bounds access | BANNED |
-| Buffer overflow | BANNED |
-| Uninitialized reads | BANNED |
-| Invalid object lifetime | BANNED |
-| Invalid pointer arithmetic | BANNED |
-| Invalid alignment | BANNED |
-| Unnecessary allocations | BANNED |
-| Unnecessary memory copies | BANNED |
-| Unbounded memory growth | BANNED |
-| Uncontrolled resource ownership | BANNED |
-| Memory leaks | BANNED |
-| Unnecessary pointer chasing | BANNED |
-| Unnecessary temporary buffers | BANNED |
-
-## 2.3 Algorithms
-
-| Practice | Status |
-|---|---|
-| Unnecessarily inferior algorithmic complexity | BANNED |
-| Redundant computation | BANNED |
-| Repeated identical lookups | BANNED when safely avoidable |
-| Repeated unnecessary conversions | BANNED |
-| Unnecessary sorting | BANNED |
-| Repeated sorting of unchanged data | BANNED |
-| Repeated reconstruction of unchanged objects | BANNED |
-| Unnecessary nested iteration | BANNED |
-| Unnecessary intermediate collections | BANNED |
-| Unbounded recursion | BANNED |
-| Unnecessary work inside loops | BANNED |
-| Unjustified algorithmic duplication | BANNED |
-| Unverified algorithmic optimizations | BANNED |
-
-## 2.4 Concurrency
-
-- Data races.
-- Uncontrolled thread creation.
-- Unnecessary locking.
-- Deadlocks.
-- Lock-order ambiguity.
-- Unbounded synchronization waits.
-- Unjustified busy waiting.
-- Incorrect atomic memory ordering.
-- Unsafe shared mutable state.
-- Unnecessary thread migration.
-- Uncontrolled task queues.
-- Unbounded work submission.
-- Unverified lock-free algorithms.
-
-All are BANNED.
-
-## 2.5 Build and engineering
-
-- Unexplained compiler warnings.
-- Suppressed failing tests.
-- Unpinned production dependencies.
-- Unreviewed build flags.
-- Unreproducible release configurations.
-- Unverified performance claims.
-- Unreviewed security exceptions.
-- Undocumented hardware assumptions.
-- Silent performance regressions.
-- Uncontrolled third-party code.
-- Unnecessary runtime dependencies.
-- Hardcoded secrets.
-- Hardcoded environment-specific paths.
-- Hardcoded machine-specific assumptions.
-
-All are BANNED.
-
----
-
-# PART III: C++23 FEATURE AUTHORIZATION
-
-# 3. FEATURE PERMISSION MATRIX
-
-No C++ feature is automatically good merely because it belongs to the language.
-
-Every feature must be used according to its semantics, costs, and requirements.
-
-## 3.1 Core language features
-
-| Feature | Permission | Conditions |
-|---|---|---|
-| Classes and structs | ALLOWED | Clear ownership and layout. |
-| Functions | REQUIRED | Explicit contracts. |
-| Function overloading | ALLOWED | No ambiguous or surprising behavior. |
-| Constructors | ALLOWED | Avoid unnecessary work. |
-| Destructors | ALLOWED | Correct RAII. |
-| Inheritance | RESTRICTED | Justified polymorphic or structural design. |
-| Virtual functions | ALLOWED | Cost and dispatch requirements understood. |
-| Multiple inheritance | RESTRICTED | Avoid unnecessary complexity. |
-| Templates | REQUIRED when appropriate | Constrained and efficient. |
-| Concepts | PREFERRED | Constrain generic interfaces. |
-| Variadic templates | ALLOWED | No unnecessary instantiation. |
-| Fold expressions | ALLOWED | Correct compile-time behavior. |
-| `constexpr` | PREFERRED | Genuine compile-time evaluation. |
-| `consteval` | ALLOWED | Compile-time execution is required. |
-| `constinit` | ALLOWED | Static initialization requirements. |
-| `const` | REQUIRED | Where mutation is unnecessary. |
-| `mutable` | RESTRICTED | Explicitly justified. |
-| `friend` | RESTRICTED | Minimize access privileges. |
-| Lambdas | ALLOWED | Avoid expensive captures. |
-| Generic lambdas | ALLOWED | Appropriate generic use. |
-| Coroutines | RESTRICTED | Allocation and scheduling costs understood. |
-| Modules | ALLOWED | Build and dependency behavior verified. |
-| Namespaces | REQUIRED | Avoid global namespace pollution. |
-| Anonymous namespaces | ALLOWED | Internal linkage. |
-| Exceptions | ALLOWED | Controlled error-boundary policy. |
-| RTTI | ALLOWED | Actual runtime type identification required. |
-| Operator overloading | RESTRICTED | Natural, predictable semantics. |
-| User-defined literals | RESTRICTED | Clear semantic benefit. |
-| Bit-fields | RESTRICTED | Layout and ABI considerations understood. |
-| Unions | RESTRICTED | Object lifetime and active-member rules respected. |
-| Placement construction | RESTRICTED | Correct alignment and lifetime management. |
-| `thread_local` | RESTRICTED | Initialization and per-thread storage costs understood. |
-| `volatile` | RESTRICTED | Hardware or specifically documented interface use only. |
-| Inline assembly | RESTRICTED | Proven requirement and review. |
-| `goto` | BANNED | No production use. |
-
-## 3.2 Standard library features
-
-| Facility | Permission | Conditions |
-|---|---|---|
-| `std::array` | PREFERRED | Fixed-size contiguous storage. |
-| `std::vector` | PREFERRED | Dynamic contiguous storage. |
-| `std::string` | PREFERRED | Owned text. |
-| `std::string_view` | PREFERRED | Valid borrowed text. |
-| `std::span` | PREFERRED | Valid borrowed contiguous memory. |
-| `std::expected` | PREFERRED | Explicit success/error results. |
-| `std::optional` | ALLOWED | Genuine optional values. |
-| `std::variant` | ALLOWED | Explicit alternative types. |
-| `std::tuple` | ALLOWED | Meaningful heterogeneous grouping. |
-| `std::pair` | ALLOWED | Appropriate two-value representation. |
-| `std::unique_ptr` | ALLOWED | Explicit exclusive ownership. |
-| `std::shared_ptr` | RESTRICTED | Genuine shared ownership. |
-| `std::weak_ptr` | RESTRICTED | Genuine observation of shared ownership. |
-| `std::allocator` | ALLOWED | Appropriate allocation. |
-| `std::pmr` | ALLOWED | Measured allocator strategy. |
-| `std::map` | RESTRICTED | Justified ordered node-based lookup. |
-| `std::set` | RESTRICTED | Justified ordered unique storage. |
-| `std::unordered_map` | ALLOWED | Hashing and memory costs understood. |
-| `std::unordered_set` | ALLOWED | Hashing and memory costs understood. |
-| `std::flat_map` | PREFERRED when appropriate | Contiguous ordered storage. |
-| `std::flat_set` | PREFERRED when appropriate | Contiguous ordered storage. |
-| `std::list` | RESTRICTED | Node stability or insertion semantics justify it. |
-| `std::forward_list` | RESTRICTED | Specific storage requirements justify it. |
-| `std::deque` | ALLOWED | Segmented storage is suitable. |
-| `std::vector<bool>` | BANNED | Use explicit bit or byte storage. |
-| `std::bitset` | ALLOWED | Compile-time fixed bit storage. |
-| `std::spanstream` | ALLOWED | Suitable bounded stream operations. |
-| `std::format` | ALLOWED | Appropriate formatting. |
-| `std::print` | ALLOWED | Appropriate output. |
-| `std::regex` | RESTRICTED | Parsing and performance costs evaluated. |
-| `std::function` | RESTRICTED | Type erasure and potential allocation evaluated. |
-| `std::move_only_function` | ALLOWED | Appropriate move-only type erasure. |
-| `std::bind` | RESTRICTED | Prefer explicit lambdas when clearer. |
-| `std::chrono` | PREFERRED | Type-safe time operations. |
-| `std::filesystem` | ALLOWED | Filesystem semantics and overhead understood. |
-| `std::ranges` | ALLOWED | No unnecessary abstraction overhead. |
-| `std::execution` | ALLOWED | Backend behavior and determinism verified. |
-| `std::atomic` | ALLOWED | Correct memory ordering. |
-| `std::mutex` | ALLOWED | Necessary synchronization. |
-| `std::jthread` | PREFERRED | Managed thread lifetime. |
-| `std::future` | RESTRICTED | Scheduling and synchronization costs understood. |
-| `std::async` | RESTRICTED | Execution policy must be understood. |
-| `std::coroutine_handle` | RESTRICTED | Lifetime and ownership explicitly managed. |
-| `std::mdspan` | PREFERRED for suitable multidimensional views | Correct layout and lifetime. |
-| `std::mdarray` | Not standard C++23 | Do not assume availability. |
-
-## 3.3 C++23-specific features
-
-The following C++23 features should be evaluated and used where they provide genuine value:
-
-- `std::expected`
-- `std::print`
-- `std::println`
-- `std::flat_map`
-- `std::flat_multimap`
-- `std::flat_set`
-- `std::flat_multiset`
-- `std::mdspan`
-- `std::move_only_function`
-- `std::byteswap`
-- `std::to_underlying`
-- `std::unreachable`
-- `std::stacktrace`
-- `std::start_lifetime_as`
-- `std::is_scoped_enum`
-- `std::forward_like`
-- `std::invoke_r`
-- `if consteval`
-- Multidimensional subscript operators.
-- Explicit object parameters.
-- Deducing `this`.
-- Static call operators.
-- Static subscript operators.
-- Extended `constexpr` functionality.
-- Relaxed `constexpr` restrictions.
-- `[[assume]]` where supported by the implementation and valid under its contract.
-
-The project must verify actual compiler and standard-library support.
-
-A feature being part of C++23 does not guarantee that every compiler implementation supports it completely.
-
----
-
-# PART IV: NO MAGIC, NO HARDCODING
-
-# 4. CONSTANT AND CONFIGURATION POLICY
-
-## 4.1 Magic numbers
-
-BANNED:
-
-```cpp
-if (count > 128) {
-    // ...
-}
-```
-
-Preferred:
-
-```cpp
-inline constexpr std::size_t MAX_BATCH_SIZE = 128;
-
-if (count > MAX_BATCH_SIZE) {
-    // ...
-}
-```
-
-However, naming a number does not make an arbitrary number legitimate.
-
-Every nontrivial constant must have an identifiable origin.
-
-## 4.2 Permitted constant origins
-
-Constants may originate from:
-
-1. Mathematical definitions.
-2. Application requirements.
-3. Protocol specifications.
-4. File format specifications.
-5. Hardware capability detection.
-6. User configuration.
-7. Deployment configuration.
-8. Measured workload characteristics.
-9. Explicit safety limits.
-10. Standard-defined requirements.
-
-## 4.3 Banned hardcoding
-
-BANNED:
-
-- Machine-specific CPU counts.
-- Machine-specific cache sizes.
-- Fixed SIMD widths presented as universal.
-- Environment-specific file paths.
-- Credentials.
-- Hostnames.
-- Cluster addresses.
-- Deployment-specific configuration.
-- Arbitrary timeout values.
-- Arbitrary retry counts.
-- Arbitrary memory limits.
-- Unexplained buffer sizes.
-- Arbitrary thread counts.
-- Unexplained performance thresholds.
-
-## 4.4 Configuration
-
-Configuration must be explicit and validated.
-
-Configuration values must have:
-- A defined type.
-- A defined unit.
-- A defined range.
-- A defined default where appropriate.
-- A documented source.
-- Defined invalid-value behavior.
-
-## 4.5 Compile-time configuration
-
-`constexpr` configuration is allowed when values are genuinely invariant for the build.
-
-Hardware properties that vary between machines must not be falsely represented as universal compile-time constants.
-
----
-
-# PART V: ALGORITHMIC DOMINANCE
-
-# 5. ALGORITHM REQUIREMENTS
-
-Every significant algorithm must be selected through complexity analysis.
-
-## 5.1 Required complexity documentation
-
-Every significant algorithm must document:
-
-- Best-case time complexity.
-- Average-case time complexity.
-- Worst-case time complexity.
-- Space complexity.
-- Allocation complexity.
-- Input assumptions.
-- Data distribution assumptions.
-- Parallelization characteristics.
-
-## 5.2 Algorithm selection
-
-A theoretically superior algorithm is not automatically faster for every input size.
-
-Selection must account for:
-
-- Actual workload.
-- Input distribution.
-- Constant factors.
-- Cache behavior.
-- Memory bandwidth.
-- Branch prediction.
+- Best-, average-, and worst-case time complexity, where meaningful.
+- Auxiliary space complexity.
 - Allocation behavior.
-- Parallelization overhead.
-- Communication costs.
+- Input size and distribution assumptions.
+- Data-dependent worst cases.
+- Parallelization cost and scalability, where applicable.
+- Numerical or semantic constraints.
 
-The chosen implementation must minimize total execution cost under the declared workload.
+An algorithm with inferior asymptotic complexity MUST NOT be used when a better algorithm is practical for the declared workload and input domain.
 
-## 5.3 Banned algorithmic behavior
+## 3.2 Work elimination
 
-- Repeated linear lookup when a suitable indexed structure is demonstrably superior.
-- Quadratic algorithms where a suitable asymptotically superior alternative exists for the required workload.
-- Sorting unchanged data repeatedly.
-- Recalculating immutable results.
-- Repeatedly allocating temporary collections.
-- Unnecessary nested loops.
-- Unnecessary conversions between representations.
-- Repeatedly processing identical input.
-- Unnecessary intermediate representations.
+The following are BANNED when safely avoidable:
 
-## 5.4 Algorithm alternatives
+- Recomputing invariant expressions.
+- Repeating identical lookups.
+- Revalidating immutable data on every access.
+- Reconstructing unchanged objects.
+- Sorting unchanged data.
+- Performing redundant conversions.
+- Creating intermediate collections that can be eliminated.
+- Repeatedly traversing data when a suitable index or representation is better.
+- Performing work for results that are never observed.
+- Processing more data than the specified result requires.
 
-When multiple algorithms are viable, the implementation must evaluate alternatives using realistic benchmarks.
+Memoization and caching are ALLOWED only when cache lookup, storage, invalidation, memory use, and contention cost less than the work they eliminate.
 
-The fastest implementation is not necessarily the most mathematically complicated one.
+## 3.3 Workload-dependent algorithms
+
+A theoretically superior algorithm is not automatically faster for every input size. Algorithm selection MUST account for real input distributions, fixed costs, cache behavior, branch behavior, memory bandwidth, and parallelization overhead.
+
+A size-based algorithm switch is ALLOWED when:
+
+- The crossover is established by repeatable benchmarks or an adequate cost model.
+- The threshold is derived from actual workload and target data.
+- The dispatch cost is lower than the benefit.
+- Boundary behavior is tested.
+
+## 3.4 Hot-path definition
+
+Every performance-sensitive component MUST identify its hot paths using representative profiling or a justified workload model.
+
+Hot paths MUST be analyzed for:
+
+- Cycles per operation.
+- Instructions per operation.
+- Dependency-chain length.
+- Cache and TLB behavior.
+- Branch behavior.
+- Allocation and memory traffic.
+- Vectorization.
+- Call and dispatch overhead.
+- Contention and synchronization.
+
+Optimization effort SHOULD be prioritized by measured contribution to total runtime, not by source-code size or visual complexity.
 
 ---
 
-# PART VI: MEMORY AND DATA LAYOUT
+# PART IV — MEMORY AND DATA REPRESENTATION
 
-# 6. MEMORY ENGINEERING
+# 4. MEMORY PERFORMANCE
 
-## 6.1 Allocation
+## 4.1 Data layout follows access patterns
 
-Every allocation must be justified.
+Every significant data structure MUST be evaluated against its actual access pattern.
 
-Avoid:
+Candidate layouts include:
 
-- Repeated heap allocation.
-- Unnecessary container growth.
-- Excessive allocator metadata.
-- Unnecessary temporary objects.
-- Excessive fragmentation.
-- Per-element allocations when contiguous storage is appropriate.
-- Allocation in repeated operations when reusable storage is possible.
-
-There is no universal prohibition on dynamic allocation. The prohibition is against avoidable allocation and uncontrolled memory consumption.
-
-## 6.2 Ownership
-
-RAII is REQUIRED.
-
-Prefer exclusive ownership.
-
-Use raw pointers only for non-owning access with explicit lifetime guarantees.
-
-Shared ownership requires a demonstrated ownership requirement.
-
-## 6.3 Data-oriented design
-
-Data structures must be designed around access patterns.
-
-Evaluate:
-
-- Array of Structures.
-- Structure of Arrays.
-- Array of Structures of Arrays.
-- Packed representations.
-- Contiguous storage.
-- Segmented storage.
-- Sparse storage.
+- Array of Structures (AoS).
+- Structure of Arrays (SoA).
+- Array of Structures of Arrays (AoSoA).
+- Packed or bit-oriented representations.
+- Contiguous arrays.
+- Segmented arrays.
+- Sparse representations.
 - Compressed representations.
 
-No representation is universally mandatory.
+The selected layout SHOULD minimize bytes transferred per useful operation, pointer chasing, cache-line waste, TLB pressure, and conversion cost.
 
-## 6.4 Cache optimization
+No layout is universally optimal. The choice must be justified by the operations performed on the data.
 
-Consider:
+## 4.2 Allocation policy
 
-- Spatial locality.
-- Temporal locality.
+Every allocation in a hot path MUST be justified.
+
+PREFERRED:
+
+- Allocate once and reuse storage.
+- Reserve known or defensible capacity.
+- Use contiguous storage for dense iteration.
+- Use object pools or arenas when lifetime patterns justify them.
+- Batch allocations when individual allocation overhead is material.
+- Keep allocation metadata and allocator synchronization out of hot paths.
+
+BANNED when avoidable:
+
+- Per-element heap allocation for dense data.
+- Repeated growth and reallocation in steady-state operation.
+- Temporary heap objects created on every call.
+- Unbounded container growth.
+- Allocation/deallocation churn.
+- Allocator calls while holding unrelated locks.
+
+Custom allocators are RESTRICTED. They require measurements showing improvement over the platform allocator for the real allocation pattern.
+
+## 4.3 Ownership and lifetime
+
+RAII and explicit ownership are REQUIRED.
+
+- Prefer exclusive ownership.
+- Use non-owning pointers, references, spans, and views only with explicit lifetime guarantees.
+- Use shared ownership only when shared lifetime is genuinely required.
+- Avoid reference-count traffic in hot paths when ownership can be statically structured.
+- Avoid hidden allocations and copies in constructors, destructors, conversions, and callbacks.
+- Ensure object layout and destruction behavior are understood for performance-critical types.
+
+Raw pointers are ALLOWED for non-owning access when bounds, lifetime, aliasing, and ownership are clear.
+
+## 4.4 Copies and moves
+
+Unnecessary copies are BANNED. Moves MUST NOT be assumed free: their cost depends on the type and operation.
+
+The implementation SHOULD pass small scalar values directly, borrow large read-only data when lifetime permits, move owned resources when transfer is required, and avoid redundant materialization of views and ranges.
+
+## 4.5 Cache and TLB behavior
+
+Performance-sensitive structures MUST consider:
+
+- Spatial and temporal locality.
 - Cache-line utilization.
-- Memory bandwidth.
-- TLB behavior.
+- Working-set size.
+- Cache capacity and associativity effects.
+- TLB reach and page-walk cost.
+- Page size and page placement.
 - False sharing.
-- Prefetching.
-- NUMA locality.
+- Memory-level parallelism.
+- Hardware prefetch behavior.
 
-Do not introduce manual cache optimizations without evidence.
+Manual cache blocking, alignment, padding, software prefetching, huge pages, and non-temporal access are RESTRICTED to measured cases.
 
-## 6.5 Memory limits
+## 4.6 NUMA
 
-Memory requirements must be measurable.
+NUMA-aware allocation and execution are REQUIRED only on targets where remote memory access materially affects the workload.
 
-The program must expose or otherwise permit measurement of:
+On applicable systems, evaluate first-touch placement, local allocation, thread affinity, data partitioning, cross-node traffic, and work migration. A NUMA optimization MUST NOT be added solely because the deployment machine has multiple sockets.
 
-- Current memory consumption.
-- Peak memory consumption.
-- Allocation frequency.
-- Allocation volume.
-- Major data structure sizes.
+## 4.7 Memory budget
 
-The application must remain within its declared resource constraints.
+Production components MUST define or measure relevant resource behavior:
+
+- Peak resident memory.
+- Steady-state resident memory.
+- Allocation count and allocated bytes.
+- Reallocation count.
+- Per-operation allocation cost.
+- Working-set size for hot data.
+- Major structure sizes.
+
+Resource bounds MUST be enforced where exhaustion could compromise correctness or availability.
 
 ---
 
-# PART VII: SIMD AND MACHINE CODE
+# PART V — INSTRUCTION-LEVEL AND MACHINE-CODE OPTIMIZATION
 
-# 7. INSTRUCTION-LEVEL OPTIMIZATION
+# 5. GENERATED CODE IS THE AUTHORITY
 
-## 7.1 Mandatory optimization investigation
+## 5.1 Machine-code inspection
 
-Relevant computational loops must be evaluated for:
+For every critical hot path, the project MUST be able to inspect the generated assembly or machine code.
 
-- Compiler auto-vectorization.
-- SIMD utilization.
-- Instruction dependencies.
+When performance is material, review:
+
+- Dynamic instruction count.
+- Dependency chains and critical path.
+- Register allocation and spills.
+- Loads, stores, and redundant memory traffic.
+- Branches and predicted/unpredicted control flow.
+- Vector instruction selection and lane utilization.
+- Address-generation overhead.
+- Call, return, and indirect-dispatch overhead.
+- Instruction-cache footprint.
+- Alignment and loop structure.
+
+The compiler's optimization report SHOULD be retained for code expected to vectorize, inline, or undergo a specific transformation.
+
+## 5.2 SIMD
+
+SIMD is PREFERRED when the workload has sufficient data parallelism and the generated implementation is faster.
+
+Target-specific implementations MAY use SSE, AVX, AVX2, AVX-512, NEON, SVE, or other supported ISA extensions.
+
+Requirements:
+
+- The exact required ISA must be part of the target contract.
+- Scalar tails and alignment behavior must be correct where applicable.
+- Vectorization must preserve the declared numerical semantics.
+- Register pressure and memory bandwidth must be considered.
+- Wider vectors must not be assumed faster in every workload.
+- Auto-vectorization failure in an important loop MUST be investigated.
+
+Intrinsics are ALLOWED when they improve control over generated instructions and deliver measured benefit. Inline assembly is RESTRICTED to cases where intrinsics and ordinary C++ cannot express the required operation or code generation.
+
+## 5.3 Instruction-level parallelism
+
+Hot paths SHOULD expose independent work when doing so shortens the critical dependency chain without increasing total cost excessively.
+
+Review:
+
+- Serial dependency chains.
+- Loop-carried dependencies.
+- Accumulator count.
+- Independent loads.
+- Scheduling opportunities.
 - Register pressure.
-- Branch behavior.
-- Memory access efficiency.
-- Loop overhead.
-- Function-call overhead.
+- Latency hiding.
 
-## 7.2 SIMD
+Unrolling and multiple accumulators are ALLOWED when measured. Excessive unrolling, code growth, spills, and instruction-cache pressure are BANNED when they erase the gain.
 
-Portable scalar implementations are REQUIRED.
-
-Optimized implementations may use:
-
-- SSE.
-- AVX.
-- AVX2.
-- AVX-512.
-- ARM NEON.
-- SVE.
-- Other supported architecture-specific instruction sets.
-
-The program must never assume these instruction sets are universally available.
-
-## 7.3 Runtime dispatch
-
-Optimized implementations must be selected only after verifying support.
-
-Dispatch must not add substantial overhead to repeated operations.
-
-## 7.4 Vectorization
-
-Compiler optimization reports must be examined when vectorization is expected to benefit an algorithm.
-
-Unexpected failure to vectorize must be investigated.
-
-## 7.5 Branch optimization
+## 5.4 Branches
 
 Branchless code is not automatically faster.
 
-Branch prediction behavior must be measured.
+Branch structure MUST be evaluated against input predictability, misprediction cost, speculative execution behavior, and code size.
 
-## 7.6 Inline assembly
+Use branchless transformations only when they improve the target workload or are required for another declared property.
 
-Inline assembly is RESTRICTED to cases where compiler intrinsics and ordinary C++ cannot provide the required implementation.
+## 5.5 Inlining and abstraction
 
-## 7.7 Prefetching
+Inlining is a code-generation decision, not a style preference.
 
-Manual prefetching is RESTRICTED.
+- Allow the compiler to make ordinary inlining decisions by default.
+- Force inlining only with evidence from generated code and benchmarks.
+- Avoid forced inlining that increases instruction-cache pressure or register spills.
+- Avoid abstractions that introduce runtime dispatch, allocation, indirection, or copies in hot paths.
+- Prefer zero-overhead abstractions when generated code is equivalent to the direct implementation.
+- Do not duplicate large code bodies solely to remove a call unless the measured result justifies code growth.
 
-It must demonstrate a repeatable performance improvement.
+Virtual dispatch, type erasure, `std::function`, and indirect calls are ALLOWED when appropriate, but RESTRICTED in very hot paths where a direct or statically selected implementation is viable.
 
-## 7.8 Inlining
+## 5.6 Prefetching and alignment
 
-Artificial inlining is RESTRICTED.
+Manual prefetching and special alignment MUST be supported by measurements on the declared target. Incorrect prefetch distance, excessive alignment padding, and cache pollution can make performance worse.
 
-Code size, instruction-cache behavior, register pressure, and call overhead must all be considered.
+The project MUST NOT treat cache-line size or preferred alignment as universal hardware constants.
 
----
+## 5.7 No source-level superstition
 
-# PART VIII: PARALLEL AND DISTRIBUTED COMPUTING
+The following claims are not accepted without generated-code and performance evidence:
 
-# 8. SCALABILITY REQUIREMENTS
-
-The standard must support both standalone and distributed execution.
-
-## 8.1 CPU parallelism
-
-Parallel algorithms must:
-
-- Avoid unnecessary synchronization.
-- Minimize task scheduling overhead.
-- Avoid oversubscription.
-- Account for available processing resources.
-- Avoid excessive task fragmentation.
-- Minimize shared mutable state.
-- Preserve correctness.
-
-## 8.2 Thread pools
-
-Repeated thread creation is BANNED where a suitable managed execution model can eliminate that overhead.
-
-Thread pools must not assume a fixed processor count.
-
-## 8.3 NUMA
-
-Multi-socket deployments must evaluate:
-
-- Local memory allocation.
-- Remote memory access.
-- Thread affinity.
-- Data placement.
-- Work partitioning.
-- Cross-socket communication.
-
-NUMA optimization must be capability-driven.
-
-## 8.4 Distributed memory
-
-Cluster execution must minimize:
-
-- Network transfers.
-- Serialization.
-- Message count.
-- Synchronization barriers.
-- Unnecessary data replication.
-- Communication imbalance.
-
-Distributed computing is not automatically faster than local execution.
-
-The cost of moving data must be included in performance measurements.
-
-## 8.5 MPI
-
-MPI is permitted through an explicitly configured backend.
-
-C++23 itself does not provide a standard distributed-memory cluster API.
-
-An MPI implementation must have:
-
-- Explicit initialization and finalization.
-- Defined communication ownership.
-- Valid message sizes.
-- Error handling.
-- Correct collective-operation semantics.
-- Reproducible configuration.
-
-## 8.6 GPU and accelerators
-
-Accelerator backends may use:
-
-- CUDA.
-- HIP.
-- SYCL.
-- OpenCL.
-- Other supported execution environments.
-
-These are external technologies, not standard C++23 features.
-
-The portable implementation must remain available where the accelerator is unavailable.
-
-## 8.7 Scalability measurement
-
-Cluster benchmarks must record:
-
-- Number of compute nodes.
-- Number of processors.
-- Number of participating threads.
-- Memory configuration.
-- Network characteristics.
-- Communication volume.
-- Execution time.
-- Parallel efficiency.
-- Scaling behavior.
-
-Strong scaling and weak scaling must be evaluated where relevant.
+- “Branchless is always faster.”
+- “A table lookup is always faster than a branch.”
+- “A hand-written loop is always faster than an algorithm.”
+- “Inlining always improves speed.”
+- “SIMD always improves speed.”
+- “Fewer lines of code means fewer instructions.”
+- “A custom allocator is always faster.”
+- “Lock-free is always faster than locking.”
 
 ---
 
-# PART IX: NUMERICAL AND DETERMINISTIC COMPUTING
+# PART VI — CONCURRENCY AND PARALLELISM
 
-# 9. NUMERICAL REQUIREMENTS
+# 6. PARALLELISM MUST PAY FOR ITSELF
 
-## 9.1 Floating-point behavior
+## 6.1 Serial baseline first
 
-Floating-point optimizations must account for:
+Every parallel implementation MUST have a correct serial cost model. Parallel execution is not automatically faster.
 
-- Rounding.
-- Precision.
-- NaN.
-- Infinity.
-- Signed zero.
-- Overflow.
-- Underflow.
-- Subnormal values.
-- Fused multiply-add.
-- Floating-point environment.
-- Accumulation error.
+The project MUST include:
 
-## 9.2 Fast math
+- Work granularity.
+- Scheduling overhead.
+- Synchronization cost.
+- Data partitioning cost.
+- Cache and memory contention.
+- Scaling efficiency.
+- Oversubscription behavior.
 
-The following are BANNED unless a numerical contract explicitly permits their behavior:
+Parallelism is justified only when its net benefit is demonstrated for the declared workload.
 
-- `-ffast-math`
-- `-Ofast`
-- Equivalent relaxed floating-point transformations.
+## 6.2 No automatic parallelization by default
 
-## 9.3 Reproducibility
+Unrequested background workers, hidden task systems, implicit parallel loops, and uncontrolled thread creation are BANNED.
 
-Parallel reductions can produce different floating-point results because addition is not associative.
+The number of workers and the partitioning policy MUST be explicit or derived once from a validated deployment configuration.
 
-The project must explicitly define whether it requires:
+A serial fast path SHOULD be used for workloads too small to amortize parallel overhead.
 
-- Bitwise reproducibility.
-- Numerical reproducibility within a documented tolerance.
-- Maximum throughput with permitted numerical variation.
+## 6.3 Thread creation and pools
 
-## 9.4 Integer safety
+Repeated thread creation in a hot or frequently called path is BANNED when a reusable execution model is suitable.
 
-Signed integer overflow is BANNED.
+A thread pool is OPTIONAL, not mandatory. It is useful only when task reuse offsets queueing, wake-up, synchronization, and cache costs.
 
-All potentially overflowing arithmetic must be proven safe or checked.
+A pool MUST define:
 
-## 9.5 Deterministic algorithms
+- Worker count policy.
+- Queue capacity and saturation behavior.
+- Task granularity.
+- Shutdown and cancellation semantics.
+- Affinity policy where relevant.
+- Back-pressure behavior.
+- Ownership of submitted work.
 
-Where deterministic output is required, algorithms must not rely on unspecified execution ordering or nondeterministic scheduling effects.
+## 6.4 Synchronization
 
----
+Synchronization MUST be minimized without weakening correctness.
 
-# PART X: ERROR HANDLING
+- Prefer ownership partitioning and immutable data where practical.
+- Avoid shared mutable state in hot loops.
+- Batch updates to reduce synchronization frequency.
+- Use atomics only with a proven memory-ordering requirement.
+- Use the weakest correct memory order, not the weakest imaginable one.
+- Avoid contended global counters and shared allocator locks.
+- Pad independently updated hot state when false sharing is measured.
+- Prove lock ordering and shutdown behavior.
 
-# 10. ERROR POLICY
+Lock-free algorithms are RESTRICTED. They require a correctness argument, reclamation strategy, and measured advantage over a simpler synchronized implementation.
 
-## 10.1 Exceptions
+## 6.5 CPU affinity and topology
 
-Exceptions are ALLOWED.
+Affinity is OPTIONAL and workload-dependent. When affinity materially improves latency, cache locality, or NUMA placement, the deployment profile SHOULD specify it.
 
-Conditions:
+The benchmark profile MUST record:
 
-- Resource ownership must remain correct during stack unwinding.
-- Exceptions must not be used for ordinary expected control flow.
-- Exception boundaries must be documented.
-- Exceptions must not escape interfaces that promise `noexcept`.
-- Third-party exception behavior must be understood.
+- Logical CPU topology.
+- Physical core count.
+- SMT sibling relationships, if present.
+- Affinity and pinning policy.
+- NUMA topology.
+- Whether CPU SMT was enabled or disabled during the run.
 
-A project may disable exceptions where its dependency and error-handling architecture supports doing so.
+CPU simultaneous multithreading MUST be benchmarked as a hardware configuration, not assumed to be universally beneficial or harmful. For latency-sensitive profiles, compare one worker per physical core with SMT siblings available and unavailable. The selected deployment policy MUST be stated explicitly.
 
-Exceptions are not automatically banned because their performance cost depends on the implementation and execution path.
+## 6.6 Parallel correctness
 
-## 10.2 std::expected
+Data races, deadlocks, livelocks, lost wakeups, invalid memory ordering, unbounded queues, uncontrolled cancellation, and resource leaks are BANNED.
 
-PREFERRED for explicit recoverable error results.
+Parallel algorithms MUST specify their consistency and determinism requirements. Floating-point reductions MUST define permitted variation or use a reproducible reduction strategy.
 
-```cpp
-#include <expected>
+## 6.7 NUMA and distributed execution
 
-enum class Error {
-    InvalidInput,
-    Overflow,
-    ResourceUnavailable
-};
+NUMA tuning MAY be used on declared multi-node memory systems.
 
-std::expected<int, Error> calculate(int input);
-```
+Distributed execution, MPI, network coordination, and cluster scheduling are OPTIONAL product architectures. They are not part of the default performance profile. They MUST be used only when the workload's computation-to-communication ratio justifies them.
 
-## 10.3 Error handling
-
-BANNED:
-
-- Silent error suppression.
-- Ignored return values when the result matters.
-- Invalid assumptions after failure.
-- Unchecked external input.
-- Unbounded retries.
-- Uncontrolled recovery behavior.
-
-## 10.4 noexcept
-
-`noexcept` must accurately describe the function's failure contract.
-
-It must not be applied indiscriminately.
+A network call, serialization step, or remote solver MUST NOT be introduced into a local hot path.
 
 ---
 
-# PART XI: SECURITY
+# PART VII — NUMERICAL PERFORMANCE AND SEMANTICS
 
-# 11. IC23-SEC
+# 7. NUMERICAL CONTRACTS
 
-Security requirements apply to all code.
+## 7.1 Numerical behavior is specified
 
-## 11.1 Memory safety
+Every numerical component MUST declare:
 
-BANNED:
+- Required precision.
+- Allowed error or tolerance.
+- Rounding requirements.
+- NaN and infinity behavior.
+- Signed-zero requirements where relevant.
+- Overflow and underflow behavior.
+- Subnormal handling requirements.
+- Determinism and reproducibility requirements.
+- Whether fused multiply-add and reassociation are permitted.
 
-- Buffer overflows.
-- Use-after-free.
-- Double destruction.
-- Invalid pointer arithmetic.
-- Dangling references.
-- Invalid object lifetimes.
-- Out-of-bounds access.
-- Uninitialized memory reads.
-- Unsafe aliasing.
-- Data races.
-- Unchecked memory sizes.
+## 7.2 Fast floating-point modes
 
-## 11.2 Input validation
+Relaxed floating-point optimization MAY be used only when the component's numerical contract explicitly permits the transformations.
 
-All external input must be treated as untrusted.
+Compiler options such as `-ffast-math`, `-Ofast`, and equivalent relaxed modes MUST NOT be enabled globally without a project-wide numerical contract.
 
-Validate:
+A component with a tolerance-based contract MAY use reassociation, reciprocal approximations, fused operations, vector reductions, and other faster transformations when accuracy is measured and validated against its specification.
 
-- Length.
-- Encoding.
-- Structure.
-- Numeric ranges.
-- Indexes.
-- Resource requirements.
-- Format versions.
-- Ownership boundaries.
+## 7.3 Integer arithmetic
 
-## 11.3 Resource exhaustion
+Signed integer overflow, invalid shifts, division by zero, and out-of-range conversions MUST NOT be relied upon.
 
-Unbounded memory, computation, and task creation are BANNED.
+Potentially overflowing operations MUST be proven safe, checked, or expressed using a representation with defined semantics appropriate to the operation.
 
-Applications must define appropriate resource limits.
+## 7.4 Determinism
 
-## 11.4 Cryptography
+Bitwise determinism, deterministic ordering, and tolerance-based numerical reproducibility are separate requirements. A project MUST state which is required.
 
-Custom cryptographic algorithms are BANNED.
-
-Use established, reviewed implementations.
-
-Do not assume ordinary random-number facilities provide cryptographic security.
-
-## 11.5 Dependency security
-
-Dependencies must be:
-
-- Pinned.
-- Reviewed.
-- Scanned.
-- Audited.
-- Reproducibly acquired.
-
-Known exploitable vulnerabilities must be addressed before release.
+Maximum throughput MAY permit nondeterministic scheduling and reduction order only when the external contract permits the resulting behavior.
 
 ---
 
-# PART XII: COMPILER AND BUILD SYSTEM
+# PART VIII — C++23 FEATURE AND LIBRARY POLICY
 
-# 12. IC23-TOOL
+# 8. USE THE LANGUAGE WITHOUT PAYING UNNECESSARY RUNTIME COST
 
-## 12.1 Compiler configuration
+No C++ feature is automatically fast or slow. Its generated behavior under the selected compiler and target determines its cost.
 
-Supported compiler families:
+## 8.1 Core language
 
-- GCC.
-- Clang/LLVM.
-- MSVC.
+| Feature | Policy | Performance conditions |
+|---|---|---|
+| Classes and structs | REQUIRED where they clarify representation | Keep layout and invariants explicit. |
+| Templates | PREFERRED for compile-time specialization | Control instantiation and code growth. |
+| Concepts | PREFERRED | Constrain interfaces without runtime cost. |
+| `constexpr` | PREFERRED | Use when evaluation can occur at compile time. |
+| `consteval` | ALLOWED | Compile-time-only operations. |
+| `constinit` | ALLOWED | Static initialization control. |
+| `const` | PREFERRED | Express immutability; do not assume it alone improves speed. |
+| Virtual functions | RESTRICTED in hot paths | Evaluate dispatch and devirtualization. |
+| Inheritance | RESTRICTED | Prefer explicit layout and composition where suitable. |
+| Exceptions | ALLOWED | Define failure policy and measure exceptional-path needs. |
+| RTTI | ALLOWED | Avoid unnecessary dynamic type queries in hot paths. |
+| Coroutines | RESTRICTED | Frame allocation and resume overhead must be understood. |
+| Lambdas | ALLOWED | Avoid costly captures and type erasure when unnecessary. |
+| `thread_local` | RESTRICTED | Account for access and initialization costs. |
+| Inline assembly | RESTRICTED | Require evidence and ABI/compiler review. |
+| `volatile` | RESTRICTED | Hardware or specified external-interface use only. |
+| `goto` | RESTRICTED | Only when it materially improves generated control flow and remains clear; never use it to evade initialization or lifetime rules. |
 
-Exact compiler and standard-library versions must be pinned per supported platform.
+## 8.2 Standard library
 
-A version must not be declared supported without successful conformance and CI testing.
+| Facility | Policy | Notes |
+|---|---|---|
+| `std::array` | PREFERRED | Fixed-size contiguous storage. |
+| `std::vector` | PREFERRED | Dynamic contiguous storage; reserve when justified. |
+| `std::string` | PREFERRED | Owned text; account for allocation and encoding work. |
+| `std::string_view` | PREFERRED | Borrowed text with valid lifetime. |
+| `std::span` | PREFERRED | Borrowed contiguous range. |
+| `std::mdspan` | PREFERRED where suitable | Explicit multidimensional view and layout. |
+| `std::expected` | PREFERRED for explicit recoverable errors | Measure only if it appears in a hot path. |
+| `std::optional` | ALLOWED | Use for genuine optional state. |
+| `std::variant` | ALLOWED | Prefer explicit alternatives over unnecessary heap polymorphism. |
+| `std::unique_ptr` | ALLOWED | Exclusive ownership. |
+| `std::shared_ptr` | RESTRICTED | Reference-count and control-block costs must be justified. |
+| `std::pmr` | ALLOWED | Use with a measured memory-resource strategy. |
+| `std::unordered_map` | ALLOWED | Evaluate hash cost, load factor, locality, and allocation. |
+| `std::map` | RESTRICTED | Node and pointer-chasing costs must be justified. |
+| `std::flat_map` / `std::flat_set` | PREFERRED when access patterns fit | Contiguous representation; account for update costs. |
+| `std::list` / `std::forward_list` | RESTRICTED | Require a concrete need for node stability or operations. |
+| `std::deque` | ALLOWED | Use when segmented storage is appropriate. |
+| `std::vector<bool>` | RESTRICTED | Proxy semantics and packed access must be justified. |
+| `std::bitset` | ALLOWED | Fixed-size bit storage. |
+| `std::function` | RESTRICTED in hot paths | Type erasure and possible allocation. |
+| `std::move_only_function` | RESTRICTED in hot paths | Type erasure costs still apply. |
+| `std::regex` | RESTRICTED | Construction and matching costs can be substantial. |
+| `std::format` / `std::print` | ALLOWED | Keep formatting and I/O outside hot computational paths. |
+| `std::filesystem` | ALLOWED | Not for repeated hot-path path processing without evidence. |
+| `std::execution` | RESTRICTED | Backend and scheduling behavior must be known. |
+| `std::async` | RESTRICTED | Launch and scheduling policy must be understood. |
+| `std::future` | RESTRICTED | Synchronization and shared-state costs must be justified. |
+| `std::mutex` | ALLOWED | Use when required and contention is understood. |
+| `std::atomic` | ALLOWED | Correct memory ordering is mandatory. |
 
-## 12.2 Language mode
+## 8.3 Compile-time work
 
-Required:
+Compile-time computation is PREFERRED when it removes meaningful runtime work and does not create unacceptable code-size or build-time costs.
 
-```cmake
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-```
+Template metaprogramming MUST NOT be used merely to demonstrate complexity. Excessive compile-time computation, template instantiation, and generated code growth are engineering costs and MUST be controlled.
 
-## 12.3 Release optimization
+## 8.4 No blanket feature bans
 
-GCC and Clang:
+Features MUST be evaluated by generated behavior and real cost. A feature is not banned merely because it can be misused. Conversely, standard-library status does not make a facility free.
+
+---
+
+# PART IX — BUILD, COMPILER, AND LINKER
+
+# 9. RELEASE BUILD OPTIMIZATION
+
+## 9.1 Build modes
+
+Maintain separate configurations:
+
+- **Development:** fast iteration, diagnostics, and debug information.
+- **Validation:** sanitizers, assertions, static analysis, and correctness testing.
+- **Performance release:** maximum optimization for the exact target and workload.
+- **Portable release:** optional compatibility target, separately optimized.
+
+The performance release MUST NOT inherit debug instrumentation, sanitizer overhead, profiling hooks, or unnecessary diagnostic code.
+
+## 9.2 Optimization levels
+
+Optimization settings are target- and compiler-specific. They MUST be selected by measurement and generated-code inspection.
+
+Typical GCC/Clang starting points for a performance release include:
 
 ```text
 -O3
@@ -1023,7 +714,9 @@ GCC and Clang:
 -flto
 ```
 
-MSVC:
+For an explicitly target-specific build, use an appropriate `-march=<target>` and, where useful, `-mtune=<target>` rather than assuming the build host and deployment target are interchangeable.
+
+Typical MSVC starting points include:
 
 ```text
 /O2
@@ -1031,187 +724,312 @@ MSVC:
 /LTCG
 ```
 
-These are starting configurations, not universal guarantees of the fastest binary.
+Architecture-specific options such as `/arch:` MUST match the deployment contract.
 
-## 12.4 Debug configurations
+These are starting points, not universal prescriptions. Every final flag set MUST be recorded and benchmarked.
 
-Debug configurations must include:
+## 9.3 Link-time optimization
 
-- Debug symbols.
-- Appropriate diagnostics.
-- Assertions.
-- Static analysis.
-- Suitable instrumentation.
+LTO is REQUIRED to be evaluated for performance releases. It MAY be disabled when it worsens performance, code size, build reliability, or toolchain compatibility.
 
-## 12.5 Sanitizers
+The evaluation MUST consider:
 
-Maintain dedicated builds using supported combinations of:
+- Cross-translation-unit inlining.
+- Devirtualization.
+- Dead-code elimination.
+- Constant propagation.
+- Internalization.
+- Code size and instruction-cache effects.
+- Build and link cost.
 
-- AddressSanitizer.
-- UndefinedBehaviorSanitizer.
-- ThreadSanitizer.
-- MemorySanitizer.
+## 9.4 Profile-guided optimization
 
-Sanitizer builds are validation configurations, not performance benchmarks.
+PGO MUST be evaluated for substantial applications and stable performance-sensitive workloads.
 
-## 12.6 PGO
+Profiles MUST be collected from representative production-like inputs and execution paths. Stale, mismatched, synthetic, or unrepresentative profiles MUST NOT be used to justify performance claims.
 
-Profile-guided optimization must be evaluated for relevant applications.
+PGO training, profile merging, and optimized release generation occur offline. No runtime profile-triggered recompilation is permitted.
 
-Profiles must represent real workloads.
+## 9.5 Post-link optimization
 
-## 12.7 Compiler diagnostics
+Post-link optimization tools MAY be used where supported and where repeatable measurements show improvement. The exact optimized binary MUST be tested and identified as the release artifact.
 
-Required baseline:
+## 9.6 Target flags and floating-point flags
 
-```text
--Wall
--Wextra
--Wpedantic
--Werror
--Wconversion
--Wsign-conversion
--Wshadow
--Wformat=2
--Wundef
--Wdouble-promotion
-```
+Architecture and floating-point flags MUST be reviewed individually. Global flags that change language or numerical semantics require explicit approval and a matching correctness contract.
 
-Enable applicable compiler-specific diagnostics.
+## 9.7 Exceptions and RTTI
 
-## 12.8 Static analysis
+Disabling exceptions or RTTI is OPTIONAL. These settings MUST follow the program's architecture and dependency requirements, not blanket performance folklore.
 
-Required:
+The project MUST NOT disable language features in a way that makes dependencies invalid or silently changes required behavior.
 
-- clang-tidy.
-- Clang Static Analyzer.
-- Cppcheck.
-- Compiler diagnostics.
-- Dependency scanning.
-- Automated formatting.
+## 9.8 Compiler diagnostics
 
-## 12.9 Build reproducibility
+Warnings SHOULD be enabled aggressively and unexplained warnings resolved. Warnings-as-errors are REQUIRED in controlled release CI where supported.
 
-Builds must record:
+The exact warning set MUST be compiler-specific and maintained rather than copied blindly across compiler families.
 
-- Compiler identity.
-- Compiler version.
-- Standard library.
-- Build flags.
+## 9.9 Reproducible build record
+
+Every performance release MUST record:
+
+- Source revision and generated-source revision.
+- Compiler and linker identity and versions.
+- Standard library and runtime versions.
+- Full compile and link flags.
+- Target architecture and ISA requirements.
+- LTO and PGO configuration.
 - Dependency versions.
-- Target architecture.
-- Target operating system.
-- Build configuration.
+- Build environment and relevant environment variables.
+- Artifact hash and binary-size report.
 
-The same declared build inputs must produce reproducible outputs to the extent supported by the toolchain and build environment.
+Build reproducibility MUST be pursued to the extent supported by the selected toolchain. Performance evidence MUST refer to the exact artifact being released.
 
 ---
 
-# PART XIII: PERFORMANCE VALIDATION
+# PART X — ABI AND BOUNDARIES
 
-# 13. BENCHMARKING
+# 10. ABI AND INTERFACE COST
 
-## 13.1 Universal benchmarking
+## 10.1 ABI policy
 
-Every significant performance-sensitive change must be benchmarked.
+Every binary interface MUST specify its calling convention, data layout, alignment, symbol visibility, exception behavior, ownership rules, and versioning policy.
 
-The standard applies regardless of the component's size or perceived importance.
+The project SHOULD minimize unnecessary ABI boundaries in hot paths.
 
-## 13.2 Required measurements
+## 10.2 Calls across boundaries
 
-| Metric | Required |
+Foreign-function, plugin, dynamic-library, system-call, and process boundaries MUST be measured when frequent or latency-sensitive.
+
+- Avoid repeated boundary crossings when batching is possible.
+- Avoid unnecessary marshaling and serialization.
+- Keep ownership transfer explicit.
+- Avoid hidden allocation during conversion.
+- Prefer stable, narrow interfaces over large object graphs crossing ABI boundaries.
+
+## 10.3 Public interfaces
+
+Public API design MUST account for both runtime cost and long-term compatibility. Performance-critical internal interfaces MAY be target-specific when the deployment contract allows it.
+
+---
+
+# PART XI — I/O AND OPERATING-SYSTEM INTERACTION
+
+# 11. SYSTEM-LEVEL COST
+
+## 11.1 I/O
+
+I/O MUST be kept out of computational hot loops unless the workload is inherently I/O-bound.
+
+Where appropriate:
+
+- Batch reads and writes.
+- Avoid repeated formatting and parsing.
+- Minimize system calls.
+- Reuse buffers.
+- Avoid unnecessary copies between user and kernel space.
+- Use asynchronous I/O only when it improves the declared workload.
+- Account for flush, durability, and ordering requirements.
+
+## 11.2 System calls
+
+System-call frequency and cost MUST be measured for latency-sensitive components. Do not introduce polling, busy waiting, or asynchronous machinery without an explicit cost model.
+
+## 11.3 Logging and telemetry
+
+Logging, tracing, metrics, and diagnostic formatting MUST NOT impose unbounded or uncontrolled cost on production hot paths.
+
+Use bounded buffers, sampling, compile-time elimination of disabled diagnostics, or deferred processing where suitable. Required audit and security events MUST NOT be removed merely to improve benchmark scores.
+
+---
+
+# PART XII — CORRECTNESS, SECURITY, AND VERIFICATION
+
+# 12. CORRECTNESS IS A HARD PERFORMANCE CONSTRAINT
+
+Performance improvements that invalidate semantics are rejected.
+
+## 12.1 Language correctness
+
+The following are BANNED:
+
+- Undefined behavior.
+- Invalid object lifetime.
+- Uninitialized reads.
+- Out-of-bounds access.
+- Use-after-free and double-free.
+- Invalid alignment.
+- Invalid pointer arithmetic.
+- Strict-aliasing violations.
+- Data races.
+- Unchecked signed overflow.
+- Invalid shifts and conversions.
+- Incorrect atomic memory ordering.
+
+Compiler assumptions, `[[assume]]`, intrinsics, and target-specific extensions MUST have proven preconditions. An assumption is not a substitute for validation.
+
+## 12.2 Error handling
+
+Error paths MUST have explicit contracts. Expected failure handling SHOULD avoid expensive mechanisms in high-frequency success paths where a lower-cost design is available.
+
+Exceptions are permitted. They SHOULD NOT be used for routine expected control flow in hot loops. `noexcept` MUST accurately describe the function's behavior.
+
+## 12.3 Testing and analysis
+
+Required validation includes, as applicable:
+
+- Unit and integration tests.
+- Boundary and adversarial-input tests.
+- Fuzz testing for parsers and untrusted inputs.
+- AddressSanitizer and UndefinedBehaviorSanitizer builds.
+- ThreadSanitizer for applicable concurrent code.
+- Static analysis.
+- Dependency and security scanning.
+- Numerical validation.
+- Cross-target correctness testing.
+
+These tools are validation activities. They MUST NOT be included in the production execution path unless the product explicitly requires a diagnostic or safety mechanism.
+
+## 12.4 Mandatory formal methods
+
+Formal verification is REQUIRED for every production artifact under Part XX. Lean 4, HOL4, and Z3 retain their mandatory and distinct responsibilities. The full requirements for unbounded proofs, independent assurance, verification-condition discharge, proof checking, source-to-executable refinement, failure completeness, trusted-computing-base accounting, and release rejection are defined in Part XX and are not weakened by this performance-focused edition.
+
+Formal verification MUST be performed through a separate offline workflow. The compiler and linker MUST NOT invoke Lean 4, HOL4, Z3, or other theorem-proving/SMT tools as part of compilation or linking. These tools MUST NOT be embedded in, invoked by, or contacted by the production executable. The exact candidate executable MUST nevertheless be covered by the mandatory source-to-binary verification and release-certification process in Part XX.
+
+The formal-verification workflow is independent of compilation, not optional and not omitted. Compilation creates the candidate artifact; the separate verification workflow establishes and checks the required proof obligations against that exact artifact. A release with incomplete or inconclusive formal evidence is NOT CERTIFIED.
+
+Testing and benchmarks are not mathematical proofs, and formal proofs do not replace performance measurement.
+
+## 12.5 Security
+
+Security is mandatory and cannot be removed for speed.
+
+- Validate untrusted input at trust boundaries.
+- Bound memory, work, queue, and resource consumption where required.
+- Use reviewed cryptographic implementations.
+- Pin and review dependencies.
+- Keep secrets out of source and binaries.
+- Minimize privileges.
+- Avoid timing-sensitive behavior that violates the declared threat model.
+
+Constant-time code is REQUIRED where a security contract demands it, even if it is not the fastest general-purpose implementation.
+
+---
+
+# PART XIII — DEPENDENCIES AND THIRD-PARTY CODE
+
+# 13. DEPENDENCY COST CONTROL
+
+Every dependency introduces possible compile-time, link-time, runtime, memory, binary-size, security, and maintenance costs.
+
+Every dependency MUST have a documented purpose.
+
+Dependencies MUST be:
+
+- Version-pinned.
+- Acquired reproducibly.
+- Reviewed for security and maintenance status.
+- Built with known target and optimization settings where source builds are used.
+- Evaluated for unnecessary runtime initialization, allocation, background threads, and dynamic loading.
+
+A dependency MUST NOT be added solely for convenience when it introduces meaningful overhead and a suitable lower-cost solution exists.
+
+Custom containers, allocators, parsers, schedulers, numerical kernels, and cryptographic implementations are not presumed faster or safer than established libraries. They require evidence and review.
+
+---
+
+# PART XIV — BENCHMARKING AND PERFORMANCE EVIDENCE
+
+# 14. PERFORMANCE MUST BE MEASURED
+
+## 14.1 Benchmark requirements
+
+Every significant performance-sensitive component MUST have representative benchmarks. Every material optimization MUST be compared against a baseline using the same target, compiler configuration, and workload.
+
+Benchmarks MUST:
+
+- Prevent dead-code elimination of the measured operation.
+- Use representative input sizes and distributions.
+- Separate setup and initialization from steady-state cost unless setup is the metric.
+- Include allocation and data movement when those costs belong to the operation.
+- Use the exact release flags and target settings.
+- Run on identified hardware.
+- Record variance and sample count.
+- Avoid uncontrolled background load.
+- Avoid cherry-picked runs.
+- Retain raw results and benchmark source.
+
+## 14.2 Required measurements
+
+| Metric | Requirement |
 |---|---|
-| Execution time | YES |
-| Throughput | Where relevant |
-| Memory consumption | YES |
-| Allocation count | Where relevant |
-| Allocated bytes | Where relevant |
-| CPU utilization | Where relevant |
-| Instruction count | Where relevant |
-| Cache misses | Where relevant |
-| Branch misses | Where relevant |
-| Binary size | Where relevant |
-| Energy consumption | Where relevant |
+| Wall-clock latency | REQUIRED where latency matters |
+| Cycles per operation | REQUIRED for CPU-bound hot paths where available |
+| Instructions per operation | REQUIRED for critical microbenchmarks where available |
+| Throughput | REQUIRED where throughput matters |
+| Peak and steady-state memory | REQUIRED for material components |
+| Allocation count and bytes | REQUIRED when allocation is present or suspected to matter |
+| Cache and TLB events | REQUIRED when locality is a material optimization target |
+| Branch misses | REQUIRED when control flow is a material optimization target |
+| Vectorization and vector utilization | REQUIRED when SIMD is an optimization target |
+| CPU topology and affinity | REQUIRED for concurrency-sensitive results |
+| Binary size | REQUIRED for release artifacts |
+| Startup and initialization | REQUIRED when startup matters |
+| Energy | REQUIRED when energy is a declared objective |
 
-## 13.3 Benchmark integrity
+## 14.3 Measurement discipline
 
-BANNED:
+For serious measurements, control or record:
 
-- Dead-code-eliminated benchmark operations.
-- Unrealistic input distributions.
-- Inconsistent compiler settings.
-- Hidden initialization costs.
-- Ignoring memory allocation.
-- Ignoring data movement.
-- Ignoring synchronization.
-- Uncontrolled background workload.
-- Cherry-picked benchmark results.
+- CPU model, stepping, microcode, and firmware where available.
+- OS and kernel version.
+- Compiler and linker versions.
+- Power plan and frequency policy.
+- Thermal state and throttling.
+- CPU affinity and scheduler interference.
+- SMT enabled/disabled state.
+- NUMA placement.
+- Memory configuration.
+- Background processes.
+- Warm-up and cache state.
 
-## 13.4 Regression enforcement
+Use hardware performance counters when available and appropriate. Counters must be interpreted with awareness of multiplexing, skid, sampling error, and platform-specific event definitions.
 
-Every benchmark must have a recorded baseline.
+## 14.4 Benchmark classes
 
-Performance regressions must be investigated.
+Maintain separate benchmarks for:
 
-A default regression threshold may be established by the project, but measurement noise must be considered.
+- Microbenchmarks of isolated operations.
+- Component benchmarks with realistic call patterns.
+- End-to-end application workloads.
+- Cold-start and warm-start behavior.
+- Single-thread and multi-thread scaling where applicable.
+- Worst-case or tail-latency behavior where required.
 
-No performance regression may be dismissed without a documented explanation.
+A microbenchmark improvement does not establish an end-to-end improvement.
 
-## 13.5 Hardware matrix
+## 14.5 Regression control
 
-The test matrix must include:
+Every critical benchmark MUST have a recorded baseline. Regressions beyond a project-defined noise-aware threshold MUST be investigated.
 
-- Lowest supported hardware.
-- Representative ordinary hardware.
-- Modern high-performance hardware.
-- Representative multi-core hardware.
-- Distributed hardware where applicable.
-
-The same source-level requirements apply to every target.
-
----
-
-# PART XIV: DEPENDENCIES AND LIBRARY POLICY
-
-# 14. THIRD-PARTY CODE
-
-## 14.1 Dependency minimization
-
-Dependencies introduce:
-
-- Binary size.
-- Compilation time.
-- Runtime overhead.
-- Memory overhead.
-- Security exposure.
-- Compatibility requirements.
-- Maintenance obligations.
-
-Every dependency must justify its existence.
-
-## 14.2 BANNED dependencies
-
-- Unmaintained dependencies with unresolved security issues.
-- Unpinned dependencies.
-- Dependencies with unexplained runtime behavior.
-- Duplicate libraries providing the same unnecessary functionality.
-- Dependencies included solely for convenience when a suitable standard-library feature exists.
-
-## 14.3 Custom implementations
-
-Writing a custom implementation is not automatically better.
-
-A custom allocator, container, parser, scheduler, or numerical algorithm must demonstrate value over an established implementation.
+A regression may be accepted only with a documented reason, such as a security, correctness, portability, binary-size, or resource improvement that is more important to the declared product contract.
 
 ---
 
-# PART XV: CODE QUALITY
+# PART XV — ENGINEERING AND MAINTAINABILITY
 
-# 15. MAINTAINABILITY REQUIREMENTS
+# 15. MAINTAINABILITY WITHOUT RUNTIME WASTE
 
-Maintainability is mandatory because incorrect optimization and difficult-to-understand code create long-term performance and correctness problems.
+Maintainability is required because opaque optimizations create correctness defects and future performance regressions.
 
-## 15.1 Naming
+## 15.1 Code clarity
+
+Performance-critical code SHOULD make data flow, ownership, bounds, invariants, and computational complexity apparent.
+
+Comments SHOULD explain non-obvious invariants, target assumptions, and why a measured optimization exists. Comments MUST NOT merely restate syntax.
+
+## 15.2 Naming
 
 | Element | Convention |
 |---|---|
@@ -1222,221 +1040,243 @@ Maintainability is mandatory because incorrect optimization and difficult-to-und
 | Namespaces | snake_case |
 | Template parameters | PascalCase |
 
-## 15.2 Functions
+A project may define another consistent convention.
 
-Functions must:
+## 15.3 Headers and modules
 
-- Have defined responsibilities.
-- Avoid hidden allocations.
-- Avoid hidden synchronization.
-- Avoid unnecessary copies.
-- Have documented complexity where significant.
-- Have documented ownership and lifetime where relevant.
+Headers and modules MUST minimize unnecessary dependencies and template instantiations. Public interfaces SHOULD expose only what consumers need.
 
-## 15.3 Classes
+## 15.4 Optimized special cases
 
-Classes must have clear invariants.
+A specialized implementation SHOULD state:
 
-Unnecessary inheritance is prohibited.
+- Target architecture and ISA.
+- Required input preconditions.
+- Expected workload regime.
+- Why the general implementation is insufficient.
+- Benchmark evidence.
+- Correctness and numerical constraints.
+- Fallback or rejection behavior, if applicable.
 
-Composition should be evaluated before introducing inheritance.
-
-## 15.4 Headers
-
-Headers must minimize unnecessary dependencies.
-
-Use forward declarations where appropriate.
-
-Avoid exposing implementation details unnecessarily.
-
-## 15.5 Formatting
-
-Use automated clang-format enforcement.
-
-Manual formatting disagreements must not create inconsistent source files.
+Optimization-specific complexity MUST be contained and reviewed.
 
 ---
 
-# PART XVI: REQUIRED CI ENFORCEMENT
+# PART XVI — CONTINUOUS INTEGRATION AND RELEASE
 
-# 16. CONTINUOUS INTEGRATION
+# 16. RELEASE GATES
 
-Every pull request must pass:
+Every release candidate MUST pass the applicable checks:
 
 1. C++23 conformance build.
-2. Strict warning build.
-3. Static analysis.
-4. Formatting validation.
-5. Unit tests.
-6. Integration tests.
-7. Boundary tests.
-8. Sanitizer tests.
-9. Security dependency scanning.
-10. Performance regression checks.
-11. Reproducibility checks where supported.
-12. Hardware compatibility tests for affected optimized implementations.
+2. Target-specific performance release build.
+3. Strict compiler diagnostics.
+4. Static analysis.
+5. Unit and integration tests.
+6. Boundary and adversarial-input tests.
+7. Sanitizer configurations.
+8. Dependency and security checks.
+9. Numerical validation.
+10. Cross-target validation for every declared target.
+11. Benchmark execution against recorded baselines.
+12. Artifact identity, flags, and binary-size recording.
+13. Startup and deployment validation where relevant.
 
-A failed required check blocks merging.
+A release MUST NOT be declared performance-compliant based solely on a debug build, synthetic microbenchmark, or source-level review.
 
-A test cannot be deleted merely because it exposes a defect.
+## 16.1 Performance build integrity
+
+The tested performance binary MUST be the binary that is released. Rebuilding with different flags, profiles, dependencies, target settings, or generated sources invalidates the corresponding performance evidence until retested.
+
+## 16.2 No hidden runtime requirements
+
+Release validation MUST confirm that the binary does not require:
+
+- A JIT compiler.
+- A runtime application compiler.
+- An SMT solver or theorem prover.
+- A remote proof or optimization service.
+- An undeclared interpreter or virtual machine.
+- An undeclared profiling or optimization daemon.
+
+This restriction applies to compilation and production execution, not to the separate mandatory offline formal-verification workflow. That workflow is governed by Part XX and MUST independently certify the exact release artifact.
+
+## 16.3 Separate formal-verification gate
+
+The formal-verification workflow MUST be a distinct activity from compilation and linking. It MAY run as a separate CI job or certification process, but it MUST NOT be called by the compiler or linker and MUST NOT contribute runtime components to the executable.
+
+The workflow MUST perform the mandatory Lean 4, HOL4, and Z3 work specified in Part XX, including independent proof checking and exact-artifact traceability. Its results MUST gate production certification. A successful compile is not a formal-verification pass, and a successful proof workflow does not replace compilation, testing, security validation, or benchmarking.
+
+## 16.4 Fail-closed correctness
+
+A failed correctness, security, numerical, or mandatory formal-verification check blocks release certification. A failed performance target blocks performance certification, even if a product owner separately accepts deployment under a different, explicitly documented target.
 
 ---
 
-# PART XVII: DEVIATION POLICY
+# PART XVII — DEVIATION POLICY
 
-# 17. NO INFORMAL EXEMPTIONS
+# 17. PERFORMANCE EXCEPTIONS
 
-Every restricted practice requires:
+A deviation from a REQUIRED, BANNED, or RESTRICTED rule MUST include:
 
-- Exact rule identifier.
-- Technical justification.
+- Rule identifier.
+- Affected source and binary scope.
+- Exact technical reason.
 - Alternatives considered.
-- Correctness analysis.
-- Performance evidence where relevant.
-- Security analysis.
-- Portability analysis.
+- Correctness and security analysis.
+- Target and workload assumptions.
+- Benchmark evidence where performance is claimed.
+- Expected maintenance cost.
 - Reviewer approval.
-- Scope limitation.
-- Reevaluation criteria.
+- Re-evaluation criteria.
 
-A deviation applies only to the specific implementation reviewed.
-
-Convenience is not justification.
-
-A developer's personal preference is not justification.
-
-An assumption that the compiler will optimize something is not performance evidence.
+“Looks faster,” “the compiler should optimize it,” “it is probably fine,” and “it is only a small function” are not justifications.
 
 ---
 
-# PART XVIII: MASTER COMPLIANCE CHECKLIST
+# PART XVIII — MASTER COMPLIANCE CHECKLIST
 
-# 18. IC23 CERTIFICATION
+# 18. IC23-PX CERTIFICATION
 
-## Portability
+## Execution model
 
-- [ ] Portable implementation exists.
-- [ ] Hardware-specific instructions are guarded.
-- [ ] Runtime dispatch is validated.
-- [ ] No universal CPU assumptions.
-- [ ] No hardcoded machine configuration.
-- [ ] Required operating systems are tested.
-- [ ] Low-resource operation is validated.
+- [ ] Production code is ahead-of-time compiled to native code.
+- [ ] No JIT or runtime application compilation is present.
+- [ ] No runtime machine-code generation or dynamic recompilation is present.
+- [ ] No SMT solver is linked, invoked, or contacted by the production executable.
+- [ ] No remote compilation, proof, or solver service is required.
+- [ ] Startup and initialization costs are measured where relevant.
 
-## Performance
+## Targeting and generated code
 
-- [ ] Algorithms are complexity-reviewed.
-- [ ] Unnecessary operations eliminated.
-- [ ] Unnecessary allocations eliminated.
-- [ ] Unnecessary copies eliminated.
-- [ ] Data layouts evaluated.
-- [ ] Cache behavior evaluated.
-- [ ] SIMD opportunities evaluated.
-- [ ] Generated code inspected where required.
-- [ ] Release optimization enabled.
-- [ ] LTO evaluated.
-- [ ] PGO evaluated.
-- [ ] Benchmarks available.
-- [ ] Regression checks enabled.
+- [ ] Target architecture, ISA, ABI, and OS are declared.
+- [ ] Target-specific optimization flags are recorded.
+- [ ] Runtime dispatch, if present, occurs outside hot loops.
+- [ ] Hot paths are identified using representative evidence.
+- [ ] Generated code is inspected for critical routines.
+- [ ] SIMD opportunities are evaluated where applicable.
+- [ ] Register pressure, dependency chains, and code size are evaluated.
 
-## Security
+## Algorithms and memory
 
-- [ ] No known memory safety defects.
-- [ ] No known undefined behavior.
-- [ ] No known data races.
-- [ ] Input validation complete.
-- [ ] Resource limits established.
-- [ ] Dependencies reviewed.
-- [ ] Ownership documented.
-- [ ] Lifetimes validated.
+- [ ] Algorithms meet the workload's complexity requirements.
+- [ ] Redundant work has been removed.
+- [ ] Data layout matches access patterns.
+- [ ] Hot-path allocations are eliminated or justified.
+- [ ] Copies and pointer chasing are minimized.
+- [ ] Cache, TLB, and bandwidth behavior are evaluated where material.
+- [ ] NUMA policy is evaluated on applicable targets.
+- [ ] Memory use is bounded or measured appropriately.
 
-## Scalability
+## Concurrency
 
-- [ ] Threading behavior documented.
-- [ ] Synchronization justified.
-- [ ] Oversubscription controlled.
-- [ ] NUMA behavior evaluated where relevant.
-- [ ] Distributed communication evaluated where relevant.
-- [ ] Parallel correctness validated.
+- [ ] A serial baseline exists where applicable.
+- [ ] Parallelism demonstrates a net benefit.
+- [ ] Thread count and work granularity are controlled.
+- [ ] Synchronization is justified.
+- [ ] False sharing and contention are evaluated where material.
+- [ ] CPU topology, affinity, and SMT state are recorded for relevant benchmarks.
+- [ ] No data races, deadlocks, or invalid memory ordering are present.
 
-## Tooling
+## Numerical and correctness
 
-- [ ] C++23 enabled.
-- [ ] Compiler pinned.
-- [ ] Standard library documented.
-- [ ] CMake configuration controlled.
-- [ ] Warnings treated as errors.
-- [ ] clang-tidy enabled.
-- [ ] Sanitizers configured.
-- [ ] CI enforcement active.
-- [ ] Dependencies pinned.
+- [ ] Numerical contracts are explicit.
+- [ ] Relaxed floating-point behavior is authorized by the contract.
+- [ ] Integer overflow and conversion behavior are correct.
+- [ ] No undefined behavior or invalid lifetimes are present.
+- [ ] Error and resource-failure behavior is defined.
+- [ ] Security and input validation requirements are satisfied.
+
+## Formal verification (mandatory; separate from compilation)
+
+- [ ] Every production component has a formal specification and traceable proof obligations.
+- [ ] Lean 4 specification and kernel-checked proofs are complete.
+- [ ] Independent HOL4 formalization and correspondence evidence are complete where required by Part XX.
+- [ ] Applicable Z3 verification conditions have independently checked proof evidence.
+- [ ] Unbounded correctness, invariants, termination/liveness, resource, concurrency, numerical, and security obligations are covered as applicable.
+- [ ] Failure-condition accounting and closure arguments are complete.
+- [ ] The exact candidate binary is bound to the source-to-executable verification record.
+- [ ] Formal tools run in a separate offline workflow, not as compiler/linker phases or runtime dependencies.
+- [ ] All proofs and verification artifacts pass the Part XX release gate.
+
+## Build and measurement
+
+- [ ] Performance release uses release optimization settings.
+- [ ] LTO and PGO have been evaluated where appropriate.
+- [ ] Exact compiler, linker, and dependency versions are recorded.
+- [ ] The tested artifact is the released artifact.
+- [ ] Benchmarks use representative workloads.
+- [ ] Baselines and regression checks exist.
+- [ ] Binary size and relevant startup costs are recorded.
 
 ---
 
-# PART XIX: THE FINAL IC23 DIRECTIVES
+# PART XIX — NON-NEGOTIABLE DIRECTIVES
 
-# 19. NON-NEGOTIABLE PRINCIPLES
+# 19. PERFORMANCE DIRECTIVES
 
-**DIRECTIVE 001: NO UNNECESSARY WORK.**
+**DIRECTIVE 001: NO UNNECESSARY WORK.**  
+Do not compute, allocate, copy, convert, search, sort, or synchronize without a demonstrated purpose.
 
-Every unnecessary computation is a performance defect.
+**DIRECTIVE 002: THE TARGET IS EXPLICIT.**  
+Optimize for declared hardware and workloads, not an imaginary universal machine.
 
-**DIRECTIVE 002: NO UNNECESSARY MEMORY MOVEMENT.**
+**DIRECTIVE 003: NATIVE AOT ONLY.**  
+Production execution uses ahead-of-time compiled native code. No JIT or runtime application compiler is permitted.
 
-Memory traffic must be minimized.
+**DIRECTIVE 004: FORMAL VERIFICATION IS MANDATORY.**  
+Lean 4, HOL4, Z3, and the complete formal-verification requirements in Part XX remain mandatory release requirements.
 
-**DIRECTIVE 003: NO UNJUSTIFIED ABSTRACTION COST.**
+**DIRECTIVE 005: DATA MOVEMENT IS A FIRST-CLASS COST.**  
+Minimize memory traffic, cache misses, pointer chasing, and unnecessary representation changes.
 
-Every abstraction must have an appropriate purpose and acceptable generated implementation.
+**DIRECTIVE 006: GENERATED CODE DECIDES.**  
+Inspect machine code when performance is critical. Source appearance is not evidence.
 
-**DIRECTIVE 004: NO HARDWARE ASSUMPTIONS.**
+**DIRECTIVE 007: PARALLELISM MUST PAY FOR ITSELF.**  
+Do not add threads, tasks, queues, or synchronization without a measured net benefit.
 
-Hardware capabilities must be detected or explicitly configured.
+**DIRECTIVE 008: SIMD MUST BE REAL.**  
+Use vector instructions where they improve the actual workload and preserve the numerical contract.
 
-**DIRECTIVE 005: NO MAGIC VALUES.**
+**DIRECTIVE 009: NO UNMEASURED OPTIMIZATION CLAIMS.**  
+A performance claim requires reproducible measurements on the declared target.
 
-Every meaningful constant must have an identifiable origin.
+**DIRECTIVE 010: CORRECTNESS IS NON-NEGOTIABLE.**  
+Undefined behavior, data races, and invalid memory operations are never acceptable optimizations.
 
-**DIRECTIVE 006: NO UNNECESSARY DEPENDENCIES.**
+**DIRECTIVE 011: BUILD FOR THE DEPLOYMENT TARGET.**  
+Use target-specific code generation when the deployment contract allows it.
 
-Every dependency must justify its cost.
+**DIRECTIVE 012: NO PROOF TOOLS DURING COMPILATION OR EXECUTION.**  
+The mandatory formal-verification workflow is separate and offline. The compiler and linker do not invoke Lean 4, HOL4, or SMT solvers, and the deployed program does not invoke or depend on them.
 
-**DIRECTIVE 007: NO UNNECESSARY SYNCHRONIZATION.**
+**DIRECTIVE 013: NUMERICAL TRADE-OFFS MUST BE DECLARED.**  
+Aggressive floating-point transformations require an explicit numerical contract.
 
-Concurrency must be designed rather than improvised.
+**DIRECTIVE 014: BENCHMARK THE RELEASE ARTIFACT.**  
+The binary tested is the binary shipped.
 
-**DIRECTIVE 008: NO INFERIOR ALGORITHMS.**
+**DIRECTIVE 015: EVERY COST MUST EARN ITS PLACE.**  
+Abstractions, dependencies, allocations, runtime dispatch, and background work must justify their cost.
 
-Use the most appropriate algorithm for the actual workload.
+---
 
-**DIRECTIVE 009: NO UNSUPPORTED INSTRUCTIONS.**
+# FINAL ENGINEERING OBJECTIVE
 
-Optimized implementations must be capability-checked.
+IC23-PX requires the fastest correct native executable that can be produced for a declared workload and hardware target.
 
-**DIRECTIVE 010: NO UNMEASURED PERFORMANCE CLAIMS.**
+The program is compiled ahead of time. It does not compile itself, optimize itself, interpret its application logic, generate executable code, invoke a theorem prover, or contact an SMT solver while running.
 
-Performance is established through evidence.
+The build system may spend substantial effort before deployment to optimize the final artifact through target-specific code generation, link-time optimization, profile-guided optimization, and post-link analysis. That work is completed before execution.
 
-**DIRECTIVE 011: NO UNDEFINED BEHAVIOR.**
+The implementation minimizes algorithmic work, data movement, dependency depth, instruction count, branch cost, allocation, synchronization, system calls, and unnecessary runtime machinery. It uses SIMD, concurrency, and architecture-specific instructions when they produce measured benefit for the declared workload.
 
-Undefined behavior is never an optimization.
+Correctness, numerical integrity, and security remain hard constraints. Performance claims are supported by repeatable measurements of the exact release artifact.
 
-**DIRECTIVE 012: NO SECURITY COMPROMISES.**
+**The objective is not to make source code look fast. The objective is to make the compiled program execute as efficiently as the target hardware and workload permit, without violating its contract.**
 
-Security requirements cannot be bypassed for performance.
-
-**DIRECTIVE 013: NO UNCONTROLLED RESOURCE CONSUMPTION.**
-
-Memory, CPU, threads, and communication must be bounded appropriately.
-
-**DIRECTIVE 014: NO UNEXPLAINED COMPLEXITY.**
-
-Complexity must provide measurable or necessary engineering value.
-
-**DIRECTIVE 015: NO EXEMPT PRODUCTION CODE.**
-
-The same engineering standard applies everywhere.
-
+**END OF IC23-PX — EDITION 5.0**
 
 ---
 
@@ -1544,6 +1384,8 @@ A proof of source-level intent is insufficient unless it is connected to the exe
 \Rightarrow \text{Linked Executable}
 \Rightarrow \text{Execution Model}
 \]
+
+The source-to-executable proof and translation-validation work MUST be performed in the separate formal-verification workflow, not as a compiler or linker phase. The candidate executable is first produced by the ordinary ahead-of-time build. The independent verification workflow then consumes and certifies the exact source revision, build inputs, object files, linked executable, and target model. This separation changes only when and where the proof tools run; it does not remove the obligation to prove compiler transformations or binary correspondence, and it does not permit certification of a different or subsequently modified binary.
 
 The chain must account for:
 
@@ -1746,18 +1588,14 @@ Any missing, inconclusive, stale, or failed proof blocks certification and produ
 
 ---
 
-# FINAL ENGINEERING OBJECTIVE
+# FINAL FORMAL-VERIFICATION AND PERFORMANCE OBJECTIVE
 
-IC23 requires every production implementation to achieve the lowest reasonably attainable computational cost while satisfying its correctness, security, portability, numerical, and resource requirements. Every production artifact must also satisfy Part XX: its correctness and complete failure behavior must be established by unbounded formal verification, with the exact executable tied to its formal specification.
+Every production artifact must satisfy Part XX. Formal verification remains mandatory, unbounded within the declared system model, independently checked as specified, and bound to the exact release artifact. Lean 4 is the normative proof environment, HOL4 provides independent assurance, and Z3 discharges applicable verification conditions with independently checked proof evidence.
 
-The software must adapt to the machine rather than assume the machine.
+These tools operate in a separate offline verification workflow. They are not compiler or linker phases, do not participate in ordinary compilation, and are not runtime dependencies of the deployed executable. A successful compile does not satisfy the proof requirement; a missing or inconclusive proof blocks certification.
 
-It must remain functional on constrained hardware while exploiting available capabilities on powerful hardware.
+The resulting executable must be the fastest correct native implementation reasonably attainable for its declared workload and target hardware. Performance optimization does not weaken correctness, security, numerical contracts, resource guarantees, or proof obligations.
 
-It must scale from one processor to large distributed systems where the workload and architecture justify distribution.
+**The objective is maximum measured native-code performance under mandatory, independently checked formal assurance, with no theorem prover or SMT solver in the compilation process or production execution path.**
 
-It must not waste instructions, memory, bandwidth, synchronization, or computational resources without a documented reason.
-
-**The target is maximum formally verified performance, minimum unnecessary overhead, universal hardware adaptability, exhaustive failure accounting within a declared system model, and zero tolerance for unproved production behavior except a rigorously demonstrated impossibility exception.**
-
-**END OF IC23 — EDITION 4.0**
+**END OF IC23-PX — EDITION 5.1**
