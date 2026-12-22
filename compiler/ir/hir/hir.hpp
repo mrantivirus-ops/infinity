@@ -1,0 +1,132 @@
+// HIR: typed, region-based, structured-control-flow IR.
+// Contract basis: INFINITY Design Document v0.4 §8.1/§30 (stage 2). HIR is
+// typed operations with results, explicit operand lists, nested regions,
+// SSA values, structured `hir.if`/`hir.loop` operations, and per-operation
+// effect summaries. It is SSA-like without a flattened global CFG.
+// Representation choice recorded in docs/decisions.md: mutable source
+// variables are modeled as explicit memory slots (Alloca/Load/Store), which
+// Design §30.5 permits, so loop-carried SSA value sets are empty in v0.1.
+// Invariants: §30.10. No target registers, stack offsets, or encoded opcodes.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "compiler/diagnostics/diagnostics.hpp"
+#include "compiler/ir/common/ids.hpp"
+#include "compiler/ir/common/type_table.hpp"
+#include "compiler/ir/logical/logical_ir.hpp"
+#include "compiler/source/source_manager.hpp"
+
+namespace infinity::ir::hir {
+
+// Effect summary (§30.7). Descriptive; the explicit effect-token graph
+// appears in SoN, not here.
+enum class Effect : std::uint8_t {
+    Pure,
+    Reads,
+    Writes,
+    Allocates,
+    Frees,
+    Calls,   // may read+write memory and call onward (§30.7 conservative rule)
+};
+
+enum class HOpcode : std::uint16_t {
+    // Constants and inputs
+    ConstInt, ConstFloat, ConstBool, ConstNull, Param, GlobalRef,
+    // Memory (§30.3)
+    Alloca,   // local slot
+    Load, Store,
+    // Arithmetic (wrapping semantics recorded per §32.7 and
+    // docs/decisions.md)
+    Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr,
+    Neg, Not, BitNot,
+    // Comparisons and conversions
+    Cmp,
+    Cast,     // conversion node carrying the LogicalIR record (§29.7)
+    PtrOffset,  // element-scaled pointer arithmetic (byte scaling resolved
+                // before MIR per §32.9)
+    PtrDiff,
+    // Calls (§30.8: resolved callee FunctionId, semantic signature)
+    Call,
+    // Structured control (§30.4)
+    If,       // regions: then (regionA), else (regionB, optional)
+    Loop,     // region: body (regionA)
+};
+
+enum class CmpKind : std::uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
+
+enum class TermKind : std::uint8_t { Yield, Return, Break, Continue };
+
+struct HInstr {
+    HOpcode opcode{HOpcode::ConstInt};
+    ir::ValueId result{ir::ValueId::Invalid};  // Invalid when op has no result
+    std::vector<ir::ValueId> operands;
+    ir::TypeId type{ir::TypeId::Invalid};      // result type where applicable
+    std::int64_t intImm{0};
+    double floatImm{0.0};
+    bool boolImm{false};
+    CmpKind cmpKind{CmpKind::Eq};
+    Effect effect{Effect::Pure};
+    ir::FunctionId callee{ir::FunctionId::Invalid};
+    ir::SymbolId symbol{ir::SymbolId::Invalid};
+    ir::TypeId storeType{ir::TypeId::Invalid};  // loaded/stored value type
+    ir::RegionId regionA{ir::RegionId::Invalid};  // then/body region of If/Loop
+    ir::RegionId regionB{ir::RegionId::Invalid};  // else region of If
+    source::SourceSpan span{};
+};
+
+struct HTerm {
+    TermKind kind{TermKind::Yield};
+    std::vector<ir::ValueId> values;  // yielded/returned values
+    source::SourceSpan span{};
+};
+
+// A region: entry parameters (empty in the v0.1 subset; kept per §30.2),
+// ordered operations, one terminator (§30.2).
+struct HRegion {
+    ir::RegionId id{ir::RegionId::Invalid};
+    std::vector<std::pair<ir::ValueId, ir::TypeId>> params;
+    std::vector<HInstr> ops;
+    HTerm term;
+};
+
+struct HFunction {
+    ir::FunctionId function{ir::FunctionId::Invalid};
+    std::string name;
+    std::vector<std::pair<ir::ValueId, ir::TypeId>> params;
+    ir::TypeId returnType{ir::TypeId::Invalid};
+    std::vector<HRegion> regions;  // index 0 is the function body region
+    source::SourceSpan span{};
+};
+
+struct HModule {
+    std::vector<HFunction> functions;
+    std::vector<std::pair<ir::SymbolId, ir::TypeId>> globals;  // symbol + type
+};
+
+// LogicalIR -> HIR lowering (§27.6).
+[[nodiscard]] std::unique_ptr<HModule> lowerToHIR(const logical::LogicalModule&,
+                                                  const semantic::AnalysisResult&,
+                                                  ir::TypeTable&,
+                                                  diag::DiagnosticEngine&);
+
+// Deterministic textual dump (§28.6) in the documented example style (§32.15):
+// `func @name(%p: i32) -> i32 { ... hir.if ... hir.yield ... }`.
+[[nodiscard]] std::string dump(const HModule&, const ir::TypeTable&);
+
+// Verifier (§28.5, §30.10): operand/result types valid; every SSA use refers
+// to a definition produced before it in the same region or to a dominating
+// region (§30.5 region rules); regions terminate exactly once; non-pure ops
+// carry effect summaries; no source-level For/compound-assign constructs
+// remain; provenance present.
+[[nodiscard]] logical::VerificationResult verify(const HModule&,
+                                                 const ir::TypeTable&,
+                                                 const semantic::AnalysisResult&);
+
+[[nodiscard]] logical::VerificationResult verifyPassTransition(
+    const logical::LogicalModule& input, const HModule& output);
+
+}  // namespace infinity::ir::hir
