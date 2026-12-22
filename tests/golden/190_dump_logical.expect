@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--dump-logical"
+  ],
+  "exit": 0,
+  "stdout": "#1 LitInt"
+}

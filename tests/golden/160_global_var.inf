@@ -1,0 +1,6 @@
+u64 counter;
+i32 main() {
+    counter = 7;
+    counter = counter + 5;
+    return counter as i32;
+}

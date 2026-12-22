@@ -129,4 +129,14 @@ struct HModule {
 [[nodiscard]] logical::VerificationResult verifyPassTransition(
     const logical::LogicalModule& input, const HModule& output);
 
+// §28.5 verifier-framework entry points over ir::VerifierContext
+// (severity Ice; one report per finding; ALL findings collected). Added
+// additively to the tracked contract per the recorded wave-1 decision; see
+// docs/reports/wave1-hir.md. verifyFunction takes the owning module because
+// GlobalRef operations resolve their symbol against the module global table.
+void verifyModule(const HModule&, const ir::TypeTable&,
+                  const semantic::AnalysisResult&, const ir::VerifierContext&);
+void verifyFunction(const HModule&, const HFunction&, const ir::TypeTable&,
+                    const semantic::AnalysisResult&, const ir::VerifierContext&);
+
 }  // namespace infinity::ir::hir

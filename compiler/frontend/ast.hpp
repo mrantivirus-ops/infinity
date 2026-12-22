@@ -52,6 +52,11 @@ enum class AstKind : std::uint8_t {
 };
 
 struct AstNode {
+    // Virtual destructor: nodes are owned through the base pointer
+    // (std::unique_ptr<AstNode> in containers) and destroyed as the
+    // derived node; without this the delete is a type mismatch (UB).
+    virtual ~AstNode() = default;
+
     AstKind kind{AstKind::TranslationUnit};
     source::SourceSpan span{};
 };

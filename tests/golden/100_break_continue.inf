@@ -1,0 +1,13 @@
+i32 main() {
+    u64 total = 0;
+    for (u64 i = 0; i < 100; i = i + 1) {
+        if (i == 5) {
+            break;
+        }
+        if (i % 2 == 0) {
+            continue;
+        }
+        total = total + i;
+    }
+    return total as i32;
+}

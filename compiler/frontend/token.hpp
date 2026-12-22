@@ -9,6 +9,12 @@
 
 #include "compiler/source/source_manager.hpp"
 
+// Forward declaration (self-sufficiency: this header may be included without
+// diagnostics.hpp; tokenize only references the engine by reference).
+namespace infinity::diag {
+class DiagnosticEngine;
+}  // namespace infinity::diag
+
 namespace infinity::frontend {
 
 enum class TokenKind : std::uint8_t {
@@ -66,7 +72,7 @@ struct LexerOutput {
 };
 
 LexerOutput tokenize(const source::SourceManager&, source::FileId,
-                     struct diag::DiagnosticEngine&);
+                     diag::DiagnosticEngine&);
 
 // Deterministic token rendering used by golden tests and dumps.
 [[nodiscard]] std::string tokenDebugText(const Token&);

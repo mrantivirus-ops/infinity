@@ -1,0 +1,1842 @@
+// LIR implementation: MIR -> pre-RA LIR lowering, deterministic dump, and the
+// pre-RA / post-RA verifiers.
+// Contract basis: INFINITY Design Document v0.4 §8.1/§33 (stage 5), §27.4
+// (delegated lowering boundary), §27.3 rule 2 (every stage is verifiable),
+// §28.5 (verification model: findings name the owning function, object class
+// and ID, failed invariant, and source provenance), §28.6 (deterministic
+// textual dump), §32.15 (dump style), §33.14 (pre-RA invariants), §33.8/
+// §34.5 (instruction descriptors are declarative target data), §35.6
+// (ABISignature is the single source of truth for caller and callee
+// lowering).
+//
+// Boundary statement (Design §1.2, §27.2, §33.15-33.16, §46.1-2): this file
+// performs only the DELEGATED part of target lowering: a mechanical 1:1
+// mapping of the v0.1 MIR subset onto the reference profile's documented
+// machine-op vocabulary (§33.8 descriptor database), plus mechanical
+// legalization — frame objects for alloca slots, byte-offset pointer
+// arithmetic, logical register classes from semantic types, ABI
+// argument/result register copies, call-clobber masks, and the algebraic
+// remainder expansion. It implements no instruction-selection and no
+// register-allocation algorithm; those are owner-reserved and exposed only
+// as interfaces in compiler/codegen/backend.hpp.
+//
+// Value mapping (§33.6): every MIR ValueId of a function maps to one
+// VRegId, allocated deterministically in first-encounter order over the
+// block/parameter/instruction walk. Register classes come from the semantic
+// type through the target data-layout service: f32 -> FPR32, f64 -> FPR64,
+// pointers/i64/u64/size/uintptr -> GPR64 (width 64), <=4-byte integers and
+// bool -> GPR32 with the exact storage width (bool occupies 8 storage bits;
+// its logical width of 1 is a type-system fact, not a machine-operand
+// width). Lowering temporaries (remainder expansion, width widening, the
+// return-value pin) get fresh vregs in emission order after their cause.
+#include "compiler/ir/lir/lir.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace infinity::ir::lir {
+namespace {
+
+using target::InstrDesc;
+using target::OpdSlotKind;
+using target::OpdSpec;
+using target::RegBank;
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t raw(ir::VRegId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::uint32_t raw(ir::ValueId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::uint32_t raw(ir::BlockId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::uint32_t raw(ir::InstructionId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::uint32_t raw(ir::RegisterId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::uint32_t raw(ir::SymbolId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::uint32_t raw(ir::FunctionId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+constexpr std::int32_t raw(ir::FrameIndex id) noexcept {
+    return static_cast<std::int32_t>(id);
+}
+
+// Reference-profile mnemonics, mirroring the §33.8 descriptor database of
+// target_model.cpp (the dump takes no TargetMachine, so the vocabulary is
+// mirrored locally; both spell from the same documented table).
+std::string_view mnemonic(LOp op) noexcept {
+    switch (op) {
+        case LOp::MovImm: return "movimm";
+        case LOp::Mov: return "mov";
+        case LOp::Add: return "add";
+        case LOp::Sub: return "sub";
+        case LOp::Mul: return "mul";
+        case LOp::DivU: return "divu";
+        case LOp::DivS: return "divs";
+        case LOp::And: return "and";
+        case LOp::Or: return "or";
+        case LOp::Xor: return "xor";
+        case LOp::Shl: return "shl";
+        case LOp::ShrS: return "shrs";
+        case LOp::ShrU: return "shru";
+        case LOp::Neg: return "neg";
+        case LOp::Not: return "not";
+        case LOp::FAdd: return "fadd";
+        case LOp::FSub: return "fsub";
+        case LOp::FMul: return "fmul";
+        case LOp::FDiv: return "fdiv";
+        case LOp::Cmp: return "cmp";
+        case LOp::BrCond: return "brcond";
+        case LOp::Br: return "br";
+        case LOp::Ret: return "ret";
+        case LOp::Load: return "load";
+        case LOp::Store: return "store";
+        case LOp::Call: return "call";
+        case LOp::FrameAddr: return "frameaddr";
+        case LOp::FrameLoad: return "frameload";
+        case LOp::FrameStore: return "framestore";
+        case LOp::GlobalAddr: return "globaladdr";
+        case LOp::AdrAdd: return "adradd";
+        case LOp::CallFrameSetup: return "callframesetup";
+        case LOp::Unreachable: return "unreachable";
+        case LOp::Sext: return "sext";
+        case LOp::Zext: return "zext";
+        case LOp::Trunc: return "trunc";
+        case LOp::FpExt: return "fpext";
+        case LOp::FpTrunc: return "fptrunc";
+        case LOp::IntToFp: return "inttofp";
+        case LOp::FpToInt: return "fptoint";
+    }
+    return "?op";
+}
+
+std::string_view cmpKindName(mir::CmpKind kind) noexcept {
+    switch (kind) {
+        case mir::CmpKind::Eq: return "eq";
+        case mir::CmpKind::Ne: return "ne";
+        case mir::CmpKind::Lt: return "lt";
+        case mir::CmpKind::Le: return "le";
+        case mir::CmpKind::Gt: return "gt";
+        case mir::CmpKind::Ge: return "ge";
+    }
+    return "?cmp";
+}
+
+std::string_view regClassName(RegClass regClass) noexcept {
+    switch (regClass) {
+        case RegClass::GPR32: return "gpr32";
+        case RegClass::GPR64: return "gpr64";
+        case RegClass::FPR32: return "fpr32";
+        case RegClass::FPR64: return "fpr64";
+    }
+    return "?class";
+}
+
+std::string_view frameCategoryName(FrameCategory category) noexcept {
+    switch (category) {
+        case FrameCategory::LocalSlot: return "local";
+        case FrameCategory::OutgoingArg: return "outgoing";
+        case FrameCategory::SpillSlot: return "spill";
+        case FrameCategory::CalleeSaveSlot: return "calleesave";
+        case FrameCategory::IncomingArg: return "incoming";
+    }
+    return "?frame";
+}
+
+std::string_view relocKindName(RelocKind kind) noexcept {
+    switch (kind) {
+        case RelocKind::Abs64: return "abs64";
+        case RelocKind::PCRel32: return "pcrel32";
+        case RelocKind::GotPCRel32: return "gotpcrel32";
+        case RelocKind::PltRel32: return "pltrel32";
+    }
+    return "?reloc";
+}
+
+// Bank of a logical register class (§33.6/§33.7).
+constexpr RegBank classBank(RegClass regClass) noexcept {
+    switch (regClass) {
+        case RegClass::GPR32:
+        case RegClass::GPR64:
+            return RegBank::GPR;
+        case RegClass::FPR32:
+        case RegClass::FPR64:
+            return RegBank::FPR;
+    }
+    return RegBank::Any;
+}
+
+std::string_view slotKindName(OpdSlotKind kind) noexcept {
+    switch (kind) {
+        case OpdSlotKind::Reg: return "reg";
+        case OpdSlotKind::Imm: return "imm";
+        case OpdSlotKind::IntImm: return "intimm";
+        case OpdSlotKind::FpImm: return "fpimm";
+        case OpdSlotKind::BlockRef: return "blockref";
+        case OpdSlotKind::FrameIdx: return "frameidx";
+        case OpdSlotKind::SymbolRef: return "symbolref";
+        case OpdSlotKind::SymbolOrReloc: return "symbolorreloc";
+        case OpdSlotKind::RegMaskOp: return "regmask";
+        case OpdSlotKind::MemOp: return "memop";
+        case OpdSlotKind::RelocOp: return "relocop";
+        case OpdSlotKind::MetadataOp: return "metadata";
+    }
+    return "?slot";
+}
+
+// Shortest round-trip rendering of a double (deterministic; <charconv>).
+std::string formatFloat(double value) {
+    char buffer[64];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    return std::string(buffer, result.ptr);
+}
+
+std::string formatHex(std::uint64_t value) {
+    char buffer[24];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
+    return std::string(buffer, result.ptr);
+}
+
+// §33.9 call-clobber mask: one bit per root allocation register of the
+// profile (bits 0..15 GPR roots, bits 32..47 XMM roots), set for every
+// caller-clobbered root. Computed from the target's bank tables, never from
+// host data (§34.2).
+std::uint64_t computeClobberMask(const target::TargetMachine& machine) {
+    const std::vector<ir::RegisterId> clobbered = machine.callerClobberedRegisterIds();
+    std::uint64_t mask = 0;
+    const std::vector<ir::RegisterId> gprRoots = machine.bankRegisters(RegBank::GPR, 64);
+    for (std::size_t i = 0; i < gprRoots.size(); ++i) {
+        if (i >= 16) {
+            break;  // documented mask layout covers GPR root bits 0..15
+        }
+        if (std::find(clobbered.begin(), clobbered.end(), gprRoots[i]) != clobbered.end()) {
+            mask |= std::uint64_t{1} << i;
+        }
+    }
+    const std::vector<ir::RegisterId> fprRoots = machine.bankRegisters(RegBank::FPR, 128);
+    for (std::size_t i = 0; i < fprRoots.size(); ++i) {
+        if (i >= 32) {
+            break;  // XMM root bits 32..47 stay inside the 64-bit mask
+        }
+        if (std::find(clobbered.begin(), clobbered.end(), fprRoots[i]) != clobbered.end()) {
+            mask |= std::uint64_t{1} << (32 + i);
+        }
+    }
+    return mask;
+}
+
+// ---------------------------------------------------------------------------
+// MIR -> pre-RA LIR lowering (one function at a time)
+// ---------------------------------------------------------------------------
+
+class FnLowering {
+public:
+    FnLowering(const mir::MFunction& mf, const semantic::AnalysisResult& analysis,
+               ir::TypeTable& types, const target::TargetMachine& machine,
+               diag::DiagnosticEngine& diags)
+        : mf_(mf), analysis_(analysis), types_(types), machine_(machine), diags_(diags) {
+        clobberMask_ = computeClobberMask(machine);
+    }
+
+    // Lowers one MIR function into `out`. Collects every lowering defect
+    // (never early-returns on the first); returns false when any was found.
+    bool run(LFunction& out) {
+        out_ = &out;
+        out.function = mf_.function;
+        const semantic::FuncInfo* info = analysis_.findFunction(mf_.function);
+        out.name = info != nullptr ? info->name : mf_.name;
+        out.span = info != nullptr ? info->span : mf_.span;
+        fnSpan_ = out.span;
+        returnType_ = info != nullptr ? info->returnType : mf_.returnType;
+        const std::vector<ir::TypeId>& paramTypes =
+            info != nullptr ? info->paramTypes : mf_.paramTypes;
+        // §33.3/§35.6: entry 0 of the ABI signature table is the function's
+        // own signature — the same record the driver classifies, so caller
+        // and callee lower from one source of truth.
+        out.abiSignatures.push_back(
+            abi::classify(mf_.function, out.name, paramTypes, returnType_, types_, machine_));
+        for (std::size_t b = 0; b < mf_.blocks.size(); ++b) {
+            entry_ = b == 0;  // block 0 is the entry (§32.3)
+            const mir::MBlock& block = mf_.blocks[b];
+            out.blocks.emplace_back();
+            block_ = &out.blocks.back();
+            block_->id = block.id;
+            if (entry_) {
+                emitEntryPrelude(block);
+            }
+            for (const std::pair<ir::ValueId, ir::TypeId>& param : block.params) {
+                (void)defineValue(param.first, param.second, fnSpan_);
+            }
+            for (const mir::MInstr& instr : block.instrs) {
+                lowerInstr(instr);
+            }
+            lowerTerm(block.term);
+        }
+        return !failed_;
+    }
+
+private:
+    // --- diagnostics -------------------------------------------------------
+
+    void fail(source::SourceSpan span, const std::string& message) {
+        failed_ = true;
+        diag::Diagnostic diagnostic;
+        diagnostic.severity = diag::Severity::Error;
+        diagnostic.code = diag::DiagCode::IrLoweringError;
+        diagnostic.span = span;
+        diagnostic.message = "lir lowering: " + message;
+        diags_.report(std::move(diagnostic));
+    }
+
+    // --- vreg bookkeeping --------------------------------------------------
+
+    ir::VRegId newVReg(RegClass regClass, std::uint32_t width, source::SourceSpan span) {
+        VRegInfo info;
+        info.id = ir::VRegId(nextVReg_);
+        nextVReg_ += 1u;
+        info.regClass = regClass;
+        info.widthBits = width;
+        info.span = span;
+        out_->vregs.push_back(info);
+        return info.id;
+    }
+
+    // First-encounter interning of a MIR value with its semantic type.
+    ir::VRegId defineValue(ir::ValueId value, ir::TypeId type, source::SourceSpan span) {
+        const auto it = valueVReg_.find(raw(value));
+        if (it != valueVReg_.end()) {
+            return it->second;
+        }
+        const ir::VRegId id = newVReg(classFor(type), widthFor(type), span);
+        valueVReg_.emplace(raw(value), id);
+        valueTypes_.emplace(raw(value), type);
+        return id;
+    }
+
+    // Use-side lookup: interns unknown values with the default class (a
+    // use without a prior definition is malformed MIR; the MIR verifier
+    // owns that diagnosis, this keeps the lowering total).
+    ir::VRegId vregOf(ir::ValueId value, source::SourceSpan span) {
+        const auto it = valueVReg_.find(raw(value));
+        if (it != valueVReg_.end()) {
+            return it->second;
+        }
+        return newVReg(RegClass::GPR64, 64u, span);
+    }
+
+    ir::TypeId typeOfValue(ir::ValueId value) const {
+        const auto it = valueTypes_.find(raw(value));
+        return it == valueTypes_.end() ? ir::TypeId::Invalid : it->second;
+    }
+
+    std::uint32_t vregWidth(ir::VRegId id) const {
+        return out_->vregs[static_cast<std::size_t>(raw(id)) - 1].widthBits;
+    }
+
+    // --- emission ----------------------------------------------------------
+
+    LInstr& emit(LOp op, source::SourceSpan span) {
+        LInstr& instr = block_->instrs.emplace_back();
+        instr.id = ir::InstructionId(nextInstr_);
+        nextInstr_ += 1u;
+        instr.op = op;
+        instr.span = span;
+        return instr;
+    }
+
+    void finishSimple(LOp op, ir::VRegId source, ir::VRegId result, RegClass resultClass,
+                      source::SourceSpan span) {
+        LInstr& instr = emit(op, span);
+        instr.operands.push_back(LOperand{source});
+        instr.result = result;
+        instr.resultClass = resultClass;
+    }
+
+    void finishBinary(LOp op, ir::VRegId lhs, ir::VRegId rhs, ir::VRegId result,
+                      RegClass resultClass, source::SourceSpan span) {
+        LInstr& instr = emit(op, span);
+        instr.operands.push_back(LOperand{lhs});
+        instr.operands.push_back(LOperand{rhs});
+        instr.result = result;
+        instr.resultClass = resultClass;
+    }
+
+    // --- type facts (target data-layout service, §34.3) --------------------
+
+    RegClass classFor(ir::TypeId type) const {
+        if (types_.isFloat(type)) {
+            return types_.info(type).prim == ir::PrimKind::F32 ? RegClass::FPR32
+                                                               : RegClass::FPR64;
+        }
+        if (types_.isPointer(type)) {
+            return RegClass::GPR64;
+        }
+        const std::uint32_t size = machine_.sizeOfScalar(types_.info(type).prim);
+        return size >= 8u ? RegClass::GPR64 : RegClass::GPR32;
+    }
+
+    std::uint32_t widthFor(ir::TypeId type) const {
+        if (types_.isPointer(type)) {
+            return 64u;  // LP64 address model (§34.3)
+        }
+        // Storage width: bool occupies 8 storage bits; the logical width of
+        // 1 is a type-system fact, not a machine-operand width.
+        return machine_.sizeOfScalar(types_.info(type).prim) * 8u;
+    }
+
+    std::uint32_t sizeOfType(ir::TypeId type) const {
+        if (types_.isPointer(type)) {
+            return machine_.pointerSize;
+        }
+        return machine_.sizeOfScalar(types_.info(type).prim);
+    }
+
+    std::uint32_t alignOfType(ir::TypeId type) const {
+        if (types_.isPointer(type)) {
+            return machine_.pointerAlign();
+        }
+        return machine_.alignOfScalar(types_.info(type).prim);
+    }
+
+    // --- instruction walk --------------------------------------------------
+
+    void lowerInstr(const mir::MInstr& instr) {
+        // Deterministic first-use interning: operands before results.
+        for (const ir::ValueId operand : instr.operands) {
+            (void)vregOf(operand, instr.span);
+        }
+        switch (instr.opcode) {
+            case mir::MOpcode::Const: emitConst(instr); break;
+            case mir::MOpcode::Param: emitParam(instr); break;
+            case mir::MOpcode::GlobalRef: emitGlobalRef(instr); break;
+            case mir::MOpcode::AddWrap: emitBinary(instr, LOp::Add, LOp::FAdd); break;
+            case mir::MOpcode::SubWrap: emitBinary(instr, LOp::Sub, LOp::FSub); break;
+            case mir::MOpcode::MulWrap: emitBinary(instr, LOp::Mul, LOp::FMul); break;
+            case mir::MOpcode::Div: emitDiv(instr); break;
+            case mir::MOpcode::Rem: emitRem(instr); break;
+            case mir::MOpcode::BitAnd: emitBinary(instr, LOp::And); break;
+            case mir::MOpcode::BitOr: emitBinary(instr, LOp::Or); break;
+            case mir::MOpcode::BitXor: emitBinary(instr, LOp::Xor); break;
+            case mir::MOpcode::ShlWrap: emitBinary(instr, LOp::Shl); break;
+            case mir::MOpcode::ShrWrap: emitShr(instr); break;
+            case mir::MOpcode::NegWrap: emitNeg(instr); break;
+            case mir::MOpcode::Not: emitUnary(instr, LOp::Not); break;
+            case mir::MOpcode::BitNot: emitUnary(instr, LOp::Not); break;
+            case mir::MOpcode::Cmp: emitCmp(instr); break;
+            case mir::MOpcode::Cast: emitCast(instr, castFromType(instr)); break;
+            case mir::MOpcode::PtrAddByte: emitPtrAddByte(instr); break;
+            case mir::MOpcode::PtrDiff: emitBinary(instr, LOp::Sub); break;
+            case mir::MOpcode::PtrToInt: emitCast(instr, ptrFromType(instr)); break;
+            case mir::MOpcode::IntToPtr: emitCast(instr, intFromType(instr)); break;
+            case mir::MOpcode::Alloca: emitAlloca(instr); break;
+            case mir::MOpcode::Load: emitLoad(instr); break;
+            case mir::MOpcode::Store: emitStore(instr); break;
+            case mir::MOpcode::Call: emitCall(instr); break;
+            default:
+                // Stage legality (§27.3 rule 2): a MIR opcode outside the
+                // documented v0.1 subset — for instance a pre-MIR
+                // element-scaled pointer-offset form — is not legalizable
+                // here and is reported, never silently dropped.
+                fail(instr.span, "MIR opcode " +
+                                     std::to_string(static_cast<unsigned>(instr.opcode)) +
+                                     " is outside the v0.1 lowering subset");
+                break;
+        }
+    }
+
+    // Cast source types: the operand's type is recorded at its definition.
+    ir::TypeId castFromType(const mir::MInstr& instr) const {
+        if (instr.operands.empty()) {
+            return instr.type;
+        }
+        const ir::TypeId from = typeOfValue(instr.operands[0]);
+        return ir::valid(from) ? from : instr.type;
+    }
+
+    ir::TypeId ptrFromType(const mir::MInstr& instr) const {
+        // PtrToInt's operand is a pointer; a missing record falls back to
+        // the 64-bit address model so the width logic still applies.
+        if (!instr.operands.empty()) {
+            const ir::TypeId from = typeOfValue(instr.operands[0]);
+            if (ir::valid(from)) {
+                return from;
+            }
+        }
+        return types_.pointerTo(types_.prim(ir::PrimKind::I64), false);
+    }
+
+    ir::TypeId intFromType(const mir::MInstr& instr) const {
+        if (!instr.operands.empty()) {
+            const ir::TypeId from = typeOfValue(instr.operands[0]);
+            if (ir::valid(from)) {
+                return from;
+            }
+        }
+        return types_.prim(ir::PrimKind::I64);
+    }
+
+    void emitConst(const mir::MInstr& instr) {
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        LInstr& li = emit(LOp::MovImm, instr.span);
+        if (types_.isFloat(instr.type)) {
+            li.operands.push_back(LOperand{instr.floatImm});
+        } else {
+            li.operands.push_back(LOperand{instr.intImm});
+            if (ir::valid(instr.result)) {
+                // Constant record for byte-offset resolution (PtrAddByte).
+                valueConst_.emplace(raw(instr.result), instr.intImm);
+            }
+        }
+        li.result = result;
+        li.resultClass = classFor(instr.type);
+    }
+
+    void emitParam(const mir::MInstr& instr) {
+        if (!entry_) {
+            fail(instr.span, "param origin marker outside the entry block");
+            return;
+        }
+        materializeParam(paramCounter_, instr.result, instr.type, instr.span);
+        paramCounter_ += 1u;
+    }
+
+    // Entry prelude: the entry block's block parameters are the function's
+    // parameters; parameters without an origin-marker instruction are
+    // materialized from their ABI locations here (§33.9/§35.6).
+    void emitEntryPrelude(const mir::MBlock& entry) {
+        std::unordered_set<std::uint32_t> markers;
+        for (const mir::MInstr& instr : entry.instrs) {
+            if (instr.opcode == mir::MOpcode::Param && ir::valid(instr.result)) {
+                markers.insert(raw(instr.result));
+            }
+        }
+        for (std::size_t index = 0; index < entry.params.size(); ++index) {
+            const std::pair<ir::ValueId, ir::TypeId>& param = entry.params[index];
+            if (markers.count(raw(param.first)) != 0) {
+                continue;
+            }
+            materializeParam(static_cast<std::uint32_t>(index), param.first, param.second,
+                             fnSpan_);
+        }
+    }
+
+    // ABI lowering (§33.9/§35.14): register-piece parameters are moved from
+    // the incoming argument register; stack-piece parameters are loaded from
+    // their incoming-argument home (§33.11 frame object). This is location
+    // selection by the ABI record, not instruction selection.
+    void materializeParam(std::uint32_t index, ir::ValueId value, ir::TypeId type,
+                          source::SourceSpan span) {
+        if (out_->abiSignatures.empty()) {
+            fail(span, "function has no ABI signature record");
+            return;
+        }
+        const abi::ABISignature& signature = out_->abiSignatures[0];
+        if (static_cast<std::size_t>(index) >= signature.params.size()) {
+            fail(span, "function parameter exceeds the ABI signature parameter list");
+            return;
+        }
+        const abi::ABIPiece& piece = signature.params[index];
+        switch (piece.kind) {
+            case abi::PieceLocationKind::GPReg: {
+                const std::vector<ir::RegisterId> regs = machine_.gpArgRegisterIds();
+                if (static_cast<std::size_t>(piece.index) >= regs.size()) {
+                    fail(span, "GP argument register index is out of range");
+                    return;
+                }
+                const ir::VRegId result = defineValue(value, type, span);
+                LInstr& li = emit(LOp::Mov, span);
+                li.operands.push_back(LOperand{regs[piece.index]});
+                li.result = result;
+                li.resultClass = classFor(type);
+                return;
+            }
+            case abi::PieceLocationKind::FPReg: {
+                const std::vector<ir::RegisterId> regs = machine_.fpArgRegisterIds();
+                if (static_cast<std::size_t>(piece.index) >= regs.size()) {
+                    fail(span, "FP argument register index is out of range");
+                    return;
+                }
+                const ir::VRegId result = defineValue(value, type, span);
+                LInstr& li = emit(LOp::Mov, span);
+                li.operands.push_back(LOperand{regs[piece.index]});
+                li.result = result;
+                li.resultClass = classFor(type);
+                return;
+            }
+            case abi::PieceLocationKind::Stack: {
+                // Incoming argument home (§33.11); the frame offset itself
+                // is frame-lowering data, not pre-RA data.
+                FrameObject object;
+                object.index = ir::FrameIndex(nextFrame_);
+                nextFrame_ += 1;
+                object.size = sizeOfType(type);
+                object.alignment = alignOfType(type);
+                object.category = FrameCategory::IncomingArg;
+                object.span = span;
+                out_->frame.push_back(object);
+                const ir::VRegId result = defineValue(value, type, span);
+                LInstr& li = emit(LOp::FrameLoad, span);
+                li.operands.push_back(LOperand{object.index});
+                li.operands.push_back(LOperand{std::int64_t{0}});
+                li.result = result;
+                li.resultClass = classFor(type);
+                return;
+            }
+            case abi::PieceLocationKind::RetReg:
+                fail(span, "parameter is classified into the result register");
+                return;
+        }
+    }
+
+    void emitGlobalRef(const mir::MInstr& instr) {
+        if (!ir::valid(instr.symbol)) {
+            fail(instr.span, "global reference has no symbol");
+            return;
+        }
+        // The address is a GPR64 value; the record keeps pointer form for
+        // downstream type queries regardless of the MIR field convention.
+        const ir::TypeId ptrType = types_.isPointer(instr.type)
+                                       ? instr.type
+                                       : types_.pointerTo(instr.type, false);
+        const ir::VRegId result = defineValue(instr.result, ptrType, instr.span);
+        LInstr& li = emit(LOp::GlobalAddr, instr.span);
+        li.operands.push_back(LOperand{instr.symbol});
+        li.result = result;
+        li.resultClass = RegClass::GPR64;
+    }
+
+    void emitAlloca(const mir::MInstr& instr) {
+        const ir::TypeId pointee = types_.isPointer(instr.type)
+                                       ? types_.info(instr.type).pointee
+                                       : instr.type;
+        const std::uint32_t size = sizeOfType(pointee);
+        if (size == 0u) {
+            fail(instr.span, "alloca of a zero-size type");
+            return;
+        }
+        FrameObject object;
+        object.index = ir::FrameIndex(nextFrame_);
+        nextFrame_ += 1;
+        object.size = size;
+        object.alignment = alignOfType(pointee);
+        object.category = FrameCategory::LocalSlot;
+        object.span = instr.span;
+        out_->frame.push_back(object);
+        const ir::TypeId ptrType = types_.isPointer(instr.type)
+                                       ? instr.type
+                                       : types_.pointerTo(pointee, false);
+        const ir::VRegId result = defineValue(instr.result, ptrType, instr.span);
+        LInstr& li = emit(LOp::FrameAddr, instr.span);
+        li.operands.push_back(LOperand{object.index});
+        li.result = result;
+        li.resultClass = RegClass::GPR64;
+    }
+
+    void emitLoad(const mir::MInstr& instr) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "load has no address operand");
+            return;
+        }
+        MemOperand mem;
+        mem.base = vregOf(instr.operands[0], instr.span);
+        mem.accessSize = instr.accessSize;
+        mem.accessAlign = instr.accessAlign;
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        LInstr& li = emit(LOp::Load, instr.span);
+        li.operands.push_back(LOperand{mem});
+        li.result = result;
+        li.resultClass = classFor(instr.type);
+    }
+
+    void emitStore(const mir::MInstr& instr) {
+        if (instr.operands.size() < 2) {
+            fail(instr.span, "store needs an address and a value operand");
+            return;
+        }
+        // MIR store operands are [address, value]; the pointer-typed operand
+        // is the address, so either operand convention survives the boundary.
+        std::size_t addressIndex = 0;
+        std::size_t valueIndex = 1;
+        const ir::TypeId first = typeOfValue(instr.operands[0]);
+        const ir::TypeId second = typeOfValue(instr.operands[1]);
+        if (types_.isPointer(second) && !types_.isPointer(first)) {
+            addressIndex = 1;
+            valueIndex = 0;
+        }
+        MemOperand mem;
+        mem.base = vregOf(instr.operands[addressIndex], instr.span);
+        mem.accessSize = instr.accessSize;
+        mem.accessAlign = instr.accessAlign;
+        LInstr& li = emit(LOp::Store, instr.span);
+        li.operands.push_back(LOperand{vregOf(instr.operands[valueIndex], instr.span)});
+        li.operands.push_back(LOperand{mem});
+    }
+
+    void emitBinary(const mir::MInstr& instr, LOp op) {
+        emitBinary(instr, op, op);
+    }
+
+    void emitBinary(const mir::MInstr& instr, LOp intOp, LOp floatOp) {
+        if (instr.operands.size() < 2) {
+            fail(instr.span, "binary operation needs two operands");
+            return;
+        }
+        const ir::VRegId lhs = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId rhs = vregOf(instr.operands[1], instr.span);
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        // Float-typed arithmetic takes the documented float vocabulary form
+        // (§33.8: FAdd/FSub/FMul/FDiv); the mechanical mapping is still 1:1.
+        const LOp op = types_.isFloat(instr.type) ? floatOp : intOp;
+        finishBinary(op, lhs, rhs, result, classFor(instr.type), instr.span);
+    }
+
+    void emitDiv(const mir::MInstr& instr) {
+        emitBinary(instr, types_.isSigned(instr.type) ? LOp::DivS : LOp::DivU, LOp::FDiv);
+    }
+
+    void emitShr(const mir::MInstr& instr) {
+        emitBinary(instr, types_.isSigned(instr.type) ? LOp::ShrS : LOp::ShrU);
+    }
+
+    void emitRem(const mir::MInstr& instr) {
+        if (instr.operands.size() < 2) {
+            fail(instr.span, "remainder needs two operands");
+            return;
+        }
+        if (types_.isFloat(instr.type)) {
+            // Semantic analysis rejects float remainder (§32.7 integral-only
+            // rule); a float-typed Rem is a stage-legality defect.
+            fail(instr.span, "float remainder has no v0.1 machine-op legalization");
+            return;
+        }
+        // Mechanical algebraic expansion: rem = a - (a / b) * b. The
+        // reference vocabulary has no remainder op; the expansion is
+        // legalization, not instruction selection.
+        const ir::VRegId lhs = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId rhs = vregOf(instr.operands[1], instr.span);
+        const RegClass resultClass = classFor(instr.type);
+        const std::uint32_t width = widthFor(instr.type);
+        const LOp divOp = types_.isSigned(instr.type) ? LOp::DivS : LOp::DivU;
+        const ir::VRegId quotient = newVReg(resultClass, width, instr.span);
+        finishBinary(divOp, lhs, rhs, quotient, resultClass, instr.span);
+        const ir::VRegId product = newVReg(resultClass, width, instr.span);
+        finishBinary(LOp::Mul, quotient, rhs, product, resultClass, instr.span);
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        finishBinary(LOp::Sub, lhs, product, result, resultClass, instr.span);
+    }
+
+    void emitNeg(const mir::MInstr& instr) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "negation needs an operand");
+            return;
+        }
+        if (types_.isFloat(instr.type)) {
+            // The vocabulary has no float negation op; -x legalizes
+            // mechanically as 0.0 - x (same algebraic-expansion class as the
+            // remainder).
+            const RegClass resultClass = classFor(instr.type);
+            const std::uint32_t width = widthFor(instr.type);
+            const ir::VRegId zero = newVReg(resultClass, width, instr.span);
+            LInstr& imm = emit(LOp::MovImm, instr.span);
+            imm.operands.push_back(LOperand{0.0});
+            imm.result = zero;
+            imm.resultClass = resultClass;
+            const ir::VRegId operand = vregOf(instr.operands[0], instr.span);
+            const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+            finishBinary(LOp::FSub, zero, operand, result, resultClass, instr.span);
+            return;
+        }
+        emitUnary(instr, LOp::Neg);
+    }
+
+    void emitUnary(const mir::MInstr& instr, LOp op) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "unary operation needs an operand");
+            return;
+        }
+        const ir::VRegId operand = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        finishSimple(op, operand, result, classFor(instr.type), instr.span);
+    }
+
+    void emitCmp(const mir::MInstr& instr) {
+        if (instr.operands.size() < 2) {
+            fail(instr.span, "comparison needs two operands");
+            return;
+        }
+        const ir::VRegId lhs = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId rhs = vregOf(instr.operands[1], instr.span);
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        LInstr& li = emit(LOp::Cmp, instr.span);
+        li.operands.push_back(LOperand{lhs});
+        li.operands.push_back(LOperand{rhs});
+        li.result = result;
+        li.resultClass = classFor(instr.type);
+        li.cmpKind = instr.cmpKind;  // relation carried from MIR Cmp
+    }
+
+    // Cast legalization by (from, to) widths and banks (§32.7/§32.9): the
+    // ConvKind record is subsumed by the type pair — pointer-to-pointer
+    // conversions (VoidPtrToObjPtr, Qualification) are same-bank moves,
+    // Identity/LiteralAdapt reduce to the width/bank rules, and ExplicitAs
+    // is exactly these rules.
+    void emitCast(const mir::MInstr& instr, ir::TypeId from) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "cast needs an operand");
+            return;
+        }
+        const ir::TypeId to = instr.type;
+        const ir::VRegId source = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId result = defineValue(instr.result, to, instr.span);
+        const RegClass toClass = classFor(to);
+        const bool fromPointer = types_.isPointer(from);
+        const bool toPointer = types_.isPointer(to);
+        const bool fromFloat = types_.isFloat(from);
+        const bool toFloat = types_.isFloat(to);
+        if (fromPointer && toPointer) {
+            finishSimple(LOp::Mov, source, result, toClass, instr.span);
+            return;
+        }
+        if (fromPointer && !toFloat) {
+            // ptr.to_int: LP64 identity or narrowing.
+            if (widthFor(to) == 64u) {
+                finishSimple(LOp::Mov, source, result, toClass, instr.span);
+            } else {
+                finishSimple(LOp::Trunc, source, result, toClass, instr.span);
+            }
+            return;
+        }
+        if (fromPointer && toFloat) {
+            fail(instr.span, "pointer-to-float cast is outside the v0.1 subset");
+            return;
+        }
+        if (!fromFloat && toPointer) {
+            // int.to_ptr: identity after widening narrow integers to the
+            // pointer width.
+            if (widthFor(from) == 64u) {
+                finishSimple(LOp::Mov, source, result, RegClass::GPR64, instr.span);
+                return;
+            }
+            const LOp widen = types_.isSigned(from) ? LOp::Sext : LOp::Zext;
+            const ir::VRegId wide = newVReg(RegClass::GPR64, 64u, instr.span);
+            finishSimple(widen, source, wide, RegClass::GPR64, instr.span);
+            finishSimple(LOp::Mov, wide, result, RegClass::GPR64, instr.span);
+            return;
+        }
+        if (fromFloat && toFloat) {
+            const std::uint32_t fromWidth = widthFor(from);
+            const std::uint32_t toWidth = widthFor(to);
+            if (toWidth > fromWidth) {
+                finishSimple(LOp::FpExt, source, result, toClass, instr.span);
+            } else if (toWidth < fromWidth) {
+                finishSimple(LOp::FpTrunc, source, result, toClass, instr.span);
+            } else {
+                finishSimple(LOp::Mov, source, result, toClass, instr.span);
+            }
+            return;
+        }
+        if (fromFloat) {
+            finishSimple(LOp::FpToInt, source, result, toClass, instr.span);
+            return;
+        }
+        if (toFloat) {
+            finishSimple(LOp::IntToFp, source, result, toClass, instr.span);
+            return;
+        }
+        // integer -> integer
+        const std::uint32_t fromWidth = widthFor(from);
+        const std::uint32_t toWidth = widthFor(to);
+        if (fromWidth == toWidth) {
+            finishSimple(LOp::Mov, source, result, toClass, instr.span);
+        } else if (fromWidth < toWidth) {
+            finishSimple(types_.isSigned(from) ? LOp::Sext : LOp::Zext, source, result,
+                         toClass, instr.span);
+        } else {
+            finishSimple(LOp::Trunc, source, result, toClass, instr.span);
+        }
+    }
+
+    // §32.9 byte-offset pointer arithmetic. The offset is an immediate when
+    // the MIR record carries one (intImm attribute or a constant operand);
+    // a dynamic byte-offset value is widened to the pointer width and
+    // added — mechanical legalization of the documented vocabulary form.
+    void emitPtrAddByte(const mir::MInstr& instr) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "byte-offset pointer arithmetic needs a base operand");
+            return;
+        }
+        const ir::VRegId base = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        if (instr.operands.size() >= 2) {
+            const auto it = valueConst_.find(raw(instr.operands[1]));
+            if (it != valueConst_.end()) {
+                LInstr& li = emit(LOp::AdrAdd, instr.span);
+                li.operands.push_back(LOperand{base});
+                li.operands.push_back(LOperand{it->second});
+                li.result = result;
+                li.resultClass = RegClass::GPR64;
+                return;
+            }
+            const ir::VRegId offset = vregOf(instr.operands[1], instr.span);
+            if (vregWidth(offset) < 64u) {
+                const ir::TypeId offsetType = typeOfValue(instr.operands[1]);
+                const bool signedOffset =
+                    ir::valid(offsetType) && types_.isSigned(offsetType);
+                const ir::VRegId wide = newVReg(RegClass::GPR64, 64u, instr.span);
+                finishSimple(signedOffset ? LOp::Sext : LOp::Zext, offset, wide,
+                             RegClass::GPR64, instr.span);
+                finishBinary(LOp::Add, base, wide, result, RegClass::GPR64, instr.span);
+                return;
+            }
+            finishBinary(LOp::Add, base, offset, result, RegClass::GPR64, instr.span);
+            return;
+        }
+        // Single-operand form: the byte offset is the immediate attribute.
+        LInstr& li = emit(LOp::AdrAdd, instr.span);
+        li.operands.push_back(LOperand{base});
+        li.operands.push_back(LOperand{instr.intImm});
+        li.result = result;
+        li.resultClass = RegClass::GPR64;
+    }
+
+    // §33.9/§35.6: the call site appends its ABISignature to the function's
+    // table and carries the caller-clobber mask.
+    void emitCall(const mir::MInstr& instr) {
+        const semantic::FuncInfo* callee = analysis_.findFunction(instr.callee);
+        if (callee == nullptr) {
+            fail(instr.span, "call callee has no semantic signature record");
+            return;
+        }
+        out_->abiSignatures.push_back(abi::classify(instr.callee, callee->name,
+                                                    callee->paramTypes, callee->returnType,
+                                                    types_, machine_));
+        const std::uint32_t signatureIndex =
+            static_cast<std::uint32_t>(out_->abiSignatures.size() - 1);
+        LInstr& li = emit(LOp::Call, instr.span);
+        li.callee = instr.callee;
+        li.abiSignature = signatureIndex;
+        for (const ir::ValueId arg : instr.operands) {
+            li.operands.push_back(LOperand{vregOf(arg, instr.span)});
+        }
+        li.operands.push_back(LOperand{RegMaskOperand{clobberMask_}});
+        if (!types_.isVoid(instr.type)) {
+            const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+            li.result = result;
+            li.resultClass = classFor(instr.type);
+        }
+    }
+
+    // --- terminators -------------------------------------------------------
+
+    void lowerTerm(const mir::MTerm& term) {
+        switch (term.kind) {
+            case mir::TermKind::Br: {
+                if (term.targets.empty()) {
+                    fail(term.span, "br terminator has no target block");
+                    break;
+                }
+                for (const auto& entry : term.targets) {
+                    for (const ir::ValueId arg : entry.second) {
+                        (void)vregOf(arg, term.span);
+                    }
+                }
+                LInstr& li = emit(LOp::Br, term.span);
+                li.operands.push_back(LOperand{term.targets[0].first});
+                break;
+            }
+            case mir::TermKind::CondBr: {
+                const ir::VRegId cond = vregOf(term.cond, term.span);
+                for (const auto& entry : term.targets) {
+                    for (const ir::ValueId arg : entry.second) {
+                        (void)vregOf(arg, term.span);
+                    }
+                }
+                LInstr& li = emit(LOp::BrCond, term.span);
+                li.operands.push_back(LOperand{cond});
+                if (term.targets.size() < 2) {
+                    fail(term.span, "condbr terminator needs two target blocks");
+                    if (term.targets.empty()) {
+                        break;
+                    }
+                    li.operands.push_back(LOperand{term.targets[0].first});
+                    break;
+                }
+                li.operands.push_back(LOperand{term.targets[0].first});
+                li.operands.push_back(LOperand{term.targets[1].first});
+                break;
+            }
+            case mir::TermKind::Return: {
+                for (const ir::ValueId value : term.returnValues) {
+                    (void)vregOf(value, term.span);
+                }
+                if (!term.returnValues.empty() && !types_.isVoid(returnType_)) {
+                    emitReturn(term.returnValues[0], term.span);
+                } else {
+                    (void)emit(LOp::Ret, term.span);  // void return: no operand
+                }
+                break;
+            }
+            case mir::TermKind::Unreachable:
+                (void)emit(LOp::Unreachable, term.span);
+                break;
+        }
+    }
+
+    // §33.9 result location: the return value is moved into the designated
+    // result register (rax / xmm0 of the reference profile). The pin vreg
+    // carries the fixed-register constraint (§33.6) — the representable
+    // form of "Mov result-vreg -> physical result register" in the LIR
+    // operand model.
+    void emitReturn(ir::ValueId value, source::SourceSpan span) {
+        const ir::VRegId val = vregOf(value, span);
+        const bool floatResult = types_.isFloat(returnType_);
+        const ir::RegisterId phys =
+            floatResult ? machine_.fpResultRegisterId() : machine_.intResultRegisterId();
+        const RegClass resultClass = classFor(returnType_);
+        const std::uint32_t width = widthFor(returnType_);
+        const ir::VRegId pin = newVReg(resultClass, width, span);
+        out_->vregs.back().fixedPhysReg = phys;
+        finishSimple(LOp::Mov, val, pin, resultClass, span);
+        LInstr& li = emit(LOp::Ret, span);
+        li.operands.push_back(LOperand{pin});
+    }
+
+    // --- state -------------------------------------------------------------
+
+    const mir::MFunction& mf_;
+    const semantic::AnalysisResult& analysis_;
+    ir::TypeTable& types_;
+    const target::TargetMachine& machine_;
+    diag::DiagnosticEngine& diags_;
+    std::uint64_t clobberMask_{0};
+    LFunction* out_{nullptr};
+    LBlock* block_{nullptr};
+    bool entry_{false};
+    bool failed_{false};
+    std::uint32_t paramCounter_{0};
+    std::uint32_t nextVReg_{1};
+    std::uint32_t nextInstr_{1};
+    std::int32_t nextFrame_{1};
+    ir::TypeId returnType_{ir::TypeId::Invalid};
+    source::SourceSpan fnSpan_{};
+    std::unordered_map<std::uint32_t, ir::VRegId> valueVReg_;
+    std::unordered_map<std::uint32_t, ir::TypeId> valueTypes_;
+    std::unordered_map<std::uint32_t, std::int64_t> valueConst_;
+};
+
+// ---------------------------------------------------------------------------
+// Dump (§28.6, §32.15 style)
+// ---------------------------------------------------------------------------
+
+std::string memText(const MemOperand& mem) {
+    std::string text = "[v";
+    text += std::to_string(raw(mem.base));
+    if (ir::valid(mem.index)) {
+        text += " + v";
+        text += std::to_string(raw(mem.index));
+        text += '*';
+        text += std::to_string(mem.scale);
+    }
+    text += " + ";
+    text += std::to_string(mem.byteOffset);
+    text += ']';
+    return text;
+}
+
+std::string relocText(const RelocOperand& reloc) {
+    std::string text = "reloc(@s";
+    text += std::to_string(raw(reloc.symbol));
+    text += ", ";
+    text += relocKindName(reloc.kind);
+    text += ", +";
+    text += std::to_string(reloc.addend);
+    text += ')';
+    return text;
+}
+
+std::string metaText(const MetadataOperand& meta) {
+    std::string text = "meta(";
+    text += meta.kind == LirMetadataKind::DebugLocation ? "debug" : "call";
+    text += ") ";
+    text += std::to_string(static_cast<std::uint32_t>(meta.span.file));
+    text += ':';
+    text += std::to_string(meta.span.offset);
+    text += ':';
+    text += std::to_string(meta.span.length);
+    return text;
+}
+
+std::string operandText(const LOperand& operand) {
+    if (const auto* vreg = std::get_if<ir::VRegId>(&operand)) {
+        return "v" + std::to_string(raw(*vreg));
+    }
+    if (const auto* phys = std::get_if<ir::RegisterId>(&operand)) {
+        return "r" + std::to_string(raw(*phys));
+    }
+    if (const auto* imm = std::get_if<std::int64_t>(&operand)) {
+        return std::to_string(*imm);
+    }
+    if (const auto* floatImm = std::get_if<double>(&operand)) {
+        return formatFloat(*floatImm);
+    }
+    if (const auto* block = std::get_if<ir::BlockId>(&operand)) {
+        return "b" + std::to_string(raw(*block));
+    }
+    if (const auto* symbol = std::get_if<ir::SymbolId>(&operand)) {
+        return "@s" + std::to_string(raw(*symbol));
+    }
+    if (const auto* frame = std::get_if<ir::FrameIndex>(&operand)) {
+        return "f" + std::to_string(raw(*frame));
+    }
+    if (const auto* mem = std::get_if<MemOperand>(&operand)) {
+        return memText(*mem);
+    }
+    if (const auto* mask = std::get_if<RegMaskOperand>(&operand)) {
+        return "mask:0x" + formatHex(mask->clobbered);
+    }
+    if (const auto* reloc = std::get_if<RelocOperand>(&operand)) {
+        return relocText(*reloc);
+    }
+    if (const auto* meta = std::get_if<MetadataOperand>(&operand)) {
+        return metaText(*meta);
+    }
+    return "?operand";
+}
+
+std::string calleeText(ir::FunctionId callee,
+                       const std::unordered_map<std::uint32_t, std::string>& names) {
+    const auto it = names.find(raw(callee));
+    if (it != names.end()) {
+        return "@" + it->second;
+    }
+    return "@f" + std::to_string(raw(callee));
+}
+
+void dumpInstr(std::string& out, const LInstr& instr,
+               const std::unordered_map<std::uint32_t, std::string>& names) {
+    if (ir::valid(instr.result)) {
+        out += 'v';
+        out += std::to_string(raw(instr.result));
+        out += " = ";
+    }
+    if (instr.op == LOp::Cmp) {
+        out += "cmp.";
+        out += cmpKindName(instr.cmpKind);
+    } else {
+        out += mnemonic(instr.op);
+    }
+    if (instr.op == LOp::Call) {
+        // Direct call: callee, parenthesized argument registers, then the
+        // trailing clobber-mask operand.
+        out += ' ';
+        out += calleeText(instr.callee, names);
+        out += '(';
+        bool first = true;
+        for (const LOperand& operand : instr.operands) {
+            if (!std::holds_alternative<ir::VRegId>(operand) &&
+                !std::holds_alternative<ir::RegisterId>(operand)) {
+                break;  // arguments are the leading register prefix
+            }
+            if (!first) {
+                out += ", ";
+            }
+            out += operandText(operand);
+            first = false;
+        }
+        out += ')';
+        for (const LOperand& operand : instr.operands) {
+            if (std::holds_alternative<ir::VRegId>(operand) ||
+                std::holds_alternative<ir::RegisterId>(operand)) {
+                continue;
+            }
+            out += ", ";
+            out += operandText(operand);
+        }
+        return;
+    }
+    if (!instr.operands.empty()) {
+        out += ' ';  // mnemonic/operand separator
+    }
+    bool first = true;
+    for (const LOperand& operand : instr.operands) {
+        if (!first) {
+            out += ", ";
+        }
+        out += operandText(operand);
+        first = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verifier (§28.5, §33.2, §33.14). Findings are context-free data so the
+// boolean entry point can join them into a reason string while the
+// VerifierContext entry points report each one at Ice severity.
+// ---------------------------------------------------------------------------
+
+struct Finding {
+    std::string owner;      // owning function (or "module")
+    std::string object;     // offending object class and ID
+    std::string invariant;  // failed invariant text
+    source::SourceSpan span;
+};
+
+std::string joinFindings(const std::vector<Finding>& findings) {
+    std::string reason;
+    for (std::size_t i = 0; i < findings.size(); ++i) {
+        if (i != 0) {
+            reason += '\n';
+        }
+        reason += findings[i].owner + ": " + findings[i].object + ": " +
+                  findings[i].invariant;
+    }
+    return reason;
+}
+
+std::string ownerOf(const LFunction& fn) {
+    return fn.name.empty() ? "function#" + std::to_string(raw(fn.function)) : fn.name;
+}
+
+class PreRAChecker {
+public:
+    PreRAChecker(const LFunction& fn, const target::TargetMachine& machine)
+        : fn_(fn), machine_(machine), owner_(ownerOf(fn)) {
+        for (const VRegInfo& vreg : fn.vregs) {
+            vregMap_.emplace(raw(vreg.id), &vreg);
+        }
+        for (const FrameObject& object : fn.frame) {
+            frameIndices_.insert(raw(object.index));
+        }
+        for (const LBlock& block : fn.blocks) {
+            blockIds_.insert(raw(block.id));
+        }
+    }
+
+    void run() {
+        if (!ir::valid(fn_.function)) {
+            fail("function", "function record has no function id", fn_.span);
+        }
+        if (fn_.abiSignatures.empty()) {
+            fail("function",
+                 "function has no ABI signature record (entry 0 must be its own signature)",
+                 fn_.span);
+        }
+        checkVRegs();
+        checkFrame();
+        checkBlocks();
+    }
+
+    [[nodiscard]] std::vector<Finding> take() { return std::move(findings_); }
+
+private:
+    void fail(std::string_view object, std::string_view invariant,
+              source::SourceSpan span) {
+        findings_.push_back(Finding{owner_, std::string(object), std::string(invariant), span});
+    }
+
+    const VRegInfo* vregInfo(ir::VRegId id) const {
+        const auto it = vregMap_.find(raw(id));
+        return it == vregMap_.end() ? nullptr : it->second;
+    }
+
+    // §33.14: every virtual register has a valid register class, and the
+    // §33.6 constraint records (fixed register, tied relation) are
+    // well-formed.
+    void checkVRegs() {
+        std::unordered_set<std::uint32_t> seen;
+        for (const VRegInfo& vreg : fn_.vregs) {
+            const std::string object = "vreg v" + std::to_string(raw(vreg.id));
+            if (!ir::valid(vreg.id)) {
+                fail(object, "virtual register has an invalid id", vreg.span);
+                continue;
+            }
+            if (!seen.insert(raw(vreg.id)).second) {
+                fail(object, "virtual register id is not unique in the function", vreg.span);
+            }
+            bool widthOk = true;
+            switch (vreg.regClass) {
+                case RegClass::GPR64: widthOk = vreg.widthBits == 64u; break;
+                case RegClass::GPR32:
+                    widthOk = vreg.widthBits != 0u && vreg.widthBits <= 32u;
+                    break;
+                case RegClass::FPR32: widthOk = vreg.widthBits == 32u; break;
+                case RegClass::FPR64: widthOk = vreg.widthBits == 64u; break;
+            }
+            if (!widthOk) {
+                fail(object, "virtual register width is inconsistent with its register class",
+                     vreg.span);
+            }
+            if (ir::valid(vreg.fixedPhysReg)) {
+                const target::PhysReg* phys = machine_.tryRegInfo(vreg.fixedPhysReg);
+                if (phys == nullptr) {
+                    fail(object, "fixed physical register does not resolve in the target model",
+                         vreg.span);
+                } else {
+                    if (phys->isReserved) {
+                        fail(object, "fixed physical register is reserved", vreg.span);
+                    }
+                    if (phys->bank != classBank(vreg.regClass)) {
+                        fail(object, "fixed physical register is not in the register's bank",
+                             vreg.span);
+                    }
+                }
+            }
+            if (ir::valid(vreg.tiedTo)) {
+                if (vreg.tiedTo == vreg.id) {
+                    fail(object, "virtual register is tied to itself", vreg.span);
+                } else {
+                    const VRegInfo* other = vregInfo(vreg.tiedTo);
+                    if (other == nullptr) {
+                        fail(object, "tied-operand relation names an unregistered virtual "
+                                     "register",
+                             vreg.span);
+                    } else if (other->regClass != vreg.regClass) {
+                        fail(object, "tied-operand relation crosses register classes", vreg.span);
+                    }
+                }
+            }
+        }
+    }
+
+    // §33.11/§33.14: frame objects are registered, sized, and aligned.
+    void checkFrame() {
+        std::unordered_set<std::int32_t> seen;
+        for (const FrameObject& object : fn_.frame) {
+            const std::string text = "frame f" + std::to_string(raw(object.index));
+            if (!ir::valid(object.index)) {
+                fail(text, "frame object has an invalid index", object.span);
+                continue;
+            }
+            if (!seen.insert(raw(object.index)).second) {
+                fail(text, "frame index is not unique in the function", object.span);
+            }
+            if (object.size == 0u) {
+                fail(text, "frame object has zero size", object.span);
+            }
+            if (object.alignment == 0u) {
+                fail(text, "frame object has zero alignment", object.span);
+            }
+        }
+    }
+
+    // §33.14: every machine block terminates exactly once in a terminator;
+    // instruction ids are sequential; every opcode exists in the target
+    // description; operands satisfy their descriptors.
+    void checkBlocks() {
+        std::unordered_set<std::uint32_t> seen;
+        for (const LBlock& block : fn_.blocks) {
+            const std::string object = "block b" + std::to_string(raw(block.id));
+            if (!ir::valid(block.id)) {
+                fail(object, "block has an invalid id", source::SourceSpan{});
+                continue;
+            }
+            if (!seen.insert(raw(block.id)).second) {
+                fail(object, "block id is not unique in the function", source::SourceSpan{});
+            }
+        }
+        std::uint32_t counter = 1;
+        for (const LBlock& block : fn_.blocks) {
+            const std::string object = "block b" + std::to_string(raw(block.id));
+            if (block.instrs.empty()) {
+                fail(object, "block has no instructions (no terminator)", source::SourceSpan{});
+                continue;
+            }
+            const LInstr& last = block.instrs.back();
+            const bool terminated = last.op == LOp::Br || last.op == LOp::BrCond ||
+                                     last.op == LOp::Ret || last.op == LOp::Unreachable;
+            if (!terminated) {
+                fail(object, "block does not end in a terminator (br/brcond/ret/unreachable)",
+                     last.span);
+            }
+            for (const LInstr& instr : block.instrs) {
+                checkInstr(instr, counter);
+            }
+        }
+    }
+
+    void checkInstr(const LInstr& instr, std::uint32_t& counter) {
+        const std::string object =
+            "#" + std::to_string(raw(instr.id)) + " " + std::string(mnemonic(instr.op));
+        if (!ir::valid(instr.id)) {
+            fail(object, "instruction has an invalid id", instr.span);
+        } else if (raw(instr.id) != counter) {
+            fail(object, "instruction id is not sequential (expected #" +
+                             std::to_string(counter) + ")",
+                 instr.span);
+        }
+        counter += 1u;
+        if (!instr.span.valid()) {
+            fail(object, "instruction has no source provenance", instr.span);
+        }
+        // §33.9/§33.14: calls carry complete ABI information via the
+        // signature table.
+        if (instr.op == LOp::Call) {
+            if (instr.abiSignature == LInstr::kNoAbiSignature) {
+                fail(object, "call carries no ABI signature reference", instr.span);
+            } else if (static_cast<std::size_t>(instr.abiSignature) >=
+                       fn_.abiSignatures.size()) {
+                fail(object, "call ABI signature index is out of range", instr.span);
+            }
+        }
+        const InstrDesc* desc = machine_.tryInstrDesc(static_cast<std::uint16_t>(instr.op));
+        if (desc == nullptr) {
+            fail(object, "opcode has no target instruction descriptor", instr.span);
+            return;
+        }
+        checkResult(instr, *desc, object);
+        checkOperands(instr, *desc, object);
+    }
+
+    void checkResult(const LInstr& instr, const InstrDesc& desc, const std::string& object) {
+        if (!ir::valid(instr.result)) {
+            if (desc.hasResult) {
+                fail(object, "descriptor requires a result but the instruction has none",
+                     instr.span);
+            }
+            return;
+        }
+        const VRegInfo* info = vregInfo(instr.result);
+        if (info == nullptr) {
+            fail(object, "result virtual register is not registered in the function",
+                 instr.span);
+            return;
+        }
+        if (desc.resultBank != RegBank::Any && classBank(info->regClass) != desc.resultBank) {
+            fail(object, "result register class does not match the descriptor result bank",
+                 instr.span);
+        }
+        if (desc.resultWidthBits != 0u && info->widthBits != desc.resultWidthBits) {
+            fail(object, "result register width does not match the descriptor result width",
+                 instr.span);
+        }
+    }
+
+    void checkOperands(const LInstr& instr, const InstrDesc& desc,
+                        const std::string& object) {
+        const std::size_t fixedSlots = desc.operands.size();
+        const std::size_t count = instr.operands.size();
+        std::size_t leading = 0;
+        if (desc.variadic) {
+            if (count < fixedSlots) {
+                fail(object, "instruction has fewer operands than its descriptor's fixed slots",
+                     instr.span);
+                return;
+            }
+            leading = count - fixedSlots;
+            for (std::size_t i = 0; i < leading; ++i) {
+                checkRegisterOperand(instr, instr.operands[i], RegBank::Any, object, i, false);
+            }
+        } else if (count != fixedSlots) {
+            fail(object, "instruction operand count does not match its descriptor (expected " +
+                             std::to_string(fixedSlots) + ")",
+                 instr.span);
+            return;
+        }
+        for (std::size_t j = 0; j < fixedSlots; ++j) {
+            checkSlot(instr, instr.operands[leading + j], desc.operands[j], object, j);
+        }
+    }
+
+    void checkRegisterOperand(const LInstr& instr, const LOperand& operand, RegBank bank,
+                              const std::string& object, std::size_t index, bool widthMatch) {
+        const std::string nth = "operand " + std::to_string(index + 1) + " ";
+        if (const auto* vreg = std::get_if<ir::VRegId>(&operand)) {
+            const VRegInfo* info = vregInfo(*vreg);
+            if (info == nullptr) {
+                fail(object, nth + "virtual register is not registered in the function",
+                     instr.span);
+                return;
+            }
+            if (bank != RegBank::Any && classBank(info->regClass) != bank) {
+                fail(object, nth + "virtual register class does not match the descriptor slot "
+                                  "bank",
+                     instr.span);
+            }
+            if (widthMatch && ir::valid(instr.result)) {
+                const VRegInfo* resultInfo = vregInfo(instr.result);
+                if (resultInfo != nullptr && resultInfo->widthBits != info->widthBits) {
+                    fail(object, nth + "width does not match the instruction result width",
+                         instr.span);
+                }
+            }
+            return;
+        }
+        const auto* phys = std::get_if<ir::RegisterId>(&operand);
+        if (phys == nullptr) {
+            fail(object, nth + "is not a register operand", instr.span);
+            return;
+        }
+        const target::PhysReg* info = machine_.tryRegInfo(*phys);
+        if (info == nullptr) {
+            fail(object, nth + "physical register does not resolve in the target model",
+                 instr.span);
+            return;
+        }
+        if (bank != RegBank::Any && info->bank != bank) {
+            fail(object, nth + "physical register bank does not match the descriptor slot bank",
+                 instr.span);
+        }
+    }
+
+    void checkSlot(const LInstr& instr, const LOperand& operand, const OpdSpec& slot,
+                   const std::string& object, std::size_t index) {
+        const std::string nth = "operand " + std::to_string(index + 1) + " ";
+        const bool isVReg = std::holds_alternative<ir::VRegId>(operand);
+        const bool isPhys = std::holds_alternative<ir::RegisterId>(operand);
+        const bool isInt = std::holds_alternative<std::int64_t>(operand);
+        const bool isDouble = std::holds_alternative<double>(operand);
+        bool kindOk = false;
+        switch (slot.kind) {
+            case OpdSlotKind::Reg: kindOk = isVReg || isPhys; break;
+            case OpdSlotKind::Imm: kindOk = isInt || isDouble; break;
+            case OpdSlotKind::IntImm: kindOk = isInt; break;
+            case OpdSlotKind::FpImm: kindOk = isDouble; break;
+            case OpdSlotKind::BlockRef:
+                kindOk = std::holds_alternative<ir::BlockId>(operand);
+                break;
+            case OpdSlotKind::FrameIdx:
+                kindOk = std::holds_alternative<ir::FrameIndex>(operand);
+                break;
+            case OpdSlotKind::SymbolRef:
+                kindOk = std::holds_alternative<ir::SymbolId>(operand);
+                break;
+            case OpdSlotKind::SymbolOrReloc:
+                kindOk = std::holds_alternative<ir::SymbolId>(operand) ||
+                         std::holds_alternative<RelocOperand>(operand);
+                break;
+            case OpdSlotKind::RegMaskOp:
+                kindOk = std::holds_alternative<RegMaskOperand>(operand);
+                break;
+            case OpdSlotKind::MemOp:
+                kindOk = std::holds_alternative<MemOperand>(operand);
+                break;
+            case OpdSlotKind::RelocOp:
+                kindOk = std::holds_alternative<RelocOperand>(operand);
+                break;
+            case OpdSlotKind::MetadataOp:
+                kindOk = std::holds_alternative<MetadataOperand>(operand);
+                break;
+        }
+        if (!kindOk) {
+            fail(object, nth + "kind does not match the descriptor slot (" +
+                                std::string(slotKindName(slot.kind)) + ")",
+                 instr.span);
+            return;
+        }
+        if (slot.kind == OpdSlotKind::Reg) {
+            checkRegisterOperand(instr, operand, slot.bank, object, index,
+                                 slot.widthMustMatchResult);
+            return;
+        }
+        if (slot.kind == OpdSlotKind::Imm) {
+            // Imm slot: integer or floating immediate by the result class.
+            const VRegInfo* resultInfo =
+                ir::valid(instr.result) ? vregInfo(instr.result) : nullptr;
+            const bool floatResult =
+                resultInfo != nullptr && classBank(resultInfo->regClass) == RegBank::FPR;
+            if (floatResult && !isDouble) {
+                fail(object, nth + "floating result requires the floating immediate form",
+                     instr.span);
+            } else if (!floatResult && !isInt) {
+                fail(object, nth + "integer result requires the integer immediate form",
+                     instr.span);
+            }
+            return;
+        }
+        if (slot.kind == OpdSlotKind::FrameIdx) {
+            const auto* frame = std::get_if<ir::FrameIndex>(&operand);
+            if (frame == nullptr || frameIndices_.count(raw(*frame)) == 0) {
+                fail(object, nth + "frame index is not registered in the function's frame",
+                     instr.span);
+            }
+            return;
+        }
+        if (slot.kind == OpdSlotKind::BlockRef) {
+            const auto* block = std::get_if<ir::BlockId>(&operand);
+            if (block == nullptr || blockIds_.count(raw(*block)) == 0) {
+                fail(object, nth + "branch target block does not exist", instr.span);
+            }
+            return;
+        }
+        if (slot.kind == OpdSlotKind::SymbolRef || slot.kind == OpdSlotKind::SymbolOrReloc) {
+            if (const auto* symbol = std::get_if<ir::SymbolId>(&operand)) {
+                if (!ir::valid(*symbol)) {
+                    fail(object, nth + "symbol reference is invalid", instr.span);
+                }
+                return;
+            }
+            const auto* reloc = std::get_if<RelocOperand>(&operand);
+            if (reloc != nullptr && !ir::valid(reloc->symbol)) {
+                fail(object, nth + "relocation symbol reference is invalid", instr.span);
+            }
+            return;
+        }
+        if (slot.kind == OpdSlotKind::RelocOp) {
+            const auto* reloc = std::get_if<RelocOperand>(&operand);
+            if (reloc != nullptr && !ir::valid(reloc->symbol)) {
+                fail(object, nth + "relocation symbol reference is invalid", instr.span);
+            }
+            return;
+        }
+        if (slot.kind == OpdSlotKind::MemOp) {
+            // §33.10: base register registered, access size/alignment
+            // recorded.
+            const auto* mem = std::get_if<MemOperand>(&operand);
+            if (mem == nullptr) {
+                return;
+            }
+            if (!ir::valid(mem->base)) {
+                fail(object, nth + "memory operand has no base register", instr.span);
+                return;
+            }
+            if (vregInfo(mem->base) == nullptr) {
+                fail(object, nth + "memory operand base is not a registered virtual register",
+                     instr.span);
+            }
+            if (mem->accessSize == 0u) {
+                fail(object, nth + "memory operand records no access size", instr.span);
+            }
+            if (mem->accessAlign == 0u) {
+                fail(object, nth + "memory operand records no access alignment", instr.span);
+            }
+            return;
+        }
+        // RegMaskOp / MetadataOp: no further structural checks in v0.1.
+    }
+
+    const LFunction& fn_;
+    const target::TargetMachine& machine_;
+    std::string owner_;
+    std::unordered_map<std::uint32_t, const VRegInfo*> vregMap_;
+    std::unordered_set<std::int32_t> frameIndices_;
+    std::unordered_set<std::uint32_t> blockIds_;
+    std::vector<Finding> findings_;
+};
+
+void collectModuleFindings(const LModule& module, std::vector<Finding>& findings) {
+    std::unordered_set<std::uint32_t> ids;
+    for (const LFunction& fn : module.functions) {
+        const std::string owner = ownerOf(fn);
+        if (!ir::valid(fn.function)) {
+            findings.push_back(
+                Finding{owner, "function", "function record has no function id", fn.span});
+            continue;
+        }
+        if (!ids.insert(raw(fn.function)).second) {
+            findings.push_back(
+                Finding{owner, "function", "function id is not unique in the module", fn.span});
+        }
+    }
+    if (module.isPostRA) {
+        findings.push_back(Finding{"module", "module",
+                                   "module is marked post-RA but the pre-RA verifier requires "
+                                   "the pre-RA state",
+                                   source::SourceSpan{}});
+    }
+}
+
+void collectFunctionFindings(const LFunction& fn, const target::TargetMachine& machine,
+                             std::vector<Finding>& findings) {
+    PreRAChecker checker(fn, machine);
+    checker.run();
+    for (Finding& finding : checker.take()) {
+        findings.push_back(std::move(finding));
+    }
+}
+
+void reportFindings(const std::vector<Finding>& findings, const ir::VerifierContext& ctx) {
+    for (const Finding& finding : findings) {
+        ctx.fail(finding.owner, finding.object, finding.invariant, finding.span);
+    }
+}
+
+// §33.2 post-RA state: every virtual register carries a physical assignment.
+void collectFunctionPostRA(const LFunction& fn, std::vector<Finding>& findings) {
+    const std::string owner = ownerOf(fn);
+    for (const VRegInfo& vreg : fn.vregs) {
+        if (vreg.assignedPhys == ir::RegisterId::Invalid) {
+            findings.push_back(Finding{owner, "vreg v" + std::to_string(raw(vreg.id)),
+                                       "post-RA virtual register has no physical assignment",
+                                       vreg.span});
+        }
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public entry points (header contract)
+// ---------------------------------------------------------------------------
+
+std::unique_ptr<LModule> lowerToLIR(const mir::MModule& module,
+                                    const semantic::AnalysisResult& analysis,
+                                    ir::TypeTable& types,
+                                    const target::TargetMachine& machine,
+                                    diag::DiagnosticEngine& diags) {
+    auto out = std::make_unique<LModule>();
+    out->globals = module.globals;
+    out->isPostRA = false;  // v0.1 milestone state (§33.2, §46.1-2)
+    bool failed = false;
+    for (const mir::MFunction& mf : module.functions) {
+        LFunction fn;
+        FnLowering lowering(mf, analysis, types, machine, diags);
+        if (!lowering.run(fn)) {
+            failed = true;
+        }
+        out->functions.push_back(std::move(fn));
+    }
+    if (failed) {
+        return nullptr;
+    }
+    return out;
+}
+
+std::string dump(const LModule& module, const ir::TypeTable&) {
+    // Deterministic §32.15-style dump (§28.6). The dump receives no
+    // TargetMachine and no analysis, so registers render by id (r<id>),
+    // symbols by id (@s<id>), and callee names come from the module's own
+    // function records. The format renders no semantic types, so the
+    // type-table parameter is intentionally unused here.
+    std::unordered_map<std::uint32_t, std::string> names;
+    for (const LFunction& fn : module.functions) {
+        names.emplace(raw(fn.function), fn.name);
+    }
+    std::string out;
+    out.reserve(module.functions.size() * 512u + 64u);
+    for (const LFunction& fn : module.functions) {
+        out += "func @";
+        out += fn.name.empty() ? std::string("?") : fn.name;
+        out += " {\n";
+        for (const VRegInfo& vreg : fn.vregs) {
+            out += "vreg v";
+            out += std::to_string(raw(vreg.id));
+            out += ": ";
+            out += regClassName(vreg.regClass);
+            out += '\n';
+        }
+        for (const FrameObject& object : fn.frame) {
+            out += "frame f";
+            out += std::to_string(raw(object.index));
+            out += ": ";
+            out += frameCategoryName(object.category);
+            out += ' ';
+            out += std::to_string(object.size);
+            out += " bytes align ";
+            out += std::to_string(object.alignment);
+            out += '\n';
+        }
+        for (const LBlock& block : fn.blocks) {
+            out += "b";
+            out += std::to_string(raw(block.id));
+            out += ":\n";
+            for (const LInstr& instr : block.instrs) {
+                out += "    ";
+                dumpInstr(out, instr, names);
+                out += '\n';
+            }
+        }
+        out += "}\n";
+    }
+    return out;
+}
+
+logical::VerificationResult verifyPreRA(const LModule& module,
+                                       const target::TargetMachine& machine,
+                                       const ir::TypeTable&) {
+    // Same finding set the VerifierContext verifiers report; the boolean
+    // entry point has no diagnostics engine, so findings join into the
+    // reason string (§28.5 model; logical.cpp precedent). The type table is
+    // not consulted by the structural pre-RA checks.
+    std::vector<Finding> findings;
+    collectModuleFindings(module, findings);
+    for (const LFunction& fn : module.functions) {
+        collectFunctionFindings(fn, machine, findings);
+    }
+    if (findings.empty()) {
+        return logical::VerificationResult{true, ""};
+    }
+    return logical::VerificationResult{false, joinFindings(findings)};
+}
+
+logical::VerificationResult verifyPostRA(const LModule& module,
+                                        const target::TargetMachine&) {
+    if (!module.isPostRA) {
+        return logical::VerificationResult{
+            false, "module is not post-RA; the v0.1 milestone stops at pre-RA LIR"};
+    }
+    std::vector<Finding> findings;
+    for (const LFunction& fn : module.functions) {
+        collectFunctionPostRA(fn, findings);
+    }
+    if (findings.empty()) {
+        return logical::VerificationResult{true, ""};
+    }
+    return logical::VerificationResult{false, joinFindings(findings)};
+}
+
+void verifyModulePreRA(const LModule& module, const target::TargetMachine& machine,
+                       const ir::TypeTable&, const ir::VerifierContext& ctx) {
+    // The type table is not consulted by the structural pre-RA checks.
+    std::vector<Finding> findings;
+    collectModuleFindings(module, findings);
+    reportFindings(findings, ctx);
+    for (const LFunction& fn : module.functions) {
+        std::vector<Finding> functionFindings;
+        collectFunctionFindings(fn, machine, functionFindings);
+        reportFindings(functionFindings, ctx);
+    }
+}
+
+void verifyFunctionPreRA(const LFunction& fn, const target::TargetMachine& machine,
+                         const ir::TypeTable&, const ir::VerifierContext& ctx) {
+    // The type table is not consulted by the structural pre-RA checks.
+    std::vector<Finding> findings;
+    collectFunctionFindings(fn, machine, findings);
+    reportFindings(findings, ctx);
+}
+
+void verifyModulePostRA(const LModule& module, const target::TargetMachine&,
+                        const ir::VerifierContext& ctx) {
+    if (!module.isPostRA) {
+        ctx.fail("module", "module",
+                 "module is not post-RA; the v0.1 milestone stops at pre-RA LIR",
+                 source::SourceSpan{});
+        return;
+    }
+    for (const LFunction& fn : module.functions) {
+        std::vector<Finding> findings;
+        collectFunctionPostRA(fn, findings);
+        reportFindings(findings, ctx);
+    }
+}
+
+void verifyFunctionPostRA(const LFunction& fn, const target::TargetMachine&,
+                          const ir::VerifierContext& ctx) {
+    std::vector<Finding> findings;
+    collectFunctionPostRA(fn, findings);
+    reportFindings(findings, ctx);
+}
+
+const target::InstrDesc* descriptorOf(const target::TargetMachine& machine, LOp op) {
+    return machine.tryInstrDesc(static_cast<std::uint16_t>(op));
+}
+
+}  // namespace infinity::ir::lir

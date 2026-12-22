@@ -1,0 +1,7 @@
+i32 main() {
+    i32* p = Malloc(4) as i32*;
+    *p = 41;
+    i32 v = *p + 1;
+    Free(p as void*);
+    return v;
+}

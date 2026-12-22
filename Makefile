@@ -15,17 +15,24 @@ CXX ?= g++
 rwildcard = $(wildcard $1$2) $(foreach d,$(wildcard $1*/),$(call rwildcard,$d,$2))
 
 COMPILER_SRC := $(call rwildcard,compiler/,*.cpp)
-UNIT_SRC     := $(call rwildcard,tests/unit/,*.cpp)
+# The unit-test binary links the compiler sources except the driver's own
+# entry point; tests/unit/test_main.cpp provides main().
+UNIT_SRC     := $(call rwildcard,tests/unit/,*.cpp) \
+                $(filter-out compiler/driver/main.cpp,$(COMPILER_SRC))
 
 WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror
 BASE     := -std=c++23 -g
+# Note: sanitizer flags are set in the ifeq block below. Do not inline them
+# into $(if ...) arguments: GNU make splits $(if) arguments on every comma,
+# which corrupts the flag list.
 ifeq ($(SAN),1)
-  OPT   := -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+  OPT     := -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+  LDFLAGS := -fsanitize=address,undefined
 else
-  OPT   := -O2
+  OPT     := -O2
+  LDFLAGS :=
 endif
 CXXFLAGS := $(BASE) $(OPT) $(WARNINGS) -I.
-LDFLAGS  := $(if $(SAN),-fsanitize=address,undefined,)
 
 BIN := bin
 
@@ -39,7 +46,7 @@ $(BIN)/infc: $(COMPILER_SRC) $(call rwildcard,compiler/,*.hpp)
 
 $(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC)
 	@mkdir -p $(BIN)
-	$(CXX) $(CXXFLAGS) $(COMPILER_SRC) $(UNIT_SRC) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(UNIT_SRC) -o $@ $(LDFLAGS)
 
 test: all
 	$(BIN)/unit_tests

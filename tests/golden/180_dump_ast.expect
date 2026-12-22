@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--dump-ast"
+  ],
+  "exit": 0,
+  "stdout": "FunctionDecl"
+}

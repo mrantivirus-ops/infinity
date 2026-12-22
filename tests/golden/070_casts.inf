@@ -1,0 +1,6 @@
+i32 main() {
+    i64 wide = 300;
+    i32 narrow = wide as i32;
+    u8 byte = narrow as u8;
+    return byte as i32;
+}

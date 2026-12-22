@@ -15,11 +15,78 @@
 
 namespace infinity::target {
 
+// §34.4 register banks of the reference profile.
+enum class RegBank : std::uint8_t { GPR, FPR, Flags, Any };
+
 // Logical register banks of the reference profile (§34.4 descriptive data).
 struct PhysReg {
     std::string name;      // e.g. "rdi"
     std::uint32_t encoding{0};
     bool isReserved{false};
+    RegBank bank{RegBank::GPR};                 // §33.7 bank membership
+    std::uint32_t widthBits{64};                // §33.7 width
+    ir::RegisterId root{ir::RegisterId::Invalid};  // widest aliasing view
+};
+
+// §34.3 data-layout query result.
+struct FieldLayout {
+    std::uint32_t offset{0};
+    std::uint32_t size{0};
+    ir::TypeId type{ir::TypeId::Invalid};
+};
+struct TypeLayout {
+    std::uint32_t sizeBytes{0};
+    std::uint32_t abiAlignBytes{0};
+    std::uint32_t preferredAlignBytes{0};
+    std::uint32_t tailPaddingBytes{0};
+    std::vector<FieldLayout> fields;
+};
+
+// §33.8/§34.5 instruction-descriptor operand slots (declarative data).
+enum class OpdSlotKind : std::uint8_t {
+    Reg,           // virtual or physical register operand
+    Imm,           // integer or floating immediate (by result class)
+    IntImm,
+    FpImm,
+    BlockRef,      // machine basic-block reference
+    FrameIdx,      // abstract stack-frame index (§33.11)
+    SymbolRef,     // global/external symbol reference
+    SymbolOrReloc, // symbol or relocation-bearing address operand
+    RegMaskOp,     // register mask (§33.9)
+    MemOp,         // machine memory operand (§33.10)
+    RelocOp,       // relocation-bearing address operand
+    MetadataOp,    // metadata/debug operand
+};
+struct OpdSpec {
+    OpdSlotKind kind{OpdSlotKind::Reg};
+    RegBank bank{RegBank::Any};        // required bank for Reg slots
+    bool widthMustMatchResult{false};
+};
+enum class ExpansionStage : std::uint8_t {
+    None,            // directly encodable machine op
+    FrameLowering,   // expanded when frame indices become offsets
+    FinalEncoding,   // expanded during final pseudo expansion (§33.12)
+};
+struct InstrDesc {
+    std::uint16_t opcode{0};
+    const char* mnemonic{""};
+    RegBank resultBank{RegBank::Any};
+    std::uint32_t resultWidthBits{0};  // 0 = any width
+    bool hasResult{false};
+    bool uniformRegClass{true};  // result and explicit Reg operands share one class
+    bool variadic{false};        // leading Reg operands, arity from ABISignature
+    std::vector<OpdSpec> operands;         // fixed slots after the variadic prefix
+    std::vector<ir::RegisterId> implicitUses;  // §33.8 implicit uses
+    std::vector<ir::RegisterId> implicitDefs;  // §33.8 implicit defs
+    bool isCall{false};
+    bool isReturn{false};
+    bool isBranch{false};
+    bool isTerminator{false};
+    bool mayLoad{false};
+    bool mayStore{false};
+    bool hasSideEffects{false};
+    bool isPseudo{false};
+    ExpansionStage expansion{ExpansionStage::None};
 };
 
 struct TargetMachine {
@@ -43,6 +110,43 @@ struct TargetMachine {
     [[nodiscard]] std::uint32_t sizeOfScalar(ir::PrimKind) const;
     [[nodiscard]] std::uint32_t alignOfScalar(ir::PrimKind) const;
     [[nodiscard]] std::uint32_t pointerAlign() const { return pointerSize; }
+
+    // ---- §34 additive descriptive queries (target data, never host data) --
+    // §34.3 layout queries: size, ABI alignment, preferred alignment, field
+    // offsets, tail padding.
+    [[nodiscard]] TypeLayout layoutOfType(ir::TypeId, const ir::TypeTable&) const;
+    // C-style sequential compound layout for ABI descriptors (v0.1 has no
+    // semantic composite types; §34.3 aggregate rules and field offsets).
+    [[nodiscard]] TypeLayout layoutCompound(const std::vector<ir::TypeId>& members) const;
+
+    // §33.7/§34.4 register model queries.
+    [[nodiscard]] ir::RegisterId registerByName(std::string_view) const;
+    [[nodiscard]] const PhysReg* tryRegInfo(ir::RegisterId) const;
+    [[nodiscard]] bool isReserved(ir::RegisterId) const;
+    [[nodiscard]] bool aliases(ir::RegisterId, ir::RegisterId) const;  // subregister aliasing
+    [[nodiscard]] ir::RegisterId subRegister(ir::RegisterId, std::uint32_t widthBits) const;
+    [[nodiscard]] bool inBank(ir::RegisterId, RegBank) const;
+    [[nodiscard]] std::vector<ir::RegisterId> bankRegisters(RegBank, std::uint32_t widthBits) const;
+    [[nodiscard]] std::vector<ir::RegisterId> reservedRegisters() const;
+    [[nodiscard]] std::vector<ir::RegisterId> gpArgRegisterIds() const;
+    [[nodiscard]] std::vector<ir::RegisterId> fpArgRegisterIds() const;
+    [[nodiscard]] std::vector<ir::RegisterId> calleeSavedRegisterIds() const;
+    [[nodiscard]] std::vector<ir::RegisterId> callerClobberedRegisterIds() const;
+    [[nodiscard]] ir::RegisterId intResultRegisterId() const;
+    [[nodiscard]] ir::RegisterId fpResultRegisterId() const;
+
+    // §35.7/§35.14 profile stack facts.
+    [[nodiscard]] std::uint32_t minStackArgAlign() const { return 8; }
+    [[nodiscard]] std::uint32_t redZoneBytes() const { return 128; }
+
+    // §34.5 instruction database (descriptors are data, not selection).
+    [[nodiscard]] const InstrDesc* tryInstrDesc(std::uint16_t opcode) const;
+    [[nodiscard]] std::size_t instrDescCount() const;
+
+    // Descriptive-table integrity: every configured name resolves, argument
+    // registers are allocatable and not callee-saved, callee-saved registers
+    // are non-reserved GPR roots, reserved registers exist.
+    [[nodiscard]] bool checkConsistency(std::string* why) const;
 };
 
 [[nodiscard]] const TargetMachine& referenceTarget();

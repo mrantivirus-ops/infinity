@@ -15,7 +15,46 @@
 #include "compiler/ir/common/ids.hpp"
 #include "compiler/ir/common/type_table.hpp"
 
+// Forward declaration: ABI classification takes the target machine by
+// reference only; the full target description lives in target_model.hpp.
+namespace infinity::target {
+struct TargetMachine;
+}  // namespace infinity::target
+
 namespace infinity::abi {
+
+// §35.5 abstract argument/result classes (exact design names).
+enum class ArgClass : std::uint8_t {
+    DirectScalar,              // one scalar ABI piece
+    DirectPieces,              // multiple register-sized pieces
+    HomogeneousFloatAggregate, // homogeneous floating-point aggregate
+    IndirectByReference,       // pointer to caller-provided storage
+    StackValue,                // copied to the stack per the profile
+    Coerced,                   // repacked into ABI scalar pieces
+    SRet,                      // hidden return storage pointer
+};
+
+// ABI-side compound descriptor. The v0.1 semantic type table has no
+// composite types (docs/decisions.md), so aggregate classification (§35.5)
+// receives the target-computed member layout (§34.3 field offsets) as an
+// explicit descriptor; sourceType of compound pieces refers to member types.
+struct AggregateMember {
+    ir::TypeId type{ir::TypeId::Invalid};
+    std::uint32_t offset{0};
+    std::uint32_t size{0};
+};
+struct AggregateDesc {
+    std::uint32_t sizeBytes{0};
+    std::uint32_t alignBytes{0};
+    std::vector<AggregateMember> members;
+};
+// One source-level argument/result for the full classifier: a scalar
+// semantic type or a compound descriptor.
+struct ABIDesc {
+    ir::TypeId scalar{ir::TypeId::Invalid};
+    AggregateDesc compound;
+    bool isCompound{false};
+};
 
 enum class PieceLocationKind : std::uint8_t {
     GPReg,   // index into the profile's GP argument-register sequence
@@ -39,6 +78,57 @@ struct ABISignature {
     bool hasResult{false};
     std::uint32_t outgoingArgAreaBytes{0};  // §35.7 stack area
 };
+
+// §35.6 per-parameter coercion/expansion/indirection record with the
+// lowered ABI pieces of that parameter.
+struct ABIParamRecord {
+    ArgClass argClass{ArgClass::DirectScalar};
+    ir::TypeId sourceType{ir::TypeId::Invalid};  // Invalid for compounds
+    std::vector<ABIPiece> pieces;  // register or stack assignment per piece
+    bool hidden{false};           // sret / closure-context hidden parameter
+};
+
+// §35.6 full ABI-lowered signature: single source of truth for caller and
+// callee lowering, including hidden parameters and sret results.
+struct ABILoweredSignature {
+    ir::FunctionId function{ir::FunctionId::Invalid};
+    std::string convention{"infinity"};
+    std::string profile{"x86_64-sysv-elf"};
+    std::vector<ABIParamRecord> params;
+    ABIParamRecord result;
+    bool hasResult{false};
+    ArgClass resultClass{ArgClass::DirectScalar};
+    bool hasSret{false};  // hidden sret pointer is params[0] when true
+    std::uint32_t outgoingArgAreaBytes{0};
+};
+
+// Verification result of the ABI-lowering checks (§35.15 step 10).
+struct ABICompat {
+    bool ok{false};
+    std::string reason;
+};
+
+// Full classifier (§35.5): scalars per bank, compounds per the profile's
+// eight-byte class system (§35.14), register exhaustion reverting one whole
+// aggregate to the stack (§35.4 rule 5 default: no partial assignment),
+// indirect-by-reference for >16-byte compounds, and sret insertion for
+// non-directly-returnable results (§35.4 rule 8).
+[[nodiscard]] ABILoweredSignature classifyLowered(ir::FunctionId,
+                                                  const std::string& name,
+                                                  const std::vector<ABIDesc>& params,
+                                                  const ABIDesc& result,
+                                                  ir::TypeTable&,
+                                                  const struct target::TargetMachine&);
+
+// §35.15 ABI-lowering verifier, signature side: hidden parameters in the
+// correct position, stack offsets aligned and non-overlapping, every
+// argument piece assigned exactly once, result pieces well-formed.
+[[nodiscard]] ABICompat verifyLoweredSignature(const ABILoweredSignature&,
+                                               const struct target::TargetMachine&);
+
+// §35.15 step 10: caller and callee agree on the same lowered signature.
+[[nodiscard]] ABICompat verifyAgreement(const ABILoweredSignature& caller,
+                                        const ABILoweredSignature& callee);
 
 // Classifies one source-level function signature against the reference
 // profile (§35.5): DirectScalar placement using the GP sequence, FP sequence

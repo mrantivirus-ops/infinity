@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--dump-hir"
+  ],
+  "exit": 0,
+  "stdout": "func @main"
+}

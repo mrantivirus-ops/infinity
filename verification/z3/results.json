@@ -1,0 +1,99 @@
+{
+  "harness": "verification/z3/run_vcs.py",
+  "run_date": "2026-12-22",
+  "z3_version": "Z3 version 5.5.0 - 64 bit",
+  "records": [
+    {
+      "obligation": "OB-TT-002",
+      "file": "verification/z3/vcs/vc-0001-prim-bit-widths.smt2",
+      "query_sha256": "3d6f6ca31e163aa265053abc9f6a983e8cf3f31cd9a8c53c035aa839cc12f94a",
+      "description": "Every PrimKind constructor has a defined scalar bit width in the documented set {0,1,8,16,32,64} (TypeTable::scalarBits totality over the 14-constructor domain)",
+      "source": "compiler/ir/common/type_table.hpp (scalarBits)",
+      "logic": "QF_LIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "The PrimKind domain is exactly the 14 constructors enumerated below with the widths documented in the header; the property verified is the totality of the width assignment into the declared set, not the C++ control flow. Revision 2 of this query: revision 1 used an uninterpreted function under QF_LIA, which rejects uninterpreted functions; the solver rejected the declarations and answered vacuously. The domain is finite, so ground constants express the same obligation without any uninterpreted symbol.",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-SM-001",
+      "file": "verification/z3/vcs/vc-0002-span-bounds.smt2",
+      "query_sha256": "7eee454c9cd16440603fad1152fef06a0a36060d6cde8e97a8213da18797bf25",
+      "description": "SourceManager span invariant - for every issued span, offset+length <= file size, with no uint32 wraparound, given the two issuance assumptions",
+      "source": "compiler/source/source_manager.hpp (SourceSpan)",
+      "logic": "QF_BV",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "offsets and lengths are unsigned 32-bit values; a span is issued only when (a) offset <= file size and (b) length <= size - offset; file size fits in uint32. Bit-vector semantics are the exact C++ unsigned semantics (modulo is irrelevant here because the premises prevent wraparound).",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-DIAG-001",
+      "file": "verification/z3/vcs/vc-0003-error-budget.smt2",
+      "query_sha256": "f661e3a878caa27c4502ed263b2b6130b827fffd7601ece88840ec8dbd518883",
+      "description": "Error-budget bound - at most kMaxErrors = 50 error-class entries are ever stored; the error counter is monotone (increments only when an Error/Ice-class entry is appended) and the budget latch stops all further collection once the counter reaches 50 (inductive preservation of 0 <= errors <= 50 with exhausted <-> errors = 50 over one report() transition)",
+      "source": "compiler/diagnostics/diagnostics.cpp (DiagnosticEngine::report), compiler/diagnostics/diagnostics.hpp (kMaxErrors = 50)",
+      "logic": "QF_LIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "Bounded-arithmetic model of the counter transition of report(): error-class means Severity::Error or Severity::Ice (both increment errors_, diagnostics.cpp line 61-63); non-error entries (Note/Warning) may be appended while the budget is not exhausted and do not increment the counter; when budgetExhausted_ is set the early return (line 49-51) makes every transition the identity; the latch is set exactly when the incremented counter reaches >= kMaxErrors (line 65-67), and errors_ can never exceed kMaxErrors, so exhausted <-> errors = 50 at every reachable state. kMaxErrors = 50 is a declared product contract in the header, not a bound introduced for the proof. The VC is the inductive step of the invariant 0 <= errors <= 50; the invariant holds initially (errors = 0, exhausted = false on construction).",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-SM-001",
+      "file": "verification/z3/vcs/vc-0004-locate-totality.smt2",
+      "query_sha256": "2c715e6ccdee8d50a3135c82c8d20983b550aa885cf680c06339dd0dde8417bf",
+      "description": "Line/column totality of SourceManager::locate - for every offset <= file size, locate returns line >= 1 and column >= 1, because lineStarts[0] = 0 (line 1 always starts at 0) and std::upper_bound returns the first index with a line start strictly greater than the clamped offset",
+      "source": "compiler/source/source_manager.cpp (SourceManager::locate, SourceManager::addFile)",
+      "logic": "UFLIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "Model of the arithmetic of locate(): the offset is clamped to bounded = min(offset, file size); with the premise offset <= size the clamp is the identity (bounded = offset >= 0). lineStarts is modeled as an uninterpreted function A : Int -> Int over indices 0..L-1 with L >= 1 and A(0) = 0 (addFile always pushes 0 first). The index returned by std::upper_bound(lineStarts.begin(), lineStarts.end(), bounded) is modeled as j, characterized relationally: every entry at an index i < j satisfies A(i) <= bounded, and j < L implies A(j) > bounded. This is exactly the upper_bound postcondition on the sorted (strictly increasing) range that addFile builds; the implementation then computes lineIndex = j - 1, line = lineIndex + 1 = j, and column = bounded - A(j-1) + 1. The VC is the negation of \"line >= 1 and column >= 1\", i.e. j < 1 or A(j-1) > bounded, which contradicts A(0) = 0 <= bounded (so j cannot be 0) and the upper_bound characterization (so A(j-1) <= bounded when j >= 1). Integer semantics, not bit-vector: the premises keep every quantity inside the uint32 range, and the column value stays < 2^32 for any file of size < 2^32 - 1 (see the Lean reconstruction for the no-wraparound argument).",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    }
+  ]
+}

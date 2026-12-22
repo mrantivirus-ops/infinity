@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--interpret"
+  ],
+  "exit": 4,
+  "stderr": "E600"
+}

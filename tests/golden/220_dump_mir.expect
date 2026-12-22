@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--dump-mir"
+  ],
+  "exit": 0,
+  "stdout": "func @main"
+}

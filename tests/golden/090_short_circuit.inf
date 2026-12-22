@@ -1,0 +1,12 @@
+bool flag(bool v) {
+    return v;
+}
+i32 main() {
+    u64 zero = 0;
+    bool r = (zero == 0) && flag(true);
+    bool s = (zero != 0) || flag(false);
+    if (r && !s) {
+        return 1;
+    }
+    return 0;
+}

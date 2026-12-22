@@ -1,0 +1,2071 @@
+// LogicalIR implementation: builder, deterministic dump, and verifier.
+// Contract basis: INFINITY Design Document v0.4 §27.3 (every stage is
+// verifiable; provenance survives lowering), §27.5 (namespace ir::logical),
+// §28.5 (verification model; a failure is a compiler defect), §28.6
+// (deterministic textual dump), §29 (LogicalIR: module/declaration graph,
+// typed expression model, places vs value loads, assignment as an operation
+// on a place, explicit conversion records, resolved calls, provenance on
+// every node), §29.10 (invariants). IC23-PX §12 (no UB; explicit ownership),
+// §15.2 (naming).
+//
+// Place/value model (§29.4/§29.5) within the fixed LOp set of logical_ir.hpp:
+//   - SymRead/Deref/Index nodes with category Value are VALUE LOADS (the
+//     current value read out of a symbol, through a pointer, or of an
+//     indexed element).
+//   - The same three ops with category WritablePlace/ReadOnlyPlace are the
+//     PLACE forms (the storage itself). They are legal only where a place is
+//     required: the target operand of Assign and the operand of AddrOf.
+//   - Assign is an explicit operation on a place; it is never an arithmetic
+//     expression. Its operands are [target place, stored value] in source
+//     evaluation order (§29.6: left-to-right where specified).
+//   - Compound assignment lowers to Assign(place, Binary(load(place), value)).
+//     For symbol places this repeats no address computation. For pointer/
+//     index places the v0.1 node set has no temporary-binding node, so the
+//     address expression appears twice in the graph; §29.5 single-evaluation
+//     materialization for those targets is deferred (recorded in
+//     docs/decisions.md style; see docs/reports/wave1-logicalir.md).
+#include "compiler/ir/logical/logical_ir.hpp"
+
+#include <charconv>
+#include <cstddef>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace infinity::ir::logical {
+namespace {
+
+using frontend::AstKind;
+using frontend::AstNode;
+using ir::FunctionId;
+using ir::NodeId;
+using ir::SymbolId;
+using ir::TypeId;
+
+constexpr std::uint32_t raw(NodeId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+
+constexpr std::uint32_t raw(SymbolId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+
+constexpr std::uint32_t raw(FunctionId id) noexcept {
+    return static_cast<std::uint32_t>(id);
+}
+
+// NodeId N (1-based) indexes module.nodes[N-1] (header contract).
+const LNode& at(const LogicalModule& module, NodeId id) noexcept {
+    return module.nodes[static_cast<std::size_t>(raw(id)) - 1];
+}
+
+// A TypeId is interned iff the table has a record for it. The table exposes
+// no size; info() answers the shared void record for every non-interned id.
+// TypeId 1 is the genuine `void`, pointer records have kind Pointer, and no
+// primitive record other than TypeId 1 has prim Void.
+bool interned(const ir::TypeTable& types, TypeId id) {
+    const std::uint32_t value = static_cast<std::uint32_t>(id);
+    if (value == 0) {
+        return false;
+    }
+    if (value == 1) {
+        return true;
+    }
+    const ir::TypeRecord& record = types.info(id);
+    return record.kind == ir::TypeKind::Pointer || record.prim != ir::PrimKind::Void;
+}
+
+bool knownOp(LOp op) noexcept {
+    switch (op) {
+        case LOp::Module: case LOp::Function: case LOp::Param:
+        case LOp::VarDecl: case LOp::GlobalDecl: case LOp::Assign:
+        case LOp::ExprStmt: case LOp::If: case LOp::While: case LOp::For:
+        case LOp::Block: case LOp::Return: case LOp::Break: case LOp::Continue:
+        case LOp::LitInt: case LOp::LitFloat: case LOp::LitBool: case LOp::LitNull:
+        case LOp::SymRead: case LOp::AddrOf: case LOp::Deref:
+        case LOp::PtrOffset: case LOp::PtrDiff: case LOp::Conv: case LOp::Unary:
+        case LOp::Binary: case LOp::LogicalAnd: case LOp::LogicalOr:
+        case LOp::Call: case LOp::CastAs: case LOp::Index:
+            return true;
+    }
+    return false;
+}
+
+// §29.10: "every value expression has a valid semantic type". Declaration
+// nodes carry their declared type; Function carries its return type.
+bool typedOp(LOp op) noexcept {
+    switch (op) {
+        case LOp::Function: case LOp::Param: case LOp::VarDecl: case LOp::GlobalDecl:
+        case LOp::LitInt: case LOp::LitFloat: case LOp::LitBool: case LOp::LitNull:
+        case LOp::SymRead: case LOp::AddrOf: case LOp::Deref: case LOp::PtrOffset:
+        case LOp::PtrDiff: case LOp::Conv: case LOp::Unary: case LOp::Binary:
+        case LOp::LogicalAnd: case LOp::LogicalOr: case LOp::Call: case LOp::CastAs:
+        case LOp::Index:
+            return true;
+        case LOp::Module: case LOp::Assign: case LOp::ExprStmt: case LOp::If:
+        case LOp::While: case LOp::For: case LOp::Block: case LOp::Return:
+        case LOp::Break: case LOp::Continue:
+            return false;
+    }
+    return false;
+}
+
+// Statement ops legal as a Block operand or for-loop init (position checks).
+bool statementOp(LOp op) noexcept {
+    switch (op) {
+        case LOp::VarDecl: case LOp::Assign: case LOp::ExprStmt: case LOp::If:
+        case LOp::While: case LOp::For: case LOp::Block: case LOp::Return:
+        case LOp::Break: case LOp::Continue:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The three ops that have place forms (§29.5).
+bool placeCapableOp(LOp op) noexcept {
+    return op == LOp::SymRead || op == LOp::Deref || op == LOp::Index;
+}
+
+bool knownConvKind(semantic::ConvKind kind) noexcept {
+    switch (kind) {
+        case semantic::ConvKind::Identity:
+        case semantic::ConvKind::LiteralAdapt:
+        case semantic::ConvKind::VoidPtrToObjPtr:
+        case semantic::ConvKind::Qualification:
+        case semantic::ConvKind::ExplicitAs:
+            return true;
+    }
+    return false;
+}
+
+std::string_view opName(LOp op) noexcept {
+    switch (op) {
+        case LOp::Module: return "Module";
+        case LOp::Function: return "Function";
+        case LOp::Param: return "Param";
+        case LOp::VarDecl: return "VarDecl";
+        case LOp::GlobalDecl: return "GlobalDecl";
+        case LOp::Assign: return "Assign";
+        case LOp::ExprStmt: return "ExprStmt";
+        case LOp::If: return "If";
+        case LOp::While: return "While";
+        case LOp::For: return "For";
+        case LOp::Block: return "Block";
+        case LOp::Return: return "Return";
+        case LOp::Break: return "Break";
+        case LOp::Continue: return "Continue";
+        case LOp::LitInt: return "LitInt";
+        case LOp::LitFloat: return "LitFloat";
+        case LOp::LitBool: return "LitBool";
+        case LOp::LitNull: return "LitNull";
+        case LOp::SymRead: return "SymRead";
+        case LOp::AddrOf: return "AddrOf";
+        case LOp::Deref: return "Deref";
+        case LOp::PtrOffset: return "PtrOffset";
+        case LOp::PtrDiff: return "PtrDiff";
+        case LOp::Conv: return "Conv";
+        case LOp::Unary: return "Unary";
+        case LOp::Binary: return "Binary";
+        case LOp::LogicalAnd: return "LogicalAnd";
+        case LOp::LogicalOr: return "LogicalOr";
+        case LOp::Call: return "Call";
+        case LOp::CastAs: return "CastAs";
+        case LOp::Index: return "Index";
+    }
+    return "Unknown";
+}
+
+std::string_view convKindName(semantic::ConvKind kind) noexcept {
+    switch (kind) {
+        case semantic::ConvKind::Identity: return "identity";
+        case semantic::ConvKind::LiteralAdapt: return "litadapt";
+        case semantic::ConvKind::VoidPtrToObjPtr: return "voidptr_to_obj";
+        case semantic::ConvKind::Qualification: return "qualify";
+        case semantic::ConvKind::ExplicitAs: return "explicit_as";
+    }
+    return "unknown";
+}
+
+std::string_view unaryOpName(std::int64_t code) noexcept {
+    switch (static_cast<frontend::UnaryOp>(code)) {
+        case frontend::UnaryOp::Neg: return "neg";
+        case frontend::UnaryOp::Not: return "not";
+        case frontend::UnaryOp::BitNot: return "bitnot";
+        case frontend::UnaryOp::Deref: return "deref";
+        case frontend::UnaryOp::AddrOf: return "addrof";
+    }
+    return "unknown";
+}
+
+std::string_view binaryOpName(std::int64_t code) noexcept {
+    switch (static_cast<frontend::BinaryOp>(code)) {
+        case frontend::BinaryOp::Add: return "add";
+        case frontend::BinaryOp::Sub: return "sub";
+        case frontend::BinaryOp::Mul: return "mul";
+        case frontend::BinaryOp::Div: return "div";
+        case frontend::BinaryOp::Rem: return "rem";
+        case frontend::BinaryOp::BitAnd: return "bitand";
+        case frontend::BinaryOp::BitOr: return "bitor";
+        case frontend::BinaryOp::BitXor: return "bitxor";
+        case frontend::BinaryOp::Shl: return "shl";
+        case frontend::BinaryOp::Shr: return "shr";
+        case frontend::BinaryOp::Eq: return "eq";
+        case frontend::BinaryOp::Ne: return "ne";
+        case frontend::BinaryOp::Lt: return "lt";
+        case frontend::BinaryOp::Le: return "le";
+        case frontend::BinaryOp::Gt: return "gt";
+        case frontend::BinaryOp::Ge: return "ge";
+        case frontend::BinaryOp::And: return "and";
+        case frontend::BinaryOp::Or: return "or";
+    }
+    return "unknown";
+}
+
+// Shortest round-trip rendering of a double (deterministic; <charconv>).
+std::string formatFloat(double value) {
+    char buffer[64];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    return std::string(buffer, result.ptr);
+}
+
+// ---------------------------------------------------------------------------
+// Builder: TranslationUnit + AnalysisResult -> LogicalModule (§27.6 front-end
+// -> LogicalIR transition). Unresolvable input (an expression without a
+// checked type, an unresolved identifier or call, a missing declaration
+// record, an inconsistent conversion record) is an IrLoweringError and yields
+// nullptr; it is never silently skipped (§29.10 "no source-level construct
+// is discarded").
+// ---------------------------------------------------------------------------
+class Builder {
+public:
+    Builder(const frontend::TranslationUnit& tu,
+            const semantic::AnalysisResult& analysis, ir::TypeTable& types,
+            const source::SourceManager& sources, diag::DiagnosticEngine& diagnostics)
+        : tu_(tu), analysis_(analysis), types_(types), sources_(sources),
+          diagnostics_(diagnostics) {
+        buildSymbolIndex();
+    }
+
+    std::unique_ptr<LogicalModule> build();
+
+private:
+    void fail(source::SourceSpan span, std::string_view message) {
+        failed_ = true;
+        diagnostics_.report(diag::Severity::Ice, diag::DiagCode::IrLoweringError, span,
+                            "LogicalIR lowering: " + std::string(message));
+    }
+
+    void buildSymbolIndex() {
+        for (const auto& [ast, var] : analysis_.declaredVars) {
+            if (!ir::valid(var.id)) {
+                continue;
+            }
+            // First entry wins. Duplicate SymbolIds inside one analysis are a
+            // front-end defect; the module verifier flags the duplicates.
+            symbols_.emplace(raw(var.id), &var);
+            (void)ast;
+        }
+        for (const semantic::FuncInfo& info : analysis_.functions) {
+            if (!ir::valid(info.id)) {
+                continue;
+            }
+            functionsById_.emplace(raw(info.id), &info);
+            if (info.decl != nullptr) {
+                functionsByDecl_.emplace(info.decl, &info);
+            }
+        }
+    }
+
+    [[nodiscard]] const semantic::VarInfo* symbolInfo(SymbolId id) const {
+        const auto it = symbols_.find(raw(id));
+        return it == symbols_.end() ? nullptr : it->second;
+    }
+
+    [[nodiscard]] const semantic::FuncInfo* functionInfo(FunctionId id) const {
+        const auto it = functionsById_.find(raw(id));
+        return it == functionsById_.end() ? nullptr : it->second;
+    }
+
+    NodeId emit(LNode node) {
+        nodes_.push_back(std::move(node));
+        return NodeId(static_cast<std::uint32_t>(nodes_.size()));
+    }
+
+    // Every typed expression must have a checked type (§29.10).
+    bool typeOf(const AstNode* ast, TypeId& out) {
+        const auto it = analysis_.nodeTypes.find(ast);
+        if (it == analysis_.nodeTypes.end() || !ir::valid(it->second)) {
+            fail(ast->span, "expression has no checked semantic type");
+            return false;
+        }
+        out = it->second;
+        return true;
+    }
+
+    // §29.7: every conversion chosen by semantic analysis becomes an explicit
+    // Conv node, even when the source syntax omits a cast. Identity records
+    // state "no conversion" and produce no node.
+    NodeId wrapConversion(NodeId valueId, const AstNode* ast) {
+        const auto it = analysis_.conversions.find(ast);
+        if (it == analysis_.conversions.end()) {
+            return valueId;
+        }
+        const semantic::ConvRecord& record = it->second;
+        if (record.kind == semantic::ConvKind::Identity) {
+            return valueId;
+        }
+        if (!ir::valid(record.to) || !ir::valid(record.from)) {
+            fail(ast->span, "conversion record has invalid source or destination type");
+            return valueId;
+        }
+        if (at(nodes_, valueId).type != record.from) {
+            fail(ast->span, "conversion record source type does not match the operand type");
+            return valueId;
+        }
+        LNode conv;
+        conv.op = LOp::Conv;
+        conv.type = record.to;
+        conv.category = LValueCategory::Value;
+        conv.convKind = record.kind;
+        conv.operands = {valueId};
+        conv.span = ast->span;
+        return emit(std::move(conv));
+    }
+
+    static const LNode& at(const std::vector<LNode>& nodes, NodeId id) noexcept {
+        return nodes[static_cast<std::size_t>(raw(id)) - 1];
+    }
+
+    // --- statements ---------------------------------------------------------
+
+    NodeId buildFunction(const frontend::FunctionDecl& decl);
+    NodeId buildGlobal(const frontend::GlobalVarDecl& decl);
+    NodeId buildVarDecl(const AstNode& decl, LOp op);
+    NodeId buildStmt(const AstNode* stmt);
+    NodeId buildBlock(const frontend::Block& block);
+
+    // --- expressions --------------------------------------------------------
+
+    NodeId buildExpr(const AstNode* expr);
+    NodeId buildPlace(const AstNode* expr);
+    NodeId buildAssign(const frontend::Assign& assign);
+    NodeId buildCompoundAssign(const frontend::CompoundAssign& assign);
+    NodeId buildCall(const frontend::Call& call);
+    NodeId buildIndex(const frontend::Index& index);
+    NodeId buildUnary(const frontend::Unary& unary);
+    NodeId buildBinary(const frontend::Binary& binary);
+
+    source::SourceSpan moduleSpan() const;
+
+    const frontend::TranslationUnit& tu_;
+    const semantic::AnalysisResult& analysis_;
+    ir::TypeTable& types_;
+    const source::SourceManager& sources_;
+    diag::DiagnosticEngine& diagnostics_;
+    std::unordered_map<std::uint32_t, const semantic::VarInfo*> symbols_;
+    std::unordered_map<std::uint32_t, const semantic::FuncInfo*> functionsById_;
+    std::unordered_map<const frontend::FunctionDecl*, const semantic::FuncInfo*> functionsByDecl_;
+    std::vector<LNode> nodes_;
+    bool failed_{false};
+};
+
+std::unique_ptr<LogicalModule> Builder::build() {
+    std::vector<NodeId> topLevel;
+    for (const std::unique_ptr<AstNode>& decl : tu_.decls) {
+        if (decl->kind == AstKind::FunctionDecl) {
+            topLevel.push_back(buildFunction(static_cast<const frontend::FunctionDecl&>(*decl)));
+        } else if (decl->kind == AstKind::GlobalVarDecl) {
+            topLevel.push_back(buildGlobal(static_cast<const frontend::GlobalVarDecl&>(*decl)));
+        } else {
+            fail(decl->span, "top-level declaration kind is not representable in LogicalIR");
+        }
+        if (failed_) {
+            return nullptr;
+        }
+    }
+
+    LNode root;
+    root.op = LOp::Module;
+    root.span = moduleSpan();
+    root.operands = std::move(topLevel);
+    const NodeId rootId = emit(std::move(root));
+
+    auto module = std::make_unique<LogicalModule>();
+    module->nodes = std::move(nodes_);
+    module->root = rootId;
+    return module;
+}
+
+source::SourceSpan Builder::moduleSpan() const {
+    if (tu_.span.valid()) {
+        return tu_.span;
+    }
+    for (const std::unique_ptr<AstNode>& decl : tu_.decls) {
+        if (decl->span.valid()) {
+            return decl->span;
+        }
+    }
+    // No provenance exists anywhere in the unit; keep the span invalid and
+    // let the verifier report the missing provenance (§27.3.6). Provenance
+    // is never fabricated.
+    return source::SourceSpan{};
+}
+
+NodeId Builder::buildFunction(const frontend::FunctionDecl& decl) {
+    const auto it = functionsByDecl_.find(&decl);
+    if (it == functionsByDecl_.end() || !ir::valid(it->second->id)) {
+        fail(decl.span, "function declaration has no resolved function record");
+        return NodeId::Invalid;
+    }
+    const semantic::FuncInfo& info = *it->second;
+
+    std::vector<NodeId> operands;
+    for (const frontend::ParamDecl& param : decl.params) {
+        const auto pit = analysis_.declaredVars.find(&param);
+        if (pit == analysis_.declaredVars.end() || !ir::valid(pit->second.id) ||
+            !ir::valid(pit->second.type)) {
+            fail(param.span, "parameter declaration has no variable record");
+            return NodeId::Invalid;
+        }
+        const semantic::VarInfo& var = pit->second;
+        LNode node;
+        node.op = LOp::Param;
+        node.type = var.type;
+        node.symbol = var.id;
+        // A parameter names storage: a place, read-only only if const.
+        node.category = var.isConst ? LValueCategory::ReadOnlyPlace
+                                    : LValueCategory::WritablePlace;
+        node.span = param.span;
+        operands.push_back(emit(std::move(node)));
+    }
+    if (decl.body != nullptr) {
+        operands.push_back(buildStmt(decl.body.get()));
+        if (failed_) {
+            return NodeId::Invalid;
+        }
+    }
+
+    LNode node;
+    node.op = LOp::Function;
+    node.type = info.returnType;  // Function carries the source return type.
+    node.function = info.id;
+    node.operands = std::move(operands);
+    node.span = decl.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildGlobal(const frontend::GlobalVarDecl& decl) {
+    const auto it = analysis_.declaredVars.find(&decl);
+    if (it == analysis_.declaredVars.end() || !ir::valid(it->second.id) ||
+        !ir::valid(it->second.type)) {
+        fail(decl.span, "global declaration has no variable record");
+        return NodeId::Invalid;
+    }
+    const semantic::VarInfo& var = it->second;
+
+    std::vector<NodeId> operands;
+    if (decl.init != nullptr) {
+        operands.push_back(buildExpr(decl.init.get()));
+        if (failed_) {
+            return NodeId::Invalid;
+        }
+    }
+    // No init operand: zero-initialized global (docs/decisions.md).
+
+    LNode node;
+    node.op = LOp::GlobalDecl;
+    node.type = var.type;
+    node.symbol = var.id;
+    node.category = var.isConst ? LValueCategory::ReadOnlyPlace
+                                : LValueCategory::WritablePlace;
+    node.operands = std::move(operands);
+    node.span = decl.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildVarDecl(const AstNode& ast, LOp op) {
+    const auto it = analysis_.declaredVars.find(&ast);
+    if (it == analysis_.declaredVars.end() || !ir::valid(it->second.id) ||
+        !ir::valid(it->second.type)) {
+        fail(ast.span, "variable declaration has no variable record");
+        return NodeId::Invalid;
+    }
+    const semantic::VarInfo& var = it->second;
+
+    std::vector<NodeId> operands;
+    if (op == LOp::VarDecl) {
+        const auto& decl = static_cast<const frontend::VarDecl&>(ast);
+        if (decl.init != nullptr) {
+            operands.push_back(buildExpr(decl.init.get()));
+            if (failed_) {
+                return NodeId::Invalid;
+            }
+        }
+    }
+
+    LNode node;
+    node.op = op;
+    node.type = var.type;
+    node.symbol = var.id;
+    node.category = var.isConst ? LValueCategory::ReadOnlyPlace
+                                : LValueCategory::WritablePlace;
+    node.operands = std::move(operands);
+    node.span = ast.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildBlock(const frontend::Block& block) {
+    std::vector<NodeId> operands;
+    for (const std::unique_ptr<AstNode>& stmt : block.statements) {
+        operands.push_back(buildStmt(stmt.get()));
+        if (failed_) {
+            return NodeId::Invalid;
+        }
+    }
+    LNode node;
+    node.op = LOp::Block;
+    node.operands = std::move(operands);
+    node.span = block.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildStmt(const AstNode* stmt) {
+    switch (stmt->kind) {
+        case AstKind::Block:
+            return buildBlock(static_cast<const frontend::Block&>(*stmt));
+        case AstKind::VarDecl:
+            return buildVarDecl(*stmt, LOp::VarDecl);
+        case AstKind::If: {
+            const auto& node = static_cast<const frontend::If&>(*stmt);
+            std::vector<NodeId> operands;
+            operands.push_back(buildExpr(node.condition.get()));
+            if (failed_) return NodeId::Invalid;
+            operands.push_back(buildStmt(node.thenBranch.get()));
+            if (failed_) return NodeId::Invalid;
+            if (node.elseBranch != nullptr) {
+                operands.push_back(buildStmt(node.elseBranch.get()));
+                if (failed_) return NodeId::Invalid;
+            }
+            LNode out;
+            out.op = LOp::If;
+            out.operands = std::move(operands);
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::While: {
+            const auto& node = static_cast<const frontend::While&>(*stmt);
+            std::vector<NodeId> operands;
+            operands.push_back(buildExpr(node.condition.get()));
+            if (failed_) return NodeId::Invalid;
+            operands.push_back(buildStmt(node.body.get()));
+            if (failed_) return NodeId::Invalid;
+            LNode out;
+            out.op = LOp::While;
+            out.operands = std::move(operands);
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::For: {
+            // Variable arity [init?][cond?][step?]body, in source order
+            // (§29.6). The init is a VarDecl or ExprStmt node so the four
+            // positions are recoverable (statement-op = init, value exprs
+            // after it are cond then step, last operand is the body).
+            const auto& node = static_cast<const frontend::For&>(*stmt);
+            std::vector<NodeId> operands;
+            if (node.init != nullptr) {
+                if (node.init->kind == AstKind::VarDecl) {
+                    operands.push_back(buildVarDecl(*node.init, LOp::VarDecl));
+                } else {
+                    const NodeId expr = buildExpr(node.init.get());
+                    if (failed_) return NodeId::Invalid;
+                    LNode wrap;
+                    wrap.op = LOp::ExprStmt;
+                    wrap.operands = {expr};
+                    wrap.span = node.init->span;
+                    operands.push_back(emit(std::move(wrap)));
+                }
+                if (failed_) return NodeId::Invalid;
+            }
+            if (node.condition != nullptr) {
+                operands.push_back(buildExpr(node.condition.get()));
+                if (failed_) return NodeId::Invalid;
+            }
+            if (node.step != nullptr) {
+                operands.push_back(buildExpr(node.step.get()));
+                if (failed_) return NodeId::Invalid;
+            }
+            operands.push_back(buildStmt(node.body.get()));
+            if (failed_) return NodeId::Invalid;
+            LNode out;
+            out.op = LOp::For;
+            out.operands = std::move(operands);
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::Return: {
+            const auto& node = static_cast<const frontend::Return&>(*stmt);
+            std::vector<NodeId> operands;
+            if (node.value != nullptr) {
+                operands.push_back(buildExpr(node.value.get()));
+                if (failed_) return NodeId::Invalid;
+            }
+            LNode out;
+            out.op = LOp::Return;
+            out.operands = std::move(operands);
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::Break: {
+            LNode out;
+            out.op = LOp::Break;
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::Continue: {
+            LNode out;
+            out.op = LOp::Continue;
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::ExprStmt: {
+            const auto& node = static_cast<const frontend::ExprStmt&>(*stmt);
+            const NodeId expr = buildExpr(node.expr.get());
+            if (failed_) return NodeId::Invalid;
+            LNode out;
+            out.op = LOp::ExprStmt;
+            out.operands = {expr};
+            out.span = stmt->span;
+            return emit(std::move(out));
+        }
+        case AstKind::Assign:
+            return buildAssign(static_cast<const frontend::Assign&>(*stmt));
+        case AstKind::CompoundAssign:
+            return buildCompoundAssign(static_cast<const frontend::CompoundAssign&>(*stmt));
+        default:
+            fail(stmt->span, "statement kind is not representable in LogicalIR");
+            return NodeId::Invalid;
+    }
+}
+
+NodeId Builder::buildAssign(const frontend::Assign& assign) {
+    // §29.5: assignment is an explicit operation on a place. Operands stay in
+    // source evaluation order: destination place first, then the value.
+    const NodeId target = buildPlace(assign.target.get());
+    if (failed_) return NodeId::Invalid;
+    const NodeId value = buildExpr(assign.value.get());
+    if (failed_) return NodeId::Invalid;
+    LNode node;
+    node.op = LOp::Assign;
+    node.operands = {target, value};
+    node.span = assign.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildCompoundAssign(const frontend::CompoundAssign& assign) {
+    if (assign.op == frontend::AssignOp::Plain) {
+        frontend::Assign plain;
+        plain.kind = AstKind::Assign;
+        plain.span = assign.span;
+        // The AST contract owns these children; rebuild a plain view without
+        // stealing ownership by lowering the pieces directly.
+        const NodeId target = buildPlace(assign.target.get());
+        if (failed_) return NodeId::Invalid;
+        const NodeId value = buildExpr(assign.value.get());
+        if (failed_) return NodeId::Invalid;
+        LNode node;
+        node.op = LOp::Assign;
+        node.operands = {target, value};
+        node.span = assign.span;
+        return emit(std::move(node));
+    }
+    // place = place <op> value. The stored value re-reads the target; for
+    // symbol places this repeats no address computation (see file comment).
+    const NodeId target = buildPlace(assign.target.get());
+    if (failed_) return NodeId::Invalid;
+    const NodeId load = buildExpr(assign.target.get());
+    if (failed_) return NodeId::Invalid;
+    const NodeId rhs = buildExpr(assign.value.get());
+    if (failed_) return NodeId::Invalid;
+
+    frontend::BinaryOp binOp = frontend::BinaryOp::Add;
+    switch (assign.op) {
+        case frontend::AssignOp::Add: binOp = frontend::BinaryOp::Add; break;
+        case frontend::AssignOp::Sub: binOp = frontend::BinaryOp::Sub; break;
+        case frontend::AssignOp::Mul: binOp = frontend::BinaryOp::Mul; break;
+        case frontend::AssignOp::Div: binOp = frontend::BinaryOp::Div; break;
+        case frontend::AssignOp::Rem: binOp = frontend::BinaryOp::Rem; break;
+        case frontend::AssignOp::BitAnd: binOp = frontend::BinaryOp::BitAnd; break;
+        case frontend::AssignOp::BitOr: binOp = frontend::BinaryOp::BitOr; break;
+        case frontend::AssignOp::BitXor: binOp = frontend::BinaryOp::BitXor; break;
+        case frontend::AssignOp::Shl: binOp = frontend::BinaryOp::Shl; break;
+        case frontend::AssignOp::Shr: binOp = frontend::BinaryOp::Shr; break;
+        case frontend::AssignOp::Plain: break;  // handled above
+    }
+
+    TypeId resultType{};
+    if (!typeOf(&assign, resultType)) {
+        return NodeId::Invalid;
+    }
+    LNode binary;
+    binary.op = LOp::Binary;
+    binary.type = resultType;
+    binary.intImm = static_cast<std::int64_t>(binOp);
+    binary.operands = {load, rhs};
+    binary.span = assign.span;
+    const NodeId valueId = emit(std::move(binary));
+
+    LNode node;
+    node.op = LOp::Assign;
+    node.operands = {target, valueId};
+    node.span = assign.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildCall(const frontend::Call& call) {
+    const auto it = analysis_.resolvedCalls.find(&call);
+    if (it == analysis_.resolvedCalls.end() || !ir::valid(it->second)) {
+        fail(call.span, "call was not resolved to a function");
+        return NodeId::Invalid;
+    }
+    const semantic::FuncInfo* info = functionInfo(it->second);
+    if (info == nullptr) {
+        fail(call.span, "resolved call target has no function record");
+        return NodeId::Invalid;
+    }
+    // Callee identity is the resolved FunctionId (§29.10); the callee name
+    // node itself produces no IR node. Arguments lower left-to-right.
+    std::vector<NodeId> operands;
+    for (const std::unique_ptr<AstNode>& arg : call.args) {
+        operands.push_back(buildExpr(arg.get()));
+        if (failed_) return NodeId::Invalid;
+    }
+    TypeId resultType{};
+    if (!typeOf(&call, resultType)) {
+        return NodeId::Invalid;
+    }
+    LNode node;
+    node.op = LOp::Call;
+    node.type = resultType;
+    node.function = it->second;
+    node.operands = std::move(operands);
+    node.span = call.span;
+    return wrapConversion(emit(std::move(node)), &call);
+}
+
+NodeId Builder::buildIndex(const frontend::Index& index) {
+    const NodeId base = buildExpr(index.base.get());
+    if (failed_) return NodeId::Invalid;
+    const NodeId element = buildExpr(index.index.get());
+    if (failed_) return NodeId::Invalid;
+    TypeId type{};
+    if (!typeOf(&index, type)) {
+        return NodeId::Invalid;
+    }
+    LNode node;
+    node.op = LOp::Index;
+    node.type = type;
+    node.category = LValueCategory::Value;  // load of the element
+    node.operands = {base, element};
+    node.span = index.span;
+    return wrapConversion(emit(std::move(node)), &index);
+}
+
+NodeId Builder::buildUnary(const frontend::Unary& unary) {
+    switch (unary.op) {
+        case frontend::UnaryOp::Deref: {
+            const NodeId pointer = buildExpr(unary.operand.get());
+            if (failed_) return NodeId::Invalid;
+            TypeId type{};
+            if (!typeOf(&unary, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::Deref;
+            node.type = type;
+            node.category = LValueCategory::Value;  // load through the pointer
+            node.operands = {pointer};
+            node.span = unary.span;
+            return wrapConversion(emit(std::move(node)), &unary);
+        }
+        case frontend::UnaryOp::AddrOf: {
+            // &place: the operand lowers in place context (§29.5).
+            const NodeId place = buildPlace(unary.operand.get());
+            if (failed_) return NodeId::Invalid;
+            TypeId type{};
+            if (!typeOf(&unary, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::AddrOf;
+            node.type = type;
+            node.category = LValueCategory::Value;
+            node.operands = {place};
+            node.span = unary.span;
+            return wrapConversion(emit(std::move(node)), &unary);
+        }
+        case frontend::UnaryOp::Neg:
+        case frontend::UnaryOp::Not:
+        case frontend::UnaryOp::BitNot: {
+            const NodeId operand = buildExpr(unary.operand.get());
+            if (failed_) return NodeId::Invalid;
+            TypeId type{};
+            if (!typeOf(&unary, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::Unary;
+            node.type = type;
+            node.intImm = static_cast<std::int64_t>(unary.op);
+            node.operands = {operand};
+            node.span = unary.span;
+            return wrapConversion(emit(std::move(node)), &unary);
+        }
+    }
+    fail(unary.span, "unknown unary operator");
+    return NodeId::Invalid;
+}
+
+NodeId Builder::buildBinary(const frontend::Binary& binary) {
+    const NodeId lhs = buildExpr(binary.lhs.get());
+    if (failed_) return NodeId::Invalid;
+    const NodeId rhs = buildExpr(binary.rhs.get());
+    if (failed_) return NodeId::Invalid;
+    TypeId resultType{};
+    if (!typeOf(&binary, resultType)) {
+        return NodeId::Invalid;
+    }
+
+    LNode node;
+    node.type = resultType;
+    node.span = binary.span;
+    if (binary.op == frontend::BinaryOp::And) {
+        // Short-circuit is preserved as its own node (§3.4, §29.4).
+        node.op = LOp::LogicalAnd;
+    } else if (binary.op == frontend::BinaryOp::Or) {
+        node.op = LOp::LogicalOr;
+    } else {
+        TypeId lhsType{};
+        TypeId rhsType{};
+        if (!typeOf(binary.lhs.get(), lhsType) || !typeOf(binary.rhs.get(), rhsType)) {
+            return NodeId::Invalid;
+        }
+        const bool lhsPointer = types_.isPointer(lhsType);
+        const bool rhsPointer = types_.isPointer(rhsType);
+        const bool rhsIntegral = types_.isIntegral(rhsType);
+        if ((binary.op == frontend::BinaryOp::Add || binary.op == frontend::BinaryOp::Sub) &&
+            lhsPointer && rhsIntegral) {
+            // Element-scaled pointer arithmetic (§4.4).
+            node.op = LOp::PtrOffset;
+        } else if (binary.op == frontend::BinaryOp::Sub && lhsPointer && rhsPointer) {
+            // Pointer difference; result type is i64 (docs/decisions.md).
+            node.op = LOp::PtrDiff;
+        } else {
+            node.op = LOp::Binary;
+            node.intImm = static_cast<std::int64_t>(binary.op);
+        }
+    }
+    node.operands = {lhs, rhs};
+    return wrapConversion(emit(std::move(node)), &binary);
+}
+
+NodeId Builder::buildPlace(const AstNode* expr) {
+    switch (expr->kind) {
+        case AstKind::Paren:
+            return buildPlace(static_cast<const frontend::Paren&>(*expr).inner.get());
+        case AstKind::Ident: {
+            const auto& ident = static_cast<const frontend::Ident&>(*expr);
+            const auto it = analysis_.resolvedSymbols.find(&ident);
+            if (it == analysis_.resolvedSymbols.end() || !ir::valid(it->second)) {
+                fail(ident.span, "identifier reference was not resolved");
+                return NodeId::Invalid;
+            }
+            const semantic::VarInfo* var = symbolInfo(it->second);
+            if (var == nullptr) {
+                fail(ident.span, "resolved symbol has no declaration record");
+                return NodeId::Invalid;
+            }
+            TypeId type{};
+            if (!typeOf(expr, type)) {
+                return NodeId::Invalid;
+            }
+            LNode node;
+            node.op = LOp::SymRead;
+            node.type = type;
+            node.symbol = it->second;
+            node.category = var->isConst ? LValueCategory::ReadOnlyPlace
+                                         : LValueCategory::WritablePlace;
+            node.span = ident.span;
+            return emit(std::move(node));
+        }
+        case AstKind::Unary: {
+            const auto& unary = static_cast<const frontend::Unary&>(*expr);
+            if (unary.op != frontend::UnaryOp::Deref) {
+                fail(unary.span, "assignment target is not a place");
+                return NodeId::Invalid;
+            }
+            const NodeId pointer = buildExpr(unary.operand.get());
+            if (failed_) return NodeId::Invalid;
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            const ir::TypeRecord& pointerRecord = types_.info(at(nodes_, pointer).type);
+            const bool pointeeConst =
+                pointerRecord.kind == ir::TypeKind::Pointer && pointerRecord.pointeeConst;
+            LNode node;
+            node.op = LOp::Deref;
+            node.type = type;
+            node.category = pointeeConst ? LValueCategory::ReadOnlyPlace
+                                         : LValueCategory::WritablePlace;
+            node.operands = {pointer};
+            node.span = unary.span;
+            return emit(std::move(node));
+        }
+        case AstKind::Index: {
+            const auto& index = static_cast<const frontend::Index&>(*expr);
+            const NodeId base = buildExpr(index.base.get());
+            if (failed_) return NodeId::Invalid;
+            const NodeId element = buildExpr(index.index.get());
+            if (failed_) return NodeId::Invalid;
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            const ir::TypeRecord& baseRecord = types_.info(at(nodes_, base).type);
+            const bool pointeeConst =
+                baseRecord.kind == ir::TypeKind::Pointer && baseRecord.pointeeConst;
+            LNode node;
+            node.op = LOp::Index;
+            node.type = type;
+            node.category = pointeeConst ? LValueCategory::ReadOnlyPlace
+                                         : LValueCategory::WritablePlace;
+            node.operands = {base, element};
+            node.span = index.span;
+            return emit(std::move(node));
+        }
+        default:
+            fail(expr->span, "assignment target is not a place");
+            return NodeId::Invalid;
+    }
+}
+
+NodeId Builder::buildExpr(const AstNode* expr) {
+    switch (expr->kind) {
+        case AstKind::IntLit: {
+            const auto& lit = static_cast<const frontend::IntLit&>(*expr);
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::LitInt;
+            node.type = type;
+            node.intImm = static_cast<std::int64_t>(lit.value);
+            node.span = lit.span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::FloatLit: {
+            const auto& lit = static_cast<const frontend::FloatLit&>(*expr);
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::LitFloat;
+            node.type = type;
+            node.floatImm = lit.value;
+            node.span = lit.span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::BoolLit: {
+            const auto& lit = static_cast<const frontend::BoolLit&>(*expr);
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::LitBool;
+            node.type = type;
+            node.intImm = lit.value ? 1 : 0;
+            node.span = lit.span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::NullLit: {
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::LitNull;
+            node.type = type;
+            node.span = expr->span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::Ident: {
+            // Value use: the read of the symbol's current value (§29.5).
+            const auto& ident = static_cast<const frontend::Ident&>(*expr);
+            const auto it = analysis_.resolvedSymbols.find(&ident);
+            if (it == analysis_.resolvedSymbols.end() || !ir::valid(it->second)) {
+                fail(ident.span, "identifier reference was not resolved");
+                return NodeId::Invalid;
+            }
+            if (symbolInfo(it->second) == nullptr) {
+                fail(ident.span, "resolved symbol has no declaration record");
+                return NodeId::Invalid;
+            }
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::SymRead;
+            node.type = type;
+            node.symbol = it->second;
+            node.category = LValueCategory::Value;
+            node.span = ident.span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::Paren: {
+            const auto& paren = static_cast<const frontend::Paren&>(*expr);
+            const NodeId inner = buildExpr(paren.inner.get());
+            if (failed_) return NodeId::Invalid;
+            return wrapConversion(inner, expr);
+        }
+        case AstKind::Unary:
+            return buildUnary(static_cast<const frontend::Unary&>(*expr));
+        case AstKind::Binary:
+            return buildBinary(static_cast<const frontend::Binary&>(*expr));
+        case AstKind::Call:
+            return buildCall(static_cast<const frontend::Call&>(*expr));
+        case AstKind::Index:
+            return buildIndex(static_cast<const frontend::Index&>(*expr));
+        case AstKind::CastAs: {
+            const auto& cast = static_cast<const frontend::CastAs&>(*expr);
+            const NodeId operand = buildExpr(cast.operand.get());
+            if (failed_) return NodeId::Invalid;
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            // The `as` node is itself the explicit conversion (§29.7); a
+            // recorded conversion names its category.
+            LNode node;
+            node.op = LOp::CastAs;
+            node.type = type;
+            const auto it = analysis_.conversions.find(expr);
+            if (it != analysis_.conversions.end() && knownConvKind(it->second.kind)) {
+                node.convKind = it->second.kind;
+            }
+            node.operands = {operand};
+            node.span = cast.span;
+            return emit(std::move(node));
+        }
+        case AstKind::Assign:
+            return buildAssign(static_cast<const frontend::Assign&>(*expr));
+        case AstKind::CompoundAssign:
+            return buildCompoundAssign(static_cast<const frontend::CompoundAssign&>(*expr));
+        default:
+            fail(expr->span, "expression kind is not representable in LogicalIR");
+            return NodeId::Invalid;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verifier (§28.5, §29.10, header contract). Collects ALL findings; never
+// stops at the first. Findings are context-free data so verify() can return
+// them as a reason string and verifyModule/verifyFunction can report each
+// one through VerifierContext at severity Ice.
+// ---------------------------------------------------------------------------
+struct Finding {
+    std::string owner;      // "module" or "function #<id>"
+    std::string object;     // "#<id> <Op>" or "module"
+    std::string invariant;  // failed invariant text
+    source::SourceSpan span;
+};
+
+class Checker {
+public:
+    Checker(const LogicalModule& module, const semantic::AnalysisResult& analysis,
+            const ir::TypeTable& types)
+        : module_(module), analysis_(analysis), types_(types),
+          visited_(module.nodes.size(), false) {
+        for (const auto& [ast, var] : analysis_.declaredVars) {
+            if (ir::valid(var.id)) {
+                symbols_.emplace(raw(var.id), &var);
+            }
+            (void)ast;
+        }
+        for (const semantic::FuncInfo& info : analysis_.functions) {
+            if (ir::valid(info.id)) {
+                functions_.emplace(raw(info.id), &info);
+            }
+        }
+    }
+
+    // Module scope: root/structure, then the full walk, then unreachable
+    // nodes, then duplicate declaration ids.
+    void runModule();
+    // Single-function scope (§28.5 verifyFunction semantics): the function
+    // node and its reachable subgraph only.
+    void runFunction(NodeId functionNode);
+
+    [[nodiscard]] std::vector<Finding> take() { return std::move(findings_); }
+
+private:
+    void add(NodeId node, std::string_view invariant);
+    void addModule(std::string_view object, std::string_view invariant);
+    void checkNode(NodeId id);
+    void walk(NodeId id, NodeId currentFunction, int loopDepth);
+
+    [[nodiscard]] const semantic::VarInfo* symbolInfo(SymbolId id) const {
+        const auto it = symbols_.find(raw(id));
+        return it == symbols_.end() ? nullptr : it->second;
+    }
+    [[nodiscard]] const semantic::FuncInfo* functionInfo(FunctionId id) const {
+        const auto it = functions_.find(raw(id));
+        return it == functions_.end() ? nullptr : it->second;
+    }
+    [[nodiscard]] bool inRange(NodeId id) const {
+        const std::uint32_t value = raw(id);
+        return value >= 1 && value <= static_cast<std::uint32_t>(module_.nodes.size());
+    }
+    [[nodiscard]] std::string idText(NodeId id) const {
+        return "#" + std::to_string(raw(id)) + " " + std::string(opName(at(module_, id).op));
+    }
+    [[nodiscard]] std::string ownerOf(NodeId currentFunction) const {
+        if (!ir::valid(currentFunction)) {
+            return "module";
+        }
+        return "function #" + std::to_string(raw(at(module_, currentFunction).function));
+    }
+
+    // Shared operand helpers used by the per-op checks.
+    void checkOperandsExist(NodeId id);
+    void checkValueOperand(NodeId id, std::size_t index, const char* what);
+    void checkPlaceOperand(NodeId id, std::size_t index, const char* what);
+
+    const LogicalModule& module_;
+    const semantic::AnalysisResult& analysis_;
+    const ir::TypeTable& types_;
+    std::vector<bool> visited_;
+    std::unordered_map<std::uint32_t, const semantic::VarInfo*> symbols_;
+    std::unordered_map<std::uint32_t, const semantic::FuncInfo*> functions_;
+    std::vector<Finding> findings_;
+    NodeId currentFunction_{NodeId::Invalid};
+};
+
+void Checker::add(NodeId node, std::string_view invariant) {
+    Finding finding;
+    finding.owner = ownerOf(currentFunction_);
+    finding.object = idText(node);
+    finding.invariant = std::string(invariant);
+    finding.span = at(module_, node).span;
+    findings_.push_back(std::move(finding));
+}
+
+void Checker::addModule(std::string_view object, std::string_view invariant) {
+    Finding finding;
+    finding.owner = "module";
+    finding.object = std::string(object);
+    finding.invariant = std::string(invariant);
+    findings_.push_back(std::move(finding));
+}
+
+void Checker::checkOperandsExist(NodeId id) {
+    const LNode& node = at(module_, id);
+    for (std::size_t i = 0; i < node.operands.size(); ++i) {
+        const NodeId operand = node.operands[i];
+        if (!inRange(operand)) {
+            add(id, "operand #" + std::to_string(i + 1) + " is a stale NodeId");
+            continue;
+        }
+        if (raw(operand) >= raw(id)) {
+            add(id, "operand #" + std::to_string(i + 1) +
+                        " is not defined before use in construction order");
+        }
+    }
+}
+
+void Checker::checkValueOperand(NodeId id, std::size_t index, const char* what) {
+    const LNode& node = at(module_, id);
+    if (index >= node.operands.size() || !inRange(node.operands[index])) {
+        return;  // arity/staleness findings already emitted
+    }
+    const LNode& operand = at(module_, node.operands[index]);
+    if (operand.category == LValueCategory::Value) {
+        return;
+    }
+    add(id, std::string(what) + " must be a value, not a place");
+}
+
+void Checker::checkPlaceOperand(NodeId id, std::size_t index, const char* what) {
+    const LNode& node = at(module_, id);
+    if (index >= node.operands.size() || !inRange(node.operands[index])) {
+        return;
+    }
+    const LNode& operand = at(module_, node.operands[index]);
+    if (operand.category == LValueCategory::Value || !placeCapableOp(operand.op)) {
+        add(id, std::string(what) + " must be a place");
+    }
+}
+
+void Checker::checkNode(NodeId id) {
+    const LNode& node = at(module_, id);
+
+    if (!knownOp(node.op)) {
+        // §29.10: LogicalIR contains no machine-level constructs; a foreign
+        // opcode is exactly that.
+        add(id, "unknown opcode: the node is not a LogicalIR operation");
+        return;  // nothing else about this node is interpretable
+    }
+    if (!node.span.valid()) {
+        add(id, "node has no source provenance (§27.3.6/§29.4)");
+    }
+    switch (node.category) {
+        case LValueCategory::Value:
+        case LValueCategory::WritablePlace:
+        case LValueCategory::ReadOnlyPlace:
+            break;
+        default:
+            add(id, "invalid value category");
+            break;
+    }
+    if (typedOp(node.op) && !ir::valid(node.type)) {
+        add(id, "typed node has no semantic type");
+    }
+    if (ir::valid(node.type) && !interned(types_, node.type)) {
+        add(id, "node carries a stale or non-interned TypeId");
+    }
+    checkOperandsExist(id);
+
+    const auto operand = [&](std::size_t i) -> const LNode* {
+        if (i >= node.operands.size() || !inRange(node.operands[i])) {
+            return nullptr;
+        }
+        return &at(module_, node.operands[i]);
+    };
+
+    switch (node.op) {
+        case LOp::Module:
+            break;  // structure checked at module level and in the walk
+        case LOp::Function: {
+            if (!ir::valid(node.function)) {
+                add(id, "function node has no FunctionId");
+                break;
+            }
+            const semantic::FuncInfo* info = functionInfo(node.function);
+            if (info == nullptr) {
+                add(id, "function id " + std::to_string(raw(node.function)) +
+                            " does not resolve to a function (stale FunctionId)");
+                break;
+            }
+            if (ir::valid(node.type) && node.type != info->returnType) {
+                add(id, "function node type does not match the declared return type");
+            }
+            // Operands: parameters followed by an optional body block.
+            bool sawBody = false;
+            for (std::size_t i = 0; i < node.operands.size(); ++i) {
+                const LNode* child = operand(i);
+                if (child == nullptr) continue;
+                if (child->op == LOp::Param) {
+                    if (sawBody) {
+                        add(id, "parameter operand appears after the function body");
+                    }
+                } else if (child->op == LOp::Block) {
+                    sawBody = true;
+                } else {
+                    add(id, "function operand is neither a parameter nor the body block");
+                }
+            }
+            break;
+        }
+        case LOp::Param: {
+            if (!ir::valid(node.symbol)) {
+                add(id, "parameter node has no SymbolId");
+                break;
+            }
+            const semantic::VarInfo* var = symbolInfo(node.symbol);
+            if (var == nullptr) {
+                add(id, "symbol " + std::to_string(raw(node.symbol)) +
+                            " does not resolve to a declaration (stale SymbolId)");
+                break;
+            }
+            if (ir::valid(node.type) && node.type != var->type) {
+                add(id, "parameter type does not match its declaration");
+            }
+            if (node.category == LValueCategory::Value) {
+                add(id, "parameter must denote storage (place category)");
+            }
+            if (!node.operands.empty()) {
+                add(id, "parameter must not have operands");
+            }
+            break;
+        }
+        case LOp::VarDecl:
+        case LOp::GlobalDecl: {
+            if (!ir::valid(node.symbol)) {
+                add(id, "declaration node has no SymbolId");
+                break;
+            }
+            const semantic::VarInfo* var = symbolInfo(node.symbol);
+            if (var == nullptr) {
+                add(id, "symbol " + std::to_string(raw(node.symbol)) +
+                            " does not resolve to a declaration (stale SymbolId)");
+                break;
+            }
+            if (ir::valid(node.type) && node.type != var->type) {
+                add(id, "declared type does not match its declaration record");
+            }
+            const LValueCategory expected = var->isConst
+                                                ? LValueCategory::ReadOnlyPlace
+                                                : LValueCategory::WritablePlace;
+            if (node.category != expected) {
+                add(id, "declaration category does not match binding constness");
+            }
+            if (node.operands.size() > 1) {
+                add(id, "declaration has more than one initializer");
+                break;
+            }
+            if (!node.operands.empty()) {
+                checkValueOperand(id, 0, "initializer");
+                const LNode* init = operand(0);
+                if (init != nullptr && ir::valid(init->type) && ir::valid(node.type) &&
+                    init->type != node.type) {
+                    add(id, "initializer type does not match the declared type");
+                }
+            }
+            break;
+        }
+        case LOp::Assign: {
+            if (node.operands.size() != 2) {
+                add(id, "assignment must have exactly a target place and a value");
+                break;
+            }
+            const LNode* target = operand(0);
+            if (target == nullptr) break;
+            if (target->category == LValueCategory::Value || !placeCapableOp(target->op)) {
+                add(id, "assignment target is not a place");
+            } else if (target->category == LValueCategory::ReadOnlyPlace) {
+                add(id, "assignment to a read-only place");
+            }
+            checkValueOperand(id, 1, "assigned value");
+            const LNode* value = operand(1);
+            if (target != nullptr && value != nullptr && ir::valid(target->type) &&
+                ir::valid(value->type) && target->type != value->type) {
+                add(id, "assignment value type does not match the place type");
+            }
+            break;
+        }
+        case LOp::ExprStmt: {
+            if (node.operands.size() != 1) {
+                add(id, "expression statement must have exactly one operand");
+                break;
+            }
+            checkValueOperand(id, 0, "expression statement operand");
+            break;
+        }
+        case LOp::If: {
+            if (node.operands.size() < 2 || node.operands.size() > 3) {
+                add(id, "if must have a condition, a then block, and an optional else block");
+                break;
+            }
+            checkValueOperand(id, 0, "condition");
+            const LNode* cond = operand(0);
+            if (cond != nullptr && ir::valid(cond->type) && !types_.isBool(cond->type)) {
+                add(id, "condition must be of type bool");
+            }
+            for (std::size_t i = 1; i < node.operands.size(); ++i) {
+                const LNode* branch = operand(i);
+                if (branch != nullptr && branch->op != LOp::Block) {
+                    add(id, "if branch must be a Block");
+                }
+            }
+            break;
+        }
+        case LOp::While: {
+            if (node.operands.size() != 2) {
+                add(id, "while must have a condition and a body block");
+                break;
+            }
+            checkValueOperand(id, 0, "loop condition");
+            const LNode* cond = operand(0);
+            if (cond != nullptr && ir::valid(cond->type) && !types_.isBool(cond->type)) {
+                add(id, "loop condition must be of type bool");
+            }
+            if (operand(1) != nullptr && operand(1)->op != LOp::Block) {
+                add(id, "loop body must be a Block");
+            }
+            break;
+        }
+        case LOp::For: {
+            if (node.operands.empty()) {
+                add(id, "for must have a body block");
+                break;
+            }
+            const LNode* body = operand(node.operands.size() - 1);
+            if (body != nullptr && body->op != LOp::Block) {
+                add(id, "for body must be a Block");
+            }
+            // Recover [init?][cond?][step?] from the operands before the body
+            // (builder order, see file comment).
+            std::size_t i = 0;
+            const std::size_t preBody = node.operands.size() - 1;
+            if (preBody > 3) {
+                add(id, "for has too many operands before the body");
+                break;
+            }
+            if (i < preBody) {
+                const LNode* first = operand(i);
+                if (first != nullptr &&
+                    (first->op == LOp::VarDecl || first->op == LOp::ExprStmt)) {
+                    ++i;  // init
+                }
+            }
+            if (i < preBody) {
+                checkValueOperand(id, i, "for condition");
+                const LNode* cond = operand(i);
+                if (cond != nullptr && ir::valid(cond->type) && !types_.isBool(cond->type)) {
+                    add(id, "for condition must be of type bool");
+                }
+                ++i;
+            }
+            if (i < preBody) {
+                checkValueOperand(id, i, "for step");
+                ++i;
+            }
+            if (i != preBody) {
+                add(id, "for operand sequence is invalid");
+            }
+            break;
+        }
+        case LOp::Block: {
+            for (std::size_t i = 0; i < node.operands.size(); ++i) {
+                const LNode* child = operand(i);
+                if (child != nullptr && !statementOp(child->op)) {
+                    add(id, "block operand is not a statement");
+                }
+            }
+            break;
+        }
+        case LOp::Return: {
+            if (node.operands.size() > 1) {
+                add(id, "return must have at most one value");
+                break;
+            }
+            if (!node.operands.empty()) {
+                checkValueOperand(id, 0, "return value");
+            }
+            break;  // result-type match needs the enclosing function (walk)
+        }
+        case LOp::Break:
+        case LOp::Continue:
+            if (!node.operands.empty()) {
+                add(id, "break/continue must not have operands");
+            }
+            break;  // loop nesting checked in the walk
+        case LOp::LitInt:
+            if (ir::valid(node.type) && !types_.isIntegral(node.type)) {
+                add(id, "integer literal must have an integral type");
+            }
+            break;
+        case LOp::LitFloat:
+            if (ir::valid(node.type) && !types_.isFloat(node.type)) {
+                add(id, "float literal must have a floating type");
+            }
+            break;
+        case LOp::LitBool:
+            if (ir::valid(node.type) && !types_.isBool(node.type)) {
+                add(id, "bool literal must have type bool");
+            }
+            break;
+        case LOp::LitNull:
+            if (ir::valid(node.type) && !types_.isPointer(node.type)) {
+                add(id, "null literal must have a pointer type");
+            }
+            break;
+        case LOp::SymRead: {
+            if (!ir::valid(node.symbol)) {
+                add(id, "symbol reference has no SymbolId");
+                break;
+            }
+            const semantic::VarInfo* var = symbolInfo(node.symbol);
+            if (var == nullptr) {
+                add(id, "symbol " + std::to_string(raw(node.symbol)) +
+                            " does not resolve to a declaration (stale SymbolId)");
+                break;
+            }
+            if (ir::valid(node.type) && node.type != var->type) {
+                add(id, "symbol reference type does not match its declaration");
+            }
+            if (node.category != LValueCategory::Value) {
+                const LValueCategory expected = var->isConst
+                                                    ? LValueCategory::ReadOnlyPlace
+                                                    : LValueCategory::WritablePlace;
+                if (node.category != expected) {
+                    add(id, "symbol place category does not match declaration constness");
+                }
+            }
+            break;
+        }
+        case LOp::AddrOf: {
+            if (node.operands.size() != 1) {
+                add(id, "address-of must have exactly one operand");
+                break;
+            }
+            checkPlaceOperand(id, 0, "address-of operand");
+            const LNode* place = operand(0);
+            if (place == nullptr) break;
+            if (!ir::valid(node.type) || !types_.isPointer(node.type)) {
+                add(id, "address-of type must be a pointer type");
+                break;
+            }
+            const ir::TypeRecord& record = types_.info(node.type);
+            if (record.pointee != place->type) {
+                add(id, "address-of type must point to the operand's type");
+            }
+            const bool expectConst = place->category == LValueCategory::ReadOnlyPlace;
+            if (record.pointeeConst != expectConst) {
+                add(id, "address-of pointee constness must match the place category");
+            }
+            break;
+        }
+        case LOp::Deref:
+        case LOp::Index: {
+            if (node.operands.size() != 2 && node.op == LOp::Index) {
+                add(id, "index must have a base and an index operand");
+                break;
+            }
+            if (node.operands.size() != 1 && node.op == LOp::Deref) {
+                add(id, "dereference must have exactly one operand");
+                break;
+            }
+            const std::size_t baseIndex = node.op == LOp::Deref ? 0 : 0;
+            checkValueOperand(id, baseIndex, node.op == LOp::Deref ? "dereferenced pointer" : "index base");
+            const LNode* base = operand(baseIndex);
+            if (base == nullptr) break;
+            if (!ir::valid(base->type) || !types_.isPointer(base->type)) {
+                add(id, node.op == LOp::Deref ? "dereference operand must be a pointer value"
+                                              : "index base must be a pointer value");
+                break;
+            }
+            const ir::TypeRecord& baseRecord = types_.info(base->type);
+            if (ir::valid(node.type) && node.type != baseRecord.pointee) {
+                add(id, node.op == LOp::Deref
+                            ? "dereference type must be the pointee type"
+                            : "index type must be the pointee type");
+            }
+            if (node.category != LValueCategory::Value) {
+                const LValueCategory expected = baseRecord.pointeeConst
+                                                    ? LValueCategory::ReadOnlyPlace
+                                                    : LValueCategory::WritablePlace;
+                if (node.category != expected) {
+                    add(id, "place category does not match pointee constness");
+                }
+            }
+            if (node.op == LOp::Index) {
+                checkValueOperand(id, 1, "index operand");
+                const LNode* index = operand(1);
+                if (index != nullptr && ir::valid(index->type) &&
+                    !types_.isIntegral(index->type)) {
+                    add(id, "index operand must have an integral type");
+                }
+            }
+            break;
+        }
+        case LOp::PtrOffset: {
+            if (node.operands.size() != 2) {
+                add(id, "pointer offset must have a base and an offset operand");
+                break;
+            }
+            checkValueOperand(id, 0, "pointer offset base");
+            checkValueOperand(id, 1, "pointer offset index");
+            const LNode* base = operand(0);
+            const LNode* index = operand(1);
+            if (base != nullptr && (!ir::valid(base->type) || !types_.isPointer(base->type))) {
+                add(id, "pointer offset base must be a pointer value");
+            }
+            if (index != nullptr && ir::valid(index->type) && !types_.isIntegral(index->type)) {
+                add(id, "pointer offset index must be an integral value");
+            }
+            if (base != nullptr && ir::valid(node.type) && node.type != base->type) {
+                add(id, "pointer offset type must equal the base pointer type");
+            }
+            break;
+        }
+        case LOp::PtrDiff: {
+            if (node.operands.size() != 2) {
+                add(id, "pointer difference must have two operands");
+                break;
+            }
+            checkValueOperand(id, 0, "pointer difference base");
+            checkValueOperand(id, 1, "pointer difference operand");
+            for (std::size_t i = 0; i < 2; ++i) {
+                const LNode* side = operand(i);
+                if (side != nullptr && (!ir::valid(side->type) || !types_.isPointer(side->type))) {
+                    add(id, "pointer difference requires pointer operands");
+                }
+            }
+            if (ir::valid(node.type) &&
+                node.type != types_.prim(ir::PrimKind::I64)) {
+                add(id, "pointer difference type must be i64 (docs/decisions.md)");
+            }
+            break;
+        }
+        case LOp::Conv: {
+            if (node.operands.size() != 1) {
+                add(id, "conversion must have exactly one operand");
+                break;
+            }
+            checkValueOperand(id, 0, "conversion operand");
+            if (!knownConvKind(node.convKind)) {
+                add(id, "conversion kind is not a defined ConvKind");
+            } else if (node.convKind == semantic::ConvKind::Identity) {
+                add(id, "conversion node must not record an identity conversion");
+            }
+            break;
+        }
+        case LOp::CastAs: {
+            if (node.operands.size() != 1) {
+                add(id, "cast must have exactly one operand");
+                break;
+            }
+            checkValueOperand(id, 0, "cast operand");
+            if (!knownConvKind(node.convKind)) {
+                add(id, "conversion kind is not a defined ConvKind");
+            }
+            break;
+        }
+        case LOp::Unary: {
+            if (node.operands.size() != 1) {
+                add(id, "unary operation must have exactly one operand");
+                break;
+            }
+            checkValueOperand(id, 0, "unary operand");
+            if (node.intImm < static_cast<std::int64_t>(frontend::UnaryOp::Neg) ||
+                node.intImm > static_cast<std::int64_t>(frontend::UnaryOp::BitNot)) {
+                add(id, "unknown unary operator code");
+            }
+            const LNode* operandNode = operand(0);
+            if (operandNode != nullptr && ir::valid(node.type) &&
+                ir::valid(operandNode->type) && node.type != operandNode->type) {
+                add(id, "unary result type must equal the operand type");
+            }
+            break;
+        }
+        case LOp::Binary: {
+            if (node.operands.size() != 2) {
+                add(id, "binary operation must have two operands");
+                break;
+            }
+            checkValueOperand(id, 0, "binary left operand");
+            checkValueOperand(id, 1, "binary right operand");
+            if (node.intImm < static_cast<std::int64_t>(frontend::BinaryOp::Add) ||
+                node.intImm > static_cast<std::int64_t>(frontend::BinaryOp::Ge)) {
+                add(id, "unknown binary operator code");
+                break;
+            }
+            const LNode* lhs = operand(0);
+            const LNode* rhs = operand(1);
+            if (lhs != nullptr && rhs != nullptr && ir::valid(lhs->type) &&
+                ir::valid(rhs->type) && lhs->type != rhs->type) {
+                add(id, "binary operands must have the same type");
+                break;
+            }
+            const bool isComparison =
+                node.intImm >= static_cast<std::int64_t>(frontend::BinaryOp::Eq);
+            if (lhs != nullptr && ir::valid(node.type) && ir::valid(lhs->type)) {
+                if (isComparison) {
+                    if (!types_.isBool(node.type)) {
+                        add(id, "comparison result must be of type bool");
+                    }
+                } else if (node.type != lhs->type) {
+                    add(id, "arithmetic result type must equal the operand type");
+                }
+            }
+            break;
+        }
+        case LOp::LogicalAnd:
+        case LOp::LogicalOr: {
+            if (node.operands.size() != 2) {
+                add(id, "logical operation must have two operands");
+                break;
+            }
+            checkValueOperand(id, 0, "logical left operand");
+            checkValueOperand(id, 1, "logical right operand");
+            for (std::size_t i = 0; i < 2; ++i) {
+                const LNode* side = operand(i);
+                if (side != nullptr && ir::valid(side->type) && !types_.isBool(side->type)) {
+                    add(id, "logical operands must be of type bool");
+                }
+            }
+            if (ir::valid(node.type) && !types_.isBool(node.type)) {
+                add(id, "logical result must be of type bool");
+            }
+            break;
+        }
+        case LOp::Call: {
+            if (!ir::valid(node.function)) {
+                add(id, "call has no resolved FunctionId");
+                break;
+            }
+            const semantic::FuncInfo* info = functionInfo(node.function);
+            if (info == nullptr) {
+                add(id, "call target " + std::to_string(raw(node.function)) +
+                            " does not resolve to a function (stale FunctionId)");
+                break;
+            }
+            if (ir::valid(node.type) && node.type != info->returnType) {
+                add(id, "call result type does not match the function return type");
+            }
+            if (node.operands.size() != info->paramTypes.size()) {
+                add(id, "call argument count " + std::to_string(node.operands.size()) +
+                            " does not match the resolved function (" +
+                            std::to_string(info->paramTypes.size()) + " parameters)");
+                break;
+            }
+            for (std::size_t i = 0; i < node.operands.size(); ++i) {
+                checkValueOperand(id, i, "call argument");
+                const LNode* arg = operand(i);
+                if (arg != nullptr && ir::valid(arg->type) &&
+                    arg->type != info->paramTypes[i]) {
+                    add(id, "call argument #" + std::to_string(i + 1) +
+                                " type does not match the parameter type");
+                }
+            }
+            break;
+        }
+    }
+}
+
+void Checker::walk(NodeId id, NodeId currentFunction, int loopDepth) {
+    if (!inRange(id)) {
+        return;
+    }
+    if (visited_[static_cast<std::size_t>(raw(id)) - 1]) {
+        return;
+    }
+    visited_[static_cast<std::size_t>(raw(id)) - 1] = true;
+
+    const NodeId savedFunction = currentFunction_;
+    currentFunction_ = currentFunction;
+    checkNode(id);
+    currentFunction_ = savedFunction;
+
+    const LNode& node = at(module_, id);
+    if (node.op == LOp::Function) {
+        currentFunction = id;  // operands of a function belong to it
+    }
+    for (std::size_t i = 0; i < node.operands.size(); ++i) {
+        const NodeId child = node.operands[i];
+        if (!inRange(child) || raw(child) >= raw(id)) {
+            continue;  // already reported as stale / forward reference
+        }
+        // Loop nesting: only the loop body raises the depth (the condition
+        // and step of a loop are not inside it for break/continue legality).
+        int childLoopDepth = loopDepth;
+        if (node.op == LOp::While || node.op == LOp::For) {
+            const bool isBody = (node.op == LOp::While) ? (i == 1)
+                                                        : (i + 1 == node.operands.size());
+            if (isBody) {
+                childLoopDepth = loopDepth + 1;
+            }
+        }
+        walk(child, currentFunction, childLoopDepth);
+    }
+
+    // Context checks that need the walk position.
+    const LNode& self = at(module_, id);
+    if (self.op == LOp::Break && loopDepth == 0) {
+        currentFunction_ = currentFunction;
+        add(id, "break outside a loop");
+        currentFunction_ = savedFunction;
+    }
+    if (self.op == LOp::Continue && loopDepth == 0) {
+        currentFunction_ = currentFunction;
+        add(id, "continue outside a loop");
+        currentFunction_ = savedFunction;
+    }
+    if (self.op == LOp::Return) {
+        currentFunction_ = currentFunction;
+        if (!ir::valid(currentFunction)) {
+            add(id, "return outside a function");
+        } else {
+            const LNode& function = at(module_, currentFunction);
+            const semantic::FuncInfo* info = functionInfo(function.function);
+            if (info != nullptr && !self.operands.empty() && inRange(self.operands[0])) {
+                const LNode& value = at(module_, self.operands[0]);
+                if (ir::valid(value.type) && value.type != info->returnType) {
+                    add(id, "return value type does not match the function return type");
+                }
+            }
+            if (info != nullptr && self.operands.empty() &&
+                !types_.isVoid(info->returnType)) {
+                add(id, "non-void function returns no value");
+            }
+            if (info != nullptr && !self.operands.empty() &&
+                types_.isVoid(info->returnType)) {
+                add(id, "void function returns a value");
+            }
+        }
+        currentFunction_ = savedFunction;
+    }
+}
+
+void Checker::runModule() {
+    if (module_.nodes.empty()) {
+        addModule("module", "module has no nodes");
+        return;
+    }
+    if (!ir::valid(module_.root) || !inRange(module_.root)) {
+        addModule("module", "module root NodeId is invalid or out of range");
+        return;
+    }
+    if (at(module_, module_.root).op != LOp::Module) {
+        addModule("module", "module root does not name a Module node");
+        return;
+    }
+    for (std::size_t i = 0; i < module_.nodes.size(); ++i) {
+        if (module_.nodes[i].op == LOp::Module &&
+            static_cast<std::uint32_t>(i + 1) != raw(module_.root)) {
+            addModule("module", "node #" + std::to_string(i + 1) +
+                                    " is a second Module node");
+        }
+    }
+
+    walk(module_.root, NodeId::Invalid, 0);
+
+    // Nodes not reachable from the root are orphaned arena entries.
+    const NodeId savedFunction = currentFunction_;
+    currentFunction_ = NodeId::Invalid;
+    for (std::size_t i = 0; i < module_.nodes.size(); ++i) {
+        if (!visited_[i]) {
+            addModule("module", "node #" + std::to_string(i + 1) +
+                                    " is unreachable from the module root");
+            checkNode(NodeId(static_cast<std::uint32_t>(i + 1)));
+        }
+    }
+    currentFunction_ = savedFunction;
+
+    // Duplicate declaration ids (std::map: deterministic iteration; the
+    // verifier is a cold-path validation activity, so ordered-map cost is
+    // acceptable here per IC23-PX §15.4 trade-off discipline).
+    std::map<std::uint32_t, std::vector<std::uint32_t>> symbolUsers;
+    std::map<std::uint32_t, std::vector<std::uint32_t>> functionUsers;
+    for (std::size_t i = 0; i < module_.nodes.size(); ++i) {
+        const LNode& node = module_.nodes[i];
+        const std::uint32_t id = static_cast<std::uint32_t>(i + 1);
+        if ((node.op == LOp::VarDecl || node.op == LOp::GlobalDecl || node.op == LOp::Param) &&
+            ir::valid(node.symbol)) {
+            symbolUsers[raw(node.symbol)].push_back(id);
+        }
+        if (node.op == LOp::Function && ir::valid(node.function)) {
+            functionUsers[raw(node.function)].push_back(id);
+        }
+    }
+    for (const auto& [symbol, users] : symbolUsers) {
+        if (users.size() > 1) {
+            std::string nodes;
+            for (std::uint32_t user : users) {
+                nodes += " #" + std::to_string(user);
+            }
+            addModule("module", "symbol " + std::to_string(symbol) +
+                                    " is declared more than once (nodes" + nodes + ")");
+        }
+    }
+    for (const auto& [function, users] : functionUsers) {
+        if (users.size() > 1) {
+            std::string nodes;
+            for (std::uint32_t user : users) {
+                nodes += " #" + std::to_string(user);
+            }
+            addModule("module", "function id " + std::to_string(function) +
+                                    " is declared more than once (nodes" + nodes + ")");
+        }
+    }
+}
+
+void Checker::runFunction(NodeId functionNode) {
+    if (!inRange(functionNode) || at(module_, functionNode).op != LOp::Function) {
+        addModule("module", "verifyFunction target is not a Function node");
+        return;
+    }
+    walk(functionNode, functionNode, 0);
+}
+
+std::string joinFindings(const std::vector<Finding>& findings) {
+    std::string reason;
+    for (std::size_t i = 0; i < findings.size(); ++i) {
+        if (i != 0) {
+            reason += '\n';
+        }
+        reason += findings[i].owner + ": " + findings[i].object + ": " +
+                  findings[i].invariant;
+    }
+    return reason;
+}
+
+}  // namespace
+
+std::unique_ptr<LogicalModule> buildLogicalIR(const frontend::TranslationUnit& unit,
+                                              const semantic::AnalysisResult& analysis,
+                                              ir::TypeTable& types,
+                                              const source::SourceManager& sources,
+                                              diag::DiagnosticEngine& diagnostics) {
+    Builder builder(unit, analysis, types, sources, diagnostics);
+    return builder.build();
+}
+
+std::string dump(const LogicalModule& module, const ir::TypeTable& types) {
+    // Deterministic one-line-per-node form (§28.6). Field order is fixed;
+    // fields absent for a node are omitted. The dump takes no SourceManager
+    // (header contract), so spans render as raw file:offset:length numbers.
+    std::string out;
+    out.reserve(module.nodes.size() * 48);
+    for (std::size_t i = 0; i < module.nodes.size(); ++i) {
+        const LNode& node = module.nodes[i];
+        out += '#';
+        out += std::to_string(i + 1);
+        out += ' ';
+        out += opName(node.op);
+        if (ir::valid(node.type)) {
+            out += " type=";
+            out += types.toString(node.type);
+        }
+        if (node.category == LValueCategory::WritablePlace) {
+            out += " cat=place";
+        } else if (node.category == LValueCategory::ReadOnlyPlace) {
+            out += " cat=roplace";
+        }
+        if (ir::valid(node.symbol)) {
+            out += " sym=";
+            out += std::to_string(raw(node.symbol));
+        }
+        if (ir::valid(node.function)) {
+            out += " fn=";
+            out += std::to_string(raw(node.function));
+        }
+        if (node.op == LOp::LitInt || node.op == LOp::LitBool) {
+            out += " imm=";
+            out += std::to_string(node.intImm);
+        } else if (node.op == LOp::LitFloat) {
+            out += " fimm=";
+            out += formatFloat(node.floatImm);
+        } else if (node.op == LOp::Unary || node.op == LOp::Binary) {
+            out += " imm=";
+            out += (node.op == LOp::Unary) ? unaryOpName(node.intImm)
+                                           : binaryOpName(node.intImm);
+        }
+        if (node.op == LOp::Conv || node.op == LOp::CastAs) {
+            out += " conv=";
+            out += convKindName(node.convKind);
+        }
+        if (!node.operands.empty()) {
+            out += " ops=";
+            for (std::size_t j = 0; j < node.operands.size(); ++j) {
+                if (j != 0) {
+                    out += ',';
+                }
+                out += std::to_string(raw(node.operands[j]));
+            }
+        }
+        out += " span=";
+        out += std::to_string(static_cast<std::uint32_t>(node.span.file));
+        out += ':';
+        out += std::to_string(node.span.offset);
+        out += ':';
+        out += std::to_string(node.span.length);
+        out += '\n';
+    }
+    return out;
+}
+
+VerificationResult verify(const LogicalModule& module,
+                          const semantic::AnalysisResult& analysis,
+                          const ir::TypeTable& types) {
+    Checker checker(module, analysis, types);
+    checker.runModule();
+    std::vector<Finding> findings = checker.take();
+    if (findings.empty()) {
+        return VerificationResult{true, ""};
+    }
+    return VerificationResult{false, joinFindings(findings)};
+}
+
+VerificationResult verifyPassTransition(const LogicalModule& input,
+                                        const LogicalModule& output) {
+    // §28.5 pass-transition check: the output is structurally sound (all
+    // checks possible without the analysis and type tables) and every
+    // function/global of the input survives into the output.
+    std::vector<std::string> findings;
+
+    if (output.nodes.empty()) {
+        return VerificationResult{false, "module: output module has no nodes"};
+    }
+    if (!ir::valid(output.root) ||
+        raw(output.root) > static_cast<std::uint32_t>(output.nodes.size())) {
+        return VerificationResult{false, "module: output root is invalid"};
+    }
+    if (at(output, output.root).op != LOp::Module) {
+        findings.push_back("module: output root does not name a Module node");
+    }
+    for (std::size_t i = 0; i < output.nodes.size(); ++i) {
+        const LNode& node = output.nodes[i];
+        const std::string where = "output node #" + std::to_string(i + 1) + " " +
+                                  std::string(opName(node.op));
+        if (!knownOp(node.op)) {
+            findings.push_back(where + ": unknown opcode");
+            continue;
+        }
+        if (!node.span.valid()) {
+            findings.push_back(where + ": node has no source provenance");
+        }
+        for (std::size_t j = 0; j < node.operands.size(); ++j) {
+            const NodeId operand = node.operands[j];
+            if (raw(operand) < 1 ||
+                raw(operand) > static_cast<std::uint32_t>(output.nodes.size())) {
+                findings.push_back(where + ": operand #" + std::to_string(j + 1) +
+                                   " is a stale NodeId");
+            } else if (raw(operand) >= static_cast<std::uint32_t>(i + 1)) {
+                findings.push_back(where + ": operand #" + std::to_string(j + 1) +
+                                   " is not defined before use");
+            }
+        }
+    }
+
+    std::map<std::uint32_t, bool> outputFunctions;
+    std::map<std::uint32_t, bool> outputGlobals;
+    for (const LNode& node : output.nodes) {
+        if (node.op == LOp::Function && ir::valid(node.function)) {
+            outputFunctions[raw(node.function)] = true;
+        }
+        if (node.op == LOp::GlobalDecl && ir::valid(node.symbol)) {
+            outputGlobals[raw(node.symbol)] = true;
+        }
+    }
+    for (const LNode& node : input.nodes) {
+        if (node.op == LOp::Function && ir::valid(node.function) &&
+            outputFunctions.find(raw(node.function)) == outputFunctions.end()) {
+            findings.push_back("module: function " + std::to_string(raw(node.function)) +
+                               " of the input has no node in the output");
+        }
+        if (node.op == LOp::GlobalDecl && ir::valid(node.symbol) &&
+            outputGlobals.find(raw(node.symbol)) == outputGlobals.end()) {
+            findings.push_back("module: global " + std::to_string(raw(node.symbol)) +
+                               " of the input has no node in the output");
+        }
+    }
+
+    if (findings.empty()) {
+        return VerificationResult{true, ""};
+    }
+    std::string reason;
+    for (std::size_t i = 0; i < findings.size(); ++i) {
+        if (i != 0) {
+            reason += '\n';
+        }
+        reason += findings[i];
+    }
+    return VerificationResult{false, reason};
+}
+
+void verifyModule(const LogicalModule& module, const semantic::AnalysisResult& analysis,
+                  const ir::TypeTable& types, const ir::VerifierContext& context) {
+    Checker checker(module, analysis, types);
+    checker.runModule();
+    for (const Finding& finding : checker.take()) {
+        context.fail(finding.owner, finding.object, finding.invariant, finding.span);
+    }
+}
+
+void verifyFunction(const LogicalModule& module, NodeId functionNode,
+                    const semantic::AnalysisResult& analysis, const ir::TypeTable& types,
+                    const ir::VerifierContext& context) {
+    Checker checker(module, analysis, types);
+    checker.runFunction(functionNode);
+    for (const Finding& finding : checker.take()) {
+        context.fail(finding.owner, finding.object, finding.invariant, finding.span);
+    }
+}
+
+}  // namespace infinity::ir::logical

@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--dump-tokens"
+  ],
+  "exit": 0,
+  "stdout": "KwI32"
+}

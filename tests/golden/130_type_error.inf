@@ -1,0 +1,5 @@
+i32 main() {
+    i32 x = 5;
+    bool b = x;
+    return 1;
+}

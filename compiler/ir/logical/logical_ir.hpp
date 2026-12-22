@@ -14,6 +14,7 @@
 #include "compiler/diagnostics/diagnostics.hpp"
 #include "compiler/ir/common/ids.hpp"
 #include "compiler/ir/common/type_table.hpp"
+#include "compiler/ir/common/verifier.hpp"
 #include "compiler/semantic/semantic.hpp"
 #include "compiler/source/source_manager.hpp"
 
@@ -88,5 +89,16 @@ struct VerificationResult { bool ok{false}; std::string reason; };
 // every function/global in the input has a corresponding node in the output.
 [[nodiscard]] VerificationResult verifyPassTransition(const LogicalModule& input,
                                                       const LogicalModule& output);
+
+// §28.5 verifier-framework entry points over the shared VerifierContext
+// (severity Ice, DiagCode::IrVerificationFailed). Same invariant set as
+// verify() above, but every finding is reported through ctx.fail(); they
+// collect all findings and never stop at the first. verifyModule checks the
+// whole module; verifyFunction checks one Function node and its subgraph.
+void verifyModule(const LogicalModule&, const semantic::AnalysisResult&,
+                  const ir::TypeTable&, const ir::VerifierContext&);
+void verifyFunction(const LogicalModule&, ir::NodeId functionNode,
+                    const semantic::AnalysisResult&, const ir::TypeTable&,
+                    const ir::VerifierContext&);
 
 }  // namespace infinity::ir::logical

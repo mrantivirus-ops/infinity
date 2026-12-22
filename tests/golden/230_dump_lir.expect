@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--dump-lir"
+  ],
+  "exit": 0,
+  "stdout": "func @main"
+}

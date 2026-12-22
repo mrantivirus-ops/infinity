@@ -1,0 +1,162 @@
+{
+  "registry_version": 1,
+  "standard": "IC23-PX Edition 5.2 Part XX/XXXIII/XXXIV; INFINITY Design Document v0.4",
+  "status_vocabulary": ["NOT_STARTED", "IN_PROGRESS", "PROVED", "FAILED", "INCONCLUSIVE", "INVALIDATED"],
+  "note": "Only PROVED satisfies a mandatory obligation (IC23-PX 34.1). Z3 'unsat' is candidate evidence and never sets PROVED by itself (34.6). Every status change must cite evidence recorded under verification/.",
+  "obligations": [
+    {
+      "id": "OB-SM-001",
+      "requirement": "Source manager span bounds and location totality",
+      "component": "compiler/source",
+      "claim": "For every span issued by SourceManager, offset+length <= file size with no uint32 wraparound, given the two issuance assumptions (offset <= size, length <= size - offset); locate() returns line >= 1 and column >= 1 for every offset <= file size.",
+      "method": "Z3 VC on the bit-vector arithmetic + Lean 4 kernel-checked reconstruction",
+      "tools": ["z3", "lean4"],
+      "status": "IN_PROGRESS",
+      "evidence": ["verification/z3/vcs/vc-0002-span-bounds.smt2", "verification/z3/results.json"],
+      "outstanding": "Lean reconstruction of the BV argument and of locate() line/column totality; only kernel-checked proof sets PROVED"
+    },
+    {
+      "id": "OB-TT-001",
+      "requirement": "Type table interning functionality",
+      "component": "compiler/ir/common",
+      "claim": "pointerTo(pointee, const) is functional: identical inputs always yield the same TypeId; toString is total on valid TypeIds; prim() is injective across PrimKind.",
+      "method": "Lean 4 kernel-checked proof over the interning state machine",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Lean model of the interning table not yet written"
+    },
+    {
+      "id": "OB-TT-002",
+      "requirement": "Primitive scalar width totality",
+      "component": "compiler/ir/common",
+      "claim": "Every PrimKind constructor maps to a defined scalar bit width in {0,1,8,16,32,64}; pointers report the address-model width 64.",
+      "method": "Z3 VC (finite domain, ground) + Lean 4 kernel-checked reconstruction",
+      "tools": ["z3", "lean4"],
+      "status": "IN_PROGRESS",
+      "evidence": ["verification/z3/vcs/vc-0001-prim-bit-widths.smt2", "verification/z3/results.json"],
+      "outstanding": "Lean reconstruction; first harness run FAILED (QF_LIA rejected the uninterpreted-function encoding) and was fixed as revision 2 - see ledger note"
+    },
+    {
+      "id": "OB-DIAG-001",
+      "requirement": "Diagnostics determinism and budget bound",
+      "component": "compiler/diagnostics",
+      "claim": "The engine emits at most kMaxErrors error-class diagnostics, in report order, with consecutive-duplicate suppression; formatHuman/formatMachine are deterministic functions of the collected entries.",
+      "method": "Lean 4 kernel-checked proof",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Lean model not yet written"
+    },
+    {
+      "id": "OB-FE-001",
+      "requirement": "Lexer totality",
+      "component": "compiler/frontend",
+      "claim": "tokenize() terminates on every byte input, always appends Eof, and reports malformed input (invalid UTF-8, unterminated comments, malformed numbers) as diagnostics rather than crashing, hanging, or producing out-of-buffer spans.",
+      "method": "Lean termination + totality proof (ranking function on remaining bytes)",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Lexer implementation lands in wave 1; proof obligation starts after"
+    },
+    {
+      "id": "OB-LOG-001",
+      "requirement": "LogicalIR verifier suite (Design 44.1)",
+      "component": "compiler/ir/logical",
+      "claim": "The LogicalIR verifier rejects invalid node construction, type mismatches, invalid region edges, stale IDs, and invalid metadata, and accepts all valid programs produced by the lowering from semantic analysis.",
+      "method": "Stage verifier implementation + verifier tests (test evidence) + Lean model of the structural rules",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Stage lands in wave 1"
+    },
+    {
+      "id": "OB-HIR-001",
+      "requirement": "HIR verifier suite (Design 44.1)",
+      "component": "compiler/ir/hir",
+      "claim": "The HIR verifier checks structural invariants, typing, region nesting, and explicit effect summaries per Design 30.",
+      "method": "Stage verifier implementation + verifier tests + Lean model",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Stage lands in wave 1"
+    },
+    {
+      "id": "OB-SON-001",
+      "requirement": "SoN verifier suite (Design 44.1)",
+      "component": "compiler/ir/son",
+      "claim": "The SoN verifier rejects invalid effect-token merges, missing effect declarations, and dependency-kind confusion (control/data/effect), per Design 31.",
+      "method": "Stage verifier implementation + verifier tests + Lean model",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Stage lands in wave 1"
+    },
+    {
+      "id": "OB-MIR-001",
+      "requirement": "MIR verifier suite (Design 44.1, block-parameter SSA)",
+      "component": "compiler/ir/mir",
+      "claim": "The MIR verifier enforces block-parameter SSA (no phi instructions), dominance for every use, terminator legality, and CFG edge validity per Design 32.",
+      "method": "Stage verifier implementation + verifier tests + Lean dominance model",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Stage lands in wave 1"
+    },
+    {
+      "id": "OB-LIR-001",
+      "requirement": "LIR two-state verifier suite (Design 33.2, 44.3)",
+      "component": "compiler/ir/lir",
+      "claim": "The pre-RA verifier validates virtual-register legality, constraints, tied operands, and call masks; the post-RA verifier rejects unassigned virtual registers and validates frame indices; both states reject invalid mixtures.",
+      "method": "Stage verifier implementation + verifier tests + Lean model",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Stage lands in wave 1; instruction selection and register allocation remain owner-reserved (interfaces only)"
+    },
+    {
+      "id": "OB-TGT-001",
+      "requirement": "Target description model (Design 34)",
+      "component": "compiler/target",
+      "claim": "The target description identifies registers, classes, subregisters, reserved registers, and data layout; no implicit host-machine assumptions enter any IR contract (Design 27.3 rule 3).",
+      "method": "Model implementation + tests + Lean model",
+      "tools": ["lean4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Lands in wave 1"
+    },
+    {
+      "id": "OB-ABI-001",
+      "requirement": "ABI conformance (Design 44.2)",
+      "component": "compiler/abi",
+      "claim": "ABISignature classification, hidden-parameter placement, stack offsets and alignment, and caller/callee agreement follow the selected ABI profile; the ABI-lowering verifier checks the documented rules (Design 35.15).",
+      "method": "ABI tests against a reference platform toolchain + verifier",
+      "tools": ["lean4", "reference-toolchain"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Lands in wave 1; differential tests require a reference compiler run in the certification environment"
+    },
+    {
+      "id": "OB-HOL4-001",
+      "requirement": "Independent HOL4 assurance (IC23-PX 20.3.2, 34.4)",
+      "component": "verification/hol4",
+      "claim": "HOL4 provides independently kernel-checked assurance for the source manager and type table contracts with a proved correspondence to the Lean models.",
+      "method": "HOL4 proof scripts with recorded kernel identity and correspondence theorem",
+      "tools": ["hol4"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "HOL4 toolchain not yet available in this environment; no HOL4 assurance is claimed anywhere until kernel-checked"
+    },
+    {
+      "id": "OB-CHAIN-001",
+      "requirement": "Source-to-executable refinement (IC23-PX 20.4, 34.13)",
+      "component": "whole pipeline",
+      "claim": "The exact release executable is connected to the formal specification through verified translation or independently checked translation validation.",
+      "method": "Translation validation of the exact artifact",
+      "tools": ["lean4", "z3"],
+      "status": "NOT_STARTED",
+      "evidence": [],
+      "outstanding": "Blocked: executable generation is gated on Phase H (owner-reserved instruction selection and register allocation). No binary is claimed verified or certified."
+    }
+  ]
+}

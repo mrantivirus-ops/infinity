@@ -50,19 +50,22 @@ public:
     // "u8", "i32", "const u8*", "u8**" (Design §1.2/§4.4).
     [[nodiscard]] std::string toString(TypeId) const;
 
-    // Classification helpers.
-    [[nodiscard]] static bool isVoid(TypeId);
-    [[nodiscard]] static bool isBool(TypeId);
-    [[nodiscard]] static bool isIntegral(TypeId);
-    [[nodiscard]] static bool isSigned(TypeId);
-    [[nodiscard]] static bool isFloat(TypeId);
-    [[nodiscard]] static bool isPointer(TypeId);
-    [[nodiscard]] static bool isPointerToVoid(TypeId);
+    // Classification helpers. Member functions: classification requires the
+    // interned record (pointer vs primitive is not derivable from TypeId
+    // alone once pointer interning allocates ids above the pre-interned
+    // primitive range).
+    [[nodiscard]] bool isVoid(TypeId) const;
+    [[nodiscard]] bool isBool(TypeId) const;
+    [[nodiscard]] bool isIntegral(TypeId) const;
+    [[nodiscard]] bool isSigned(TypeId) const;
+    [[nodiscard]] bool isFloat(TypeId) const;
+    [[nodiscard]] bool isPointer(TypeId) const;
+    [[nodiscard]] bool isPointerToVoid(TypeId) const;
 
     // Logical (target-independent) bit width of a scalar primitive; pointers
     // report the target-independent address-model width of 64 (actual layout
     // comes from the target data layout service).
-    [[nodiscard]] static std::uint32_t scalarBits(TypeId);
+    [[nodiscard]] std::uint32_t scalarBits(TypeId) const;
 
 private:
     mutable std::vector<TypeRecord> records_;

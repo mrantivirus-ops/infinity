@@ -1,0 +1,16 @@
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-DIAG-001 | z3 (5.5.0) | verification/z3/vcs/vc-0003-error-budget.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0004-locate-totality.smt2 | sat (expected unsat) | failure | 2026-12-22 |
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-DIAG-001 | z3 (5.5.0) | verification/z3/vcs/vc-0003-error-budget.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0004-locate-totality.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-DIAG-001 | z3 (5.5.0) | verification/z3/vcs/vc-0003-error-budget.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0004-locate-totality.smt2 | unsat (expected unsat) | candidate | 2026-12-22 |

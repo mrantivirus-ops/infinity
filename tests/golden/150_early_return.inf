@@ -1,0 +1,9 @@
+i32 pick(u64 n) {
+    if (n > 10) {
+        return 2;
+    }
+    return 1;
+}
+i32 main() {
+    return pick(20);
+}

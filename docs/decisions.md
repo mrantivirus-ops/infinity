@@ -66,9 +66,44 @@ choices are untouched.
 
 - Unit, golden, and fuzz tests are part of the milestone (Design §12).
 - Sanitizer validation builds are available via `make SAN=1` (IC23-PX §12.3).
-- Formal verification status under IC23-PX Part XX: every mandatory proof
-  obligation is NOT PROVED for this milestone; no Lean 4, HOL4, or Z3
-  workflow has been executed. This milestone is therefore NOT release
-  certified and does not claim to be.
+- Formal verification status under IC23-PX Part XX: the offline
+  verification workflow now exists (`verification/README.md`, obligation
+  registry `verification/obligations.json`, Z3 harness
+  `verification/z3/run_vcs.py` with per-query records per §34.5). Two VCs
+  are discharged as `unsat` candidate evidence (OB-SM-001, OB-TT-002); per
+  IC23-PX §34.6 these remain IN_PROGRESS until kernel-checked Lean 4
+  reconstruction, and an `unsat` alone never sets PROVED. All other
+  obligations are NOT_STARTED. No obligation is PROVED; this milestone is
+  therefore NOT release certified and does not claim to be. See
+  `verification/obligations.json` and `verification/ledger.md`.
 - No performance claims are made; no benchmarks are certified
   (IC23-PX §14, §22).
+
+## Build-system and environment facts (2026-12-22)
+
+- The build system is the tracked Makefile (`make`, `make SAN=1`,
+  `make test`). A parallel CMake build was created by mistake during wave
+  setup and removed; the Makefile remains the single build system so that
+  every component builds exactly one way.
+- `compiler/ir/common/verifier.hpp` adds the Design §28.5 verification-model
+  framework (VerifierContext, StageKind, per-stage `verifyModule` /
+  `verifyFunction` contract) on top of the tracked contract set.
+- `type_table.hpp` contract correction: the classification helpers
+  (`isPointer`, `isIntegral`, ...) changed from static to const member
+  functions. Classification requires the interned record; it cannot be
+  computed from a bare `TypeId`. No tracked caller was affected (grep of
+  the tracked contracts: zero uses of the static forms).
+- Environment: g++ 14.2 (Debian), Z3 5.5.0 (pip), Linux x86-64 sandbox.
+  Lean 4 and HOL4 are not yet installed; their obligations are recorded as
+  NOT_STARTED with no assurance claimed.
+
+## Wave-1 implementation decisions (recorded during verification-first push)
+
+
+| Decision | Choice | Basis | Status |
+|---|---|---|---|
+| SoN Alloca op | son.hpp SOp gains an additive `Alloca` node producing a local slot address as a pure data computation (distinct node per HIR Alloca; type = pointer to the stored type; no effect-token edge). HIR materializes mutable locals as Alloca+Load+Store; the son.hpp contract previously had no node for the slot address, while MOpcode::Alloca exists downstream. The slot's Load/Store carry the Mem-domain tokens. | Design §30.5 (slot representation), §31.7 (address computation vs memory effect) | Additive contract change, implemented |
+| SoN effect-domain set (v0.1) | Mem, Allocation, External are the domains in use; Start issues the initial token for each. Load reads the current Mem token without advancing it; Store consumes and produces Mem. Calls conservatively consume+advance Mem, Allocation, and External (§31.8 unknown-effect rule, recorded as the v0.1 conservative set). | Design §31.5/§31.6/§31.8 | Implementation decision |
+| SoN control/merge conventions | control edges point at Start/IfTrue/IfFalse/LoopStart/Region; If projections via IfTrue/IfFalse; Region merges control (2+ inputs); LoopStart carries entry+backedge control (multiple backedges allowed via continue); EffectPhi merges tokens at joins and loop headers; Phi merges yielded values of value-producing ifs; Return nodes are collected into End.mergeInputs; Break contributes the current control to the post-loop Region. | Design §31.2-§31.6 | Implementation decision |
+| HIR all-paths return | A non-void function whose every control path already returns (an if/else whose both regions end in Return, recursively) terminates region 0 with a valueless `Yield` as the unreachable-join marker, instead of demanding a trailing Return; the HIR verifier accepts this exact shape and downstream stages lower it to Unreachable. | Design §30.2 (one terminator per region), §30.4 (structured control) | Implementation decision |
+| Reference-profile scalar size table | son.cpp and mir.cpp embed the pinned reference-profile scalar size/alignment facts (u8/i8=1 ... f64=8, pointer=8) as documented constants identical to TargetMachine::sizeOfScalar for the x86_64-sysv-elf profile; this is profile data, not host data (Design §27.3 rule 3). | Design §34.3 | Implementation decision |

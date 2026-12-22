@@ -1,0 +1,6 @@
+i32 main() {
+    u64 a = 2;
+    u64 b = 3;
+    u64 c = a + b;
+    return c as i32;
+}

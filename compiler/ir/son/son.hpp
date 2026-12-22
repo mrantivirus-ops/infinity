@@ -41,6 +41,9 @@ enum class SOp : std::uint16_t {
     Const,        // typed literal
     Param,
     GlobalAddr,   // address of a global symbol (data computation, not memory)
+    Alloca,       // address of a local slot (data computation; the accesses,
+                  // not the address, carry the memory effect; additive wave-1
+                  // decision, docs/decisions.md "SoN Alloca" row)
     // Data computation (pure)
     Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr,
     Neg, Not, BitNot,
