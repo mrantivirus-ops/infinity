@@ -53,9 +53,7 @@ struct LNode {
     std::int64_t intImm{0};
     double floatImm{0.0};
     semantic::ConvKind convKind{semantic::ConvKind::Identity};
-    std::uint8_t operandCount{0};
-    static constexpr std::uint8_t kMaxOperands = 4;
-    ir::NodeId operands[kMaxOperands] = {};
+    std::vector<ir::NodeId> operands;  // variable arity (blocks, calls, args)
     source::SourceSpan span{};  // provenance (§27.3.6, §29.4)
 };
 

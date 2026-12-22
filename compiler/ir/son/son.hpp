@@ -60,9 +60,8 @@ enum class SOp : std::uint16_t {
 struct SNode {
     SOp op{SOp::Start};
     ir::NodeId id{ir::NodeId::Invalid};
-    // Data inputs (typed value edges, §31.3).
-    ir::NodeId data[4] = {};
-    std::uint8_t dataCount{0};
+    // Data inputs (typed value edges, §31.3). Variable arity for calls.
+    std::vector<ir::NodeId> data;
     // Control input (§31.4). Valid for control-dependent nodes.
     ir::NodeId control{ir::NodeId::Invalid};
     // Effect token inputs/outputs indexed by EffectDomain (§31.5/§31.6).
