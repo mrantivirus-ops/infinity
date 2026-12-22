@@ -24,7 +24,7 @@ ifeq ($(SAN),1)
 else
   OPT   := -O2
 endif
-CXXFLAGS := $(BASE) $(OPT) $(WARNINGS) -Icompiler
+CXXFLAGS := $(BASE) $(OPT) $(WARNINGS) -I.
 LDFLAGS  := $(if $(SAN),-fsanitize=address,undefined,)
 
 BIN := bin
