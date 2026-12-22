@@ -108,8 +108,23 @@ const char* assignName(AssignOp op) noexcept {
 // binding const on pointer types renders as a trailing `const` (`u8* const`),
 // pointee const as a leading `const` (`const u8*`), scalar binding const as a
 // leading `const` (`const i32`), matching Design §3.2's two distinctions.
+// v0.2: composite references render in the elaborated spelling
+// (`struct N`, `union N`, `enum N`); postfix declarator dims render as
+// `dims=[3,4]` only when present (old dumps stay byte-identical).
 void appendTypeRef(std::string& out, const AstTypeRef& type) {
-    std::string text = type.isAuto ? "auto" : primName(type.prim);
+    std::string text;
+    if (type.isAuto) {
+        text = "auto";
+    } else if (type.isCompositeRef) {
+        switch (type.compositeKind) {
+            case CompositeRef::Struct: text = "struct "; break;
+            case CompositeRef::Union: text = "union "; break;
+            case CompositeRef::Enum: text = "enum "; break;
+        }
+        text += type.compositeName;
+    } else {
+        text = primName(type.prim);
+    }
     text.append(static_cast<std::size_t>(type.pointerDepth), '*');
     if (type.isConstPointer) {
         out += "const ";
@@ -124,6 +139,20 @@ void appendTypeRef(std::string& out, const AstTypeRef& type) {
         prefixed += out;
         out = prefixed;
     }
+}
+
+void appendDims(std::string& out, const std::vector<std::uint64_t>& dims) {
+    if (dims.empty()) {
+        return;
+    }
+    out += " dims=[";
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+        if (i != 0) {
+            out += ',';
+        }
+        out += std::to_string(dims[i]);
+    }
+    out += ']';
 }
 
 void dumpNode(std::string& out, const AstNode& node, const source::SourceManager& manager,
@@ -163,6 +192,7 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             out += var.name;
             out += " type=";
             appendTypeRef(out, var.type);
+            appendDims(out, var.arrayDims);
             out += ' ';
             appendSpan(out, manager, var.span);
             out += '\n';
@@ -177,6 +207,7 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             out += param.name;
             out += " type=";
             appendTypeRef(out, param.type);
+            appendDims(out, param.arrayDims);
             out += ' ';
             appendSpan(out, manager, param.span);
             out += '\n';
@@ -198,6 +229,7 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             out += var.name;
             out += " type=";
             appendTypeRef(out, var.type);
+            appendDims(out, var.arrayDims);
             out += ' ';
             appendSpan(out, manager, var.span);
             out += '\n';
@@ -397,6 +429,111 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             appendSpan(out, manager, paren.span);
             out += '\n';
             dumpNode(out, *paren.inner, manager, depth + 1);
+            return;
+        }
+        case AstKind::StructDecl: {
+            const auto& record = static_cast<const StructDecl&>(node);
+            out += "StructDecl name=";
+            out += record.name;
+            out += ' ';
+            appendSpan(out, manager, record.span);
+            out += '\n';
+            for (const FieldDecl& field : record.fields) {
+                appendIndent(out, depth + 1);
+                out += "Field name=";
+                out += field.name;
+                out += " type=";
+                appendTypeRef(out, field.type);
+                appendDims(out, field.arrayDims);
+                out += ' ';
+                appendSpan(out, manager, field.span);
+                out += '\n';
+            }
+            return;
+        }
+        case AstKind::UnionDecl: {
+            const auto& record = static_cast<const UnionDecl&>(node);
+            out += "UnionDecl name=";
+            out += record.name;
+            out += ' ';
+            appendSpan(out, manager, record.span);
+            out += '\n';
+            for (const FieldDecl& field : record.fields) {
+                appendIndent(out, depth + 1);
+                out += "Field name=";
+                out += field.name;
+                out += " type=";
+                appendTypeRef(out, field.type);
+                appendDims(out, field.arrayDims);
+                out += ' ';
+                appendSpan(out, manager, field.span);
+                out += '\n';
+            }
+            return;
+        }
+        case AstKind::EnumDecl: {
+            const auto& enumDecl = static_cast<const EnumDecl&>(node);
+            out += "EnumDecl name=";
+            out += enumDecl.name;
+            out += ' ';
+            appendSpan(out, manager, enumDecl.span);
+            out += '\n';
+            for (const EnumeratorDecl& enumerator : enumDecl.enumerators) {
+                appendIndent(out, depth + 1);
+                out += "Enumerator name=";
+                out += enumerator.name;
+                if (enumerator.explicitValue.has_value()) {
+                    out += " value=";
+                    out += std::to_string(*enumerator.explicitValue);
+                }
+                out += ' ';
+                appendSpan(out, manager, enumerator.span);
+                out += '\n';
+            }
+            return;
+        }
+        case AstKind::ExternFnDecl: {
+            const auto& externFn = static_cast<const ExternFnDecl&>(node);
+            out += "ExternFnDecl name=";
+            out += externFn.name;
+            out += " convention=";
+            out += externFn.convention;
+            out += " ret=";
+            appendTypeRef(out, externFn.returnType);
+            out += ' ';
+            appendSpan(out, manager, externFn.span);
+            out += '\n';
+            for (const ParamDecl& param : externFn.params) {
+                dumpNode(out, param, manager, depth + 1);
+            }
+            return;
+        }
+        case AstKind::Member: {
+            const auto& member = static_cast<const Member&>(node);
+            out += "Member field=";
+            out += member.member;
+            out += ' ';
+            appendSpan(out, manager, member.span);
+            out += '\n';
+            dumpNode(out, *member.base, manager, depth + 1);
+            return;
+        }
+        case AstKind::StrLit: {
+            const auto& lit = static_cast<const StrLit&>(node);
+            out += "StrLit value=";
+            out += debugEscapeBytes(lit.value);
+            out += ' ';
+            appendSpan(out, manager, lit.span);
+            out += '\n';
+            return;
+        }
+        case AstKind::CharLit: {
+            const auto& lit = static_cast<const CharLit&>(node);
+            out += "CharLit value=";
+            out += std::to_string(lit.value);
+            out += ' ';
+            appendSpan(out, manager, lit.span);
+            out += '\n';
             return;
         }
     }

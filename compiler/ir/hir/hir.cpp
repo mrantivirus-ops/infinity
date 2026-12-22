@@ -821,6 +821,47 @@ ir::ValueId FunctionLowering::placeAddress(std::size_t rIdx, const LNode& place,
             elemType = types_.info(bt).pointee;
             return addr;
         }
+        case LOp::Member: {
+            // v0.2 `base.field` place: the field is addressed through the
+            // base place's address (§29.5). Member identity resolves through
+            // the TypeTable; the byte offset is a target-layout concern and
+            // is computed downstream (pinned reference-profile facts).
+            const LNode* baseNode = getNode(module_, childAt(place, 0));
+            if (baseNode == nullptr) {
+                fail(place.span, "member place has no base operand");
+                return ir::ValueId::Invalid;
+            }
+            ir::TypeId baseElem = ir::TypeId::Invalid;
+            const ir::ValueId baseAddr = placeAddress(rIdx, *baseNode, baseElem);
+            if (failed_ || !ir::valid(baseAddr)) {
+                return ir::ValueId::Invalid;
+            }
+            if (!types_.isStruct(baseElem) && !types_.isUnion(baseElem)) {
+                fail(place.span, "member place base is not a struct or union");
+                return ir::ValueId::Invalid;
+            }
+            const ir::TypeRecord& record = types_.info(baseElem);
+            if (place.intImm < 0 ||
+                place.intImm >= static_cast<std::int64_t>(record.members.size())) {
+                fail(place.span, "member index is out of range for the base type");
+                return ir::ValueId::Invalid;
+            }
+            const ir::TypeId memberType =
+                record.members[static_cast<std::size_t>(place.intImm)];
+            const ir::ValueId addr = newValue();
+            HInstr op;
+            op.opcode = HOpcode::MemberAddr;
+            op.result = addr;
+            op.operands = {baseAddr};
+            op.type = types_.pointerTo(memberType, false);
+            op.intImm = place.intImm;
+            op.effect = Effect::Pure;
+            op.span = place.span;
+            emit(rIdx, op);
+            defineValue(addr, op.type);
+            elemType = memberType;
+            return addr;
+        }
         default:
             fail(place.span, "unsupported assignment place form");
             return ir::ValueId::Invalid;
@@ -1024,7 +1065,9 @@ ir::ValueId FunctionLowering::lowerShortCircuit(std::size_t rIdx,
 ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
     switch (expr.op) {
         case LOp::LitInt: {
-            if (!types_.isIntegral(expr.type)) {
+            // v0.2: enumerator constants fold to integer constants with
+            // their nominal enum type (recorded decision).
+            if (!types_.isIntegral(expr.type) && !types_.isEnum(expr.type)) {
                 fail(expr.span, "integer literal has a non-integral type");
                 return ir::ValueId::Invalid;
             }
@@ -1131,6 +1174,12 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
                 return ir::ValueId::Invalid;
             }
             const ir::TypeId elem = types_.info(pt).pointee;
+            if (types_.isArray(elem)) {
+                // v0.2: `*p` where p points to an array (e.g. a row of a
+                // multi-dimensional array). The row's value is its address;
+                // this form appears only under a decay Conv (§4.4).
+                return p;
+            }
             if (elem != expr.type) {
                 fail(expr.span, "dereference result type mismatch");
                 return ir::ValueId::Invalid;
@@ -1151,8 +1200,25 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
                 fail(expr.span, "conversion is missing its operand or type");
                 return ir::ValueId::Invalid;
             }
-            const ir::ValueId src = lowerExpr(rIdx, *inner);
-            if (failed_) {
+            ir::ValueId src = ir::ValueId::Invalid;
+            if (expr.convKind == semantic::ConvKind::ArrayToPointer) {
+                // v0.2 decay (§4.4): the operand is an array place; the
+                // array's ADDRESS is the value (a pointer to the array),
+                // and the Cast records the reinterpret as an element
+                // pointer.
+                if (inner->op == LOp::SymRead || inner->op == LOp::Member) {
+                    // Symbol and member places are addressed directly;
+                    // Index/Deref below already yield the array-typed
+                    // address through their own lowering paths.
+                    ir::TypeId arrayType = ir::TypeId::Invalid;
+                    src = placeAddress(rIdx, *inner, arrayType);
+                } else {
+                    src = lowerExpr(rIdx, *inner);
+                }
+            } else {
+                src = lowerExpr(rIdx, *inner);
+            }
+            if (failed_ || !ir::valid(src)) {
                 return ir::ValueId::Invalid;
             }
             const ir::ValueId v = newValue();
@@ -1239,11 +1305,33 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
             emit(rIdx, op);
             defineValue(addr, bt);
             const ir::TypeId elem = types_.info(bt).pointee;
+            if (types_.isArray(elem)) {
+                // v0.2: indexing a pointer to an array yields the row's
+                // address (typed row*); this form appears only under a
+                // decay Conv (§4.4), never as a load of the whole array.
+                return addr;
+            }
             if (elem != expr.type) {
                 fail(expr.span, "indexed load result type mismatch");
                 return ir::ValueId::Invalid;
             }
             return emitLoad(rIdx, addr, elem, expr.span);
+        }
+        case LOp::Member: {
+            // v0.2 member value read: address of the field, then the load.
+            ir::TypeId elem = ir::TypeId::Invalid;
+            const ir::ValueId addr = placeAddress(rIdx, expr, elem);
+            if (failed_ || !ir::valid(addr)) {
+                return ir::ValueId::Invalid;
+            }
+            if (types_.isComposite(expr.type)) {
+                // Composite member values appear only through decay
+                // (arrays) or further member addressing (structs); both are
+                // handled in place context. Reaching here is a defect.
+                fail(expr.span, "composite member value read is not representable");
+                return ir::ValueId::Invalid;
+            }
+            return emitLoad(rIdx, addr, expr.type, expr.span);
         }
         default:
             fail(expr.span, "unsupported LogicalIR node in expression position");
@@ -1324,6 +1412,9 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
     if (failed) {
         return nullptr;
     }
+    // v0.2: string-literal data carries through unchanged (the globals
+    // table references it by symbol).
+    out->stringData = m.stringData;
     return out;
 }
 
@@ -1385,6 +1476,7 @@ std::string_view hMnemonic(HOpcode op) noexcept {
         case HOpcode::Cast: return "cast";
         case HOpcode::PtrOffset: return "ptroffset";
         case HOpcode::PtrDiff: return "ptrdiff";
+        case HOpcode::MemberAddr: return "memberaddr";
         case HOpcode::Call: return "call";
         case HOpcode::If: return "hir.if";
         case HOpcode::Loop: return "hir.loop";
@@ -1421,6 +1513,7 @@ std::string_view convName(semantic::ConvKind kind) noexcept {
         case semantic::ConvKind::VoidPtrToObjPtr: return "VoidPtrToObjPtr";
         case semantic::ConvKind::Qualification: return "Qualification";
         case semantic::ConvKind::ExplicitAs: return "ExplicitAs";
+        case semantic::ConvKind::ArrayToPointer: return "ArrayToPointer";
     }
     return "?";
 }
@@ -1432,6 +1525,7 @@ bool knownConv(std::int64_t kind) noexcept {
         case semantic::ConvKind::VoidPtrToObjPtr:
         case semantic::ConvKind::Qualification:
         case semantic::ConvKind::ExplicitAs:
+        case semantic::ConvKind::ArrayToPointer:
             return true;
     }
     return false;
@@ -1572,6 +1666,15 @@ void dumpOp(std::string& out, const HInstr& op, const HModule& module,
         }
         case HOpcode::Loop: {
             line = "hir.loop r" + std::to_string(raw(op.regionA));
+            break;
+        }
+        case HOpcode::MemberAddr: {
+            // v0.2: pure address computation; the member index renders
+            // inline (<idx>).
+            line = valueName(op.result) + " = memberaddr " +
+                   renderValues(op.operands) + " <" +
+                   std::to_string(op.intImm) + "> : " +
+                   types.toString(op.type);
             break;
         }
         default: {
@@ -1940,7 +2043,10 @@ private:
 
             switch (op.opcode) {
                 case HOpcode::ConstInt: {
-                    if (!ir::valid(op.type) || !types_.isIntegral(op.type) ||
+                    // v0.2: enumerator constants are integer constants of
+                    // their nominal enum type (recorded decision).
+                    if (!ir::valid(op.type) ||
+                        (!types_.isIntegral(op.type) && !types_.isEnum(op.type)) ||
                         types_.isBool(op.type)) {
                         add(owner, object,
                             "integer constant has a non-integer result type", op.span);
@@ -2097,6 +2203,58 @@ private:
                     use(0, "cast operand");
                     if (!knownConv(op.intImm)) {
                         add(owner, object, "cast records an unknown ConvKind", op.span);
+                        break;
+                    }
+                    if (static_cast<semantic::ConvKind>(op.intImm) ==
+                        semantic::ConvKind::ArrayToPointer) {
+                        // v0.2 §4.4: the operand must be a pointer to an
+                        // array and the result a pointer to its element.
+                        const ir::TypeId* operand = use(0, "cast operand");
+                        if (operand != nullptr && types_.isPointer(*operand) &&
+                            types_.isPointer(op.type)) {
+                            const ir::TypeRecord& from = types_.info(*operand);
+                            const ir::TypeRecord& to = types_.info(op.type);
+                            if (!types_.isArray(from.pointee) ||
+                                to.pointee != types_.info(from.pointee).elem ||
+                                to.pointeeConst) {
+                                add(owner, object,
+                                    "array decay must produce a pointer to the element type",
+                                    op.span);
+                            }
+                        } else {
+                            add(owner, object,
+                                "array decay must operate on pointers", op.span);
+                        }
+                    }
+                    break;
+                }
+                case HOpcode::MemberAddr: {
+                    const ir::TypeId* base = use(0, "member address base");
+                    if (base == nullptr) {
+                        break;
+                    }
+                    if (!types_.isPointer(*base) ||
+                        (!types_.isStruct(types_.info(*base).pointee) &&
+                         !types_.isUnion(types_.info(*base).pointee))) {
+                        add(owner, object,
+                            "member address base must be a pointer to a struct or union",
+                            op.span);
+                        break;
+                    }
+                    const ir::TypeRecord& record = types_.info(types_.info(*base).pointee);
+                    if (op.intImm < 0 ||
+                        op.intImm >= static_cast<std::int64_t>(record.members.size())) {
+                        add(owner, object, "member address index is out of range",
+                            op.span);
+                        break;
+                    }
+                    const ir::TypeId member =
+                        record.members[static_cast<std::size_t>(op.intImm)];
+                    if (!ir::valid(op.type) || !types_.isPointer(op.type) ||
+                        types_.info(op.type).pointee != member) {
+                        add(owner, object,
+                            "member address result must be a pointer to the member type",
+                            op.span);
                     }
                     break;
                 }
@@ -2351,6 +2509,11 @@ std::string dump(const HModule& module, const ir::TypeTable& types) {
     out.reserve(64 * (module.functions.size() + module.globals.size() + 8));
     for (const auto& [symbol, type] : module.globals) {
         out += "global " + symbolName(symbol) + " : " + types.toString(type) + "\n";
+    }
+    // v0.2 string-literal data section (deterministic order).
+    for (const auto& [symbol, bytes] : module.stringData) {
+        out += "str " + symbolName(symbol) + " = " +
+               frontend::debugEscapeBytes(bytes) + "\n";
     }
     for (const HFunction& fn : module.functions) {
         out += "func @" + fn.name + "(";

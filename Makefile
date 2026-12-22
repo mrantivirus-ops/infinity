@@ -1,4 +1,4 @@
-# INFINITY compiler build (v0.1 milestone).
+# INFINITY compiler build (v0.2 systems-foundation milestone).
 # Toolchain: g++ 14.2, GNU Make. C++23 per the locked implementation-language
 # decision (INFINITY Design Document v0.4 §1.2) under IC23-PX §0.
 #

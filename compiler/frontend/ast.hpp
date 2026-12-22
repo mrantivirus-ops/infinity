@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,12 @@ namespace infinity::frontend {
 struct AstNode;
 
 // A type as spelled in source, resolved later by semantic analysis.
+// v0.2: a type reference is either a primitive (`u8`, ...), an elaborated
+// composite reference (`struct N` / `union N` / `enum N`; recorded v0.2
+// decision: bare-name type references are deferred with `type` aliases,
+// Design §16/§25 Phase 3), or `auto`. Postfix `*` depth applies uniformly.
+enum class CompositeRef : std::uint8_t { Struct, Union, Enum };
+
 struct AstTypeRef {
     source::SourceSpan span{};
     bool isAuto{false};      // `auto` inference specifier (§3.2, PROPOSED)
@@ -27,6 +34,9 @@ struct AstTypeRef {
     bool isConstPointer{false};  // `const T*` pointee const
     ir::PrimKind prim{ir::PrimKind::Void};
     std::uint8_t pointerDepth{0};  // postfix `*` count (§1.2 LOCKED)
+    bool isCompositeRef{false};    // elaborated composite type reference
+    CompositeRef compositeKind{CompositeRef::Struct};
+    std::string compositeName;
 };
 
 enum class UnaryOp : std::uint8_t { Neg, Not, BitNot, Deref, AddrOf };
@@ -49,6 +59,11 @@ enum class AstKind : std::uint8_t {
     Return, Break, Continue, ExprStmt,
     IntLit, FloatLit, BoolLit, NullLit, Ident,
     Unary, Binary, Assign, CompoundAssign, Call, Index, CastAs, Paren,
+    // v0.2 systems foundation (Design §4.3, §21.1, §14.1)
+    StructDecl, UnionDecl, EnumDecl, ExternFnDecl,
+    Member,      // `base.name` field access (recorded v0.2 decision; `->`
+                 // deferred, `(*p).x` is the pointer form)
+    StrLit, CharLit,
 };
 
 struct AstNode {
@@ -62,13 +77,19 @@ struct AstNode {
 };
 
 struct TranslationUnit : AstNode {
-    std::vector<std::unique_ptr<AstNode>> decls;  // FunctionDecl | GlobalVarDecl
+    // FunctionDecl | GlobalVarDecl | StructDecl | UnionDecl | EnumDecl |
+    // ExternFnDecl
+    std::vector<std::unique_ptr<AstNode>> decls;
 };
 
 struct ParamDecl : AstNode {
     AstTypeRef type;
     std::string name;
     source::SourceSpan nameSpan{};
+    // Postfix array declarator dims (`i32 m[4][4]`); v0.2 rejects them on
+    // parameters (semantic diagnostic: use a pointer type), recorded in
+    // docs/decisions.md.
+    std::vector<std::uint64_t> arrayDims;
 };
 
 struct FunctionDecl : AstNode {
@@ -83,7 +104,53 @@ struct GlobalVarDecl : AstNode {
     AstTypeRef type;
     std::string name;
     source::SourceSpan nameSpan{};
+    std::vector<std::uint64_t> arrayDims;  // postfix declarator dims
     std::unique_ptr<AstNode> init;  // may be null (zero-initialized)
+};
+
+// One field of a struct/union: type, name, optional postfix array dims.
+struct FieldDecl {
+    AstTypeRef type;
+    std::string name;
+    source::SourceSpan nameSpan{};
+    std::vector<std::uint64_t> arrayDims;
+    source::SourceSpan span{};
+};
+
+struct StructDecl : AstNode {
+    std::string name;
+    source::SourceSpan nameSpan{};
+    std::vector<FieldDecl> fields;
+};
+
+struct UnionDecl : AstNode {
+    std::string name;
+    source::SourceSpan nameSpan{};
+    std::vector<FieldDecl> fields;
+};
+
+struct EnumeratorDecl {
+    std::string name;
+    source::SourceSpan span{};
+    // Explicit `= <integer literal>` value; absent when auto-numbered.
+    std::optional<std::uint64_t> explicitValue;
+};
+
+struct EnumDecl : AstNode {
+    std::string name;
+    source::SourceSpan nameSpan{};
+    std::vector<EnumeratorDecl> enumerators;
+};
+
+// `extern "C" ret name(params);` (Design §21.1; the exact declaration
+// syntax is PROPOSED — this is the implemented proposal). v0.2 supports
+// the "C" convention only; any other convention string is a diagnostic.
+struct ExternFnDecl : AstNode {
+    std::string convention{"C"};
+    AstTypeRef returnType;
+    std::string name;
+    source::SourceSpan nameSpan{};
+    std::vector<ParamDecl> params;
 };
 
 struct Block : AstNode {
@@ -94,6 +161,7 @@ struct VarDecl : AstNode {
     AstTypeRef type;
     std::string name;
     source::SourceSpan nameSpan{};
+    std::vector<std::uint64_t> arrayDims;  // postfix declarator dims
     std::unique_ptr<AstNode> init;  // may be null (uninitialized use is a
                                     // documented v0.1 diagnostic, see
                                     // docs/decisions.md)
@@ -132,6 +200,11 @@ struct IntLit : AstNode { std::uint64_t value{0}; Radix radix{Radix::Decimal}; }
 struct FloatLit : AstNode { double value{0.0}; };
 struct BoolLit : AstNode { bool value{false}; };
 struct NullLit : AstNode {};  // `null` pointer literal (docs/decisions.md)
+// v0.2 text/byte literals (Design §14.1 deferred set). Typing decisions
+// recorded in docs/decisions.md: StrLit is `u8*` to immutable
+// NUL-terminated static bytes; CharLit is a `u8` byte value.
+struct StrLit : AstNode { std::string value; };
+struct CharLit : AstNode { std::uint64_t value{0}; };
 
 struct Ident : AstNode {
     std::string name;
@@ -167,6 +240,14 @@ struct Call : AstNode {
 struct Index : AstNode {
     std::unique_ptr<AstNode> base;
     std::unique_ptr<AstNode> index;
+};
+
+// `base.name` field access (v0.2). On a pointer, `(*p).x` is the spelled
+// form; the `->` operator is deferred (not a documented proposal).
+struct Member : AstNode {
+    std::unique_ptr<AstNode> base;
+    std::string member;
+    source::SourceSpan memberSpan{};
 };
 
 struct CastAs : AstNode {

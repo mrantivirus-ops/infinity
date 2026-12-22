@@ -24,13 +24,14 @@ enum class ValueCategory : std::uint8_t {
     ReadOnlyPlace,  // const storage location
 };
 
-// Conversion categories for the v0.1 subset (subset of Design §29.7 list).
+// Conversion categories for the implemented subset (Design §29.7 list).
 enum class ConvKind : std::uint8_t {
     Identity,       // no conversion
     LiteralAdapt,   // integer/float literal adapted to its declared type
     VoidPtrToObjPtr,// void* from Malloc/Realloc assigned to T* (§4.4, §6.2)
     Qualification,  // T* -> const T*
     ExplicitAs,     // `e as T` source-level conversion
+    ArrayToPointer, // v0.2: array place decays to its element pointer (§4.4)
 };
 
 struct ConvRecord {
@@ -52,6 +53,9 @@ struct FuncInfo {
     const frontend::FunctionDecl* decl{nullptr};  // null for builtins
     source::SourceSpan span{};
     bool isBuiltin{false};
+    // v0.2: `extern "C"` declaration (Design §21.1). Externs have a
+    // signature but no body and no parameter symbols.
+    bool isExtern{false};
 };
 
 struct VarInfo {
@@ -61,6 +65,14 @@ struct VarInfo {
     SymbolKind kind;
     bool isConst{false};       // binding immutability (Design §3.2)
     source::SourceSpan span{}; // declaration site
+};
+
+// A v0.2 enumerator constant (Design §4.3): nominal enum type plus its
+// computed i32-representation value. Enumerators are ordinary identifiers
+// (C-family rule) and fold to constants at IR build time.
+struct EnumConstInfo {
+    ir::TypeId enumType{ir::TypeId::Invalid};
+    std::int64_t value{0};
 };
 
 // Result of successful semantic analysis. All lookups are keyed by AST node
@@ -82,6 +94,22 @@ struct AnalysisResult {
     // Function table including builtins (Malloc/Realloc/Free, §6.2).
     std::vector<FuncInfo> functions;
     ir::FunctionId mainId{ir::FunctionId::Invalid};
+
+    // ---- v0.2 composites and literals (additive; docs/decisions.md) ----
+    // Composite type names (struct/union/enum tags; separate namespace,
+    // recorded decision): name -> TypeId.
+    std::unordered_map<std::string, ir::TypeId> declaredTypes;
+    // Per StructDecl/UnionDecl/EnumDecl node: its TypeId.
+    std::unordered_map<const frontend::AstNode*, ir::TypeId> declaredTypeIds;
+    // Enumerator constants by name (ordinary identifier namespace).
+    std::unordered_map<std::string, EnumConstInfo> enumConstants;
+    // String-literal data as synthesized const global symbols: order of
+    // first use, deterministic. Bytes are the decoded literal content
+    // WITHOUT the terminating NUL (the u8[count+1] type adds it).
+    std::vector<std::pair<ir::SymbolId, std::string>> stringData;
+    // StrLit node -> its synthesized const-global symbol (the expression
+    // is a decay of that global, conversions carry ArrayToPointer).
+    std::unordered_map<const frontend::AstNode*, ir::SymbolId> stringSymbols;
 
     [[nodiscard]] const FuncInfo* findFunction(ir::FunctionId) const;
     [[nodiscard]] const FuncInfo* findBuiltin(const std::string&) const;

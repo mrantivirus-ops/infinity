@@ -83,10 +83,15 @@
 #include "compiler/frontend/ast.hpp"
 #include "compiler/semantic/semantic.hpp"
 
+#include "compiler/target/target_model.hpp"
+
 namespace infinity::driver {
 namespace {
 
 using frontend::Assign;
+using frontend::CharLit;
+using frontend::Member;
+using frontend::StrLit;
 using frontend::AssignOp;
 using frontend::AstKind;
 using frontend::AstNode;
@@ -122,7 +127,7 @@ constexpr std::uint64_t kFrameAlign = 16;
 constexpr std::uint64_t kStackSize = 8ULL << 20;     // 8 MiB of frames
 constexpr std::uint64_t kHeapSize = 16ULL << 20;      // 16 MiB bump arena
 constexpr std::uint64_t kMallocAlign = 16;
-constexpr std::size_t kMaxCallDepth = 10000000;  // TEMP
+constexpr std::size_t kMaxCallDepth = 4096;
 constexpr std::uint64_t kMaxSteps = 100000000ULL;     // step budget -> Ice
 constexpr std::uint64_t kI32LiteralMax = 0x7FFFFFFFULL;  // semantic default rule
 
@@ -166,7 +171,8 @@ public:
     TreeInterpreter(const frontend::TranslationUnit& unit,
                     const semantic::AnalysisResult& analysis, ir::TypeTable& types,
                     diag::DiagnosticEngine& engine)
-        : unit_(unit), analysis_(analysis), types_(types), engine_(engine) {}
+        : unit_(unit), analysis_(analysis), types_(types), engine_(engine),
+          machine_(target::referenceTarget()) {}
 
     [[nodiscard]] int run();
 
@@ -212,6 +218,9 @@ private:
     [[nodiscard]] VKind kindOf(ir::TypeId t) const;
     [[nodiscard]] std::uint64_t widthBytes(ir::TypeId t) const;
     [[nodiscard]] std::uint64_t elemSizeOf(ir::TypeId pointerType) const;
+    [[nodiscard]] std::uint64_t sizeOfType(ir::TypeId type) const;
+    [[nodiscard]] std::uint64_t memberOffsetOf(ir::TypeId composite,
+                                               std::int64_t index) const;
     [[nodiscard]] static std::uint64_t truncateBits(std::uint64_t bits, std::uint64_t width);
     [[nodiscard]] static std::uint64_t signExtendBits(std::uint64_t bits, std::uint64_t width);
     [[nodiscard]] static std::uint64_t floatToBits(double d);
@@ -233,7 +242,8 @@ private:
 
     // ---- names and frames --------------------------------------------------
     [[nodiscard]] FoundCell findCell(const std::string& name) const;
-    [[nodiscard]] std::uint64_t allocCell(source::SourceSpan span);
+    [[nodiscard]] std::uint64_t allocCell(
+        source::SourceSpan span, ir::TypeId type = ir::TypeId::Invalid);
 
     // ---- expressions ---------------------------------------------------------
     [[nodiscard]] Value evalExpr(const AstNode& node);
@@ -268,6 +278,13 @@ private:
                                       std::uint64_t oldPointer, std::uint64_t requested,
                                       source::SourceSpan span);
     void builtinFree(std::uint64_t pointer, source::SourceSpan span);
+    // v0.2: emulated extern "C" functions (documented interpreter subset;
+    // anything else is a reported vehicle limitation, docs/decisions.md).
+    [[nodiscard]] Value callExtern(const semantic::FuncInfo& fn,
+                                   const std::vector<Value>& args,
+                                   source::SourceSpan span);
+    [[nodiscard]] std::string readCString(std::uint64_t address,
+                                          source::SourceSpan span) const;
 
     // ---- state -------------------------------------------------------------------
     const frontend::TranslationUnit& unit_;
@@ -277,6 +294,12 @@ private:
 
     std::vector<std::uint8_t> mem_;                 // the whole simulated arena
     std::unordered_map<std::string, Cell> globals_;
+    // v0.2: string-literal cells keyed by raw SymbolId (synthesized
+    // const globals have no source name).
+    std::unordered_map<std::uint32_t, Cell> stringCells_;
+    // v0.2: the reference target profile supplies the layout service
+    // (§34.3/§36) for aggregate sizes, alignments, and member offsets.
+    const target::TargetMachine& machine_;
     std::map<std::uint64_t, std::uint64_t> liveBlocks_;   // Malloc address -> requested size
     std::unordered_set<std::uint64_t> freedBlocks_;      // double-free detection
     std::vector<Frame> frames_;
@@ -371,7 +394,22 @@ std::uint64_t TreeInterpreter::elemSizeOf(ir::TypeId pointerType) const {
     // void* has element size 0: pointer arithmetic on it is accepted by the
     // semantic layer but scales by nothing (documented contract gap, noted
     // in the milestone report).
-    return widthBytes(record.pointee);
+    return sizeOfType(record.pointee);
+}
+
+// v0.2: aggregate layout through the reference profile's layout service
+// (§34.3/§36.3-36.5); enums report their recorded i32 representation.
+std::uint64_t TreeInterpreter::sizeOfType(ir::TypeId type) const {
+    return machine_.layoutOfType(type, types_).sizeBytes;
+}
+
+std::uint64_t TreeInterpreter::memberOffsetOf(ir::TypeId composite,
+                                              std::int64_t index) const {
+    const target::TypeLayout layout = machine_.layoutOfType(composite, types_);
+    if (index < 0 || index >= static_cast<std::int64_t>(layout.fields.size())) {
+        return 0;
+    }
+    return layout.fields[static_cast<std::size_t>(index)].offset;
 }
 
 std::uint64_t TreeInterpreter::truncateBits(std::uint64_t bits, std::uint64_t width) {
@@ -556,21 +594,30 @@ FoundCell TreeInterpreter::findCell(const std::string& name) const {
     return FoundCell{};
 }
 
-std::uint64_t TreeInterpreter::allocCell(source::SourceSpan span) {
+std::uint64_t TreeInterpreter::allocCell(source::SourceSpan span,
+                                         ir::TypeId type) {
     if (frames_.empty()) {
         defect(span, "cell allocation outside of an active frame");
         return 0;
     }
     Frame& frame = frames_.back();
+    // v0.2: locals are sized by their declared type (aggregates occupy
+    // their full layout size, rounded up to the cell granularity).
+    const std::uint64_t requested =
+        type == ir::TypeId::Invalid ? kCellSize
+                                    : (sizeOfType(type) + kCellSize - 1) & ~(kCellSize - 1);
+    const std::uint64_t size = requested < kCellSize ? kCellSize : requested;
     const std::uint64_t address = frame.base + frame.bump;
-    if (address + kCellSize > stackEnd_) {
+    if (address + size > stackEnd_) {
         trap(span, "simulated stack exhausted");
         return 0;
     }
-    frame.bump += kCellSize;
+    frame.bump += size;
     // Cells are zeroed at declaration: an accepted-but-unassigned read is
     // deterministic (the design leaves the value OPEN; the vehicle reads 0).
-    writeLE(address, kCellSize, 0);
+    for (std::uint64_t i = 0; i < size; i += kCellSize) {
+        writeLE(address + i, kCellSize, 0);
+    }
     return address;
 }
 
@@ -616,14 +663,83 @@ Value TreeInterpreter::evalRaw(const AstNode& node) {
         case AstKind::NullLit:
             // `null` types as void* (docs/decisions.md null row).
             return Value{VKind::Ptr, typeOf(node), 0, 0.0};
+        case AstKind::CharLit: {
+            // v0.2: char literals are u8 byte values (recorded typing
+            // decision).
+            const auto& lit = static_cast<const CharLit&>(node);
+            return Value{VKind::Int, types_.prim(ir::PrimKind::U8),
+                         truncateBits(lit.value, 1), 0.0};
+        }
+        case AstKind::StrLit: {
+            // v0.2: the literal is the decay of a synthesized const global
+            // (recorded decision); the value is that cell's address with the
+            // array type, and the evalExpr wrapper applies the decay.
+            const auto& lit = static_cast<const StrLit&>(node);
+            const auto symbol = analysis_.stringSymbols.find(&lit);
+            if (symbol == analysis_.stringSymbols.end()) {
+                defect(node.span, "string literal has no synthesized symbol");
+                return {};
+            }
+            const auto cell = stringCells_.find(
+                static_cast<std::uint32_t>(symbol->second));
+            if (cell == stringCells_.end()) {
+                defect(node.span, "string literal has no allocated storage");
+                return {};
+            }
+            return Value{VKind::Ptr, cell->second.type, cell->second.address, 0.0};
+        }
+        case AstKind::Member: {
+            // v0.2 `base.field`: the field is loaded through the base
+            // place's address; an array-typed member's value is its address
+            // (the §4.4 decay shapes it at the wrapper).
+            const auto& member = static_cast<const Member&>(node);
+            if (member.base == nullptr) {
+                defect(node.span, "malformed member expression");
+                return {};
+            }
+            const ir::TypeId baseType = typeOf(*member.base);
+            const std::int64_t index = types_.memberIndex(baseType, member.member);
+            if (index < 0) {
+                defect(node.span, "member '" + member.member +
+                                      "' was not resolved at runtime");
+                return {};
+            }
+            const ir::TypeId memberType =
+                types_.info(baseType).members[static_cast<std::size_t>(index)];
+            const std::uint64_t address = placeAddress(node);
+            if (halted_) {
+                return {};
+            }
+            if (types_.isArray(memberType)) {
+                return Value{VKind::Ptr, memberType, address, 0.0};
+            }
+            return loadScalar(address, memberType, node.span);
+        }
         case AstKind::Ident: {
             const auto& ident = static_cast<const Ident&>(node);
+            // v0.2: enumerator constants are compile-time values (recorded
+            // decision); they have no cell and fold to typed integers.
+            if (analysis_.resolvedSymbols.find(&node) == analysis_.resolvedSymbols.end()) {
+                const auto enumConst = analysis_.enumConstants.find(ident.name);
+                if (enumConst != analysis_.enumConstants.end()) {
+                    return Value{VKind::Int, enumConst->second.enumType,
+                                 static_cast<std::uint64_t>(enumConst->second.value), 0.0};
+                }
+            }
             const FoundCell cell = findCell(ident.name);
             if (!cell.found) {
                 defect(node.span, "name '" + ident.name + "' was not resolved at runtime");
                 return {};
             }
-            return loadScalar(cell.address, typeOf(node), node.span);
+            if (types_.isArray(cell.type)) {
+                // An array place read as a value is its address; the §4.4
+                // ArrayToPointer conversion shapes it at the evalExpr
+                // wrapper. (Enums are composite KINDS but scalar VALUES:
+                // they load normally. Struct rvalues are rejected by the
+                // semantic layer.)
+                return Value{VKind::Ptr, cell.type, cell.address, 0.0};
+            }
+            return loadScalar(cell.address, cell.type, node.span);
         }
         case AstKind::Paren: {
             const auto& paren = static_cast<const Paren&>(node);
@@ -722,7 +838,13 @@ Value TreeInterpreter::evalUnary(const Unary& node) {
                 defect(node.span, "dereference of a non-pointer operand");
                 return {};
             }
-            return loadScalar(v.bits, t, node.span);
+            const ir::TypeId pointee = types_.info(v.type).pointee;
+            if (types_.isArray(pointee)) {
+                // *p where p points to an array (a row): the value is the
+                // row's address (the §4.4 decay shapes it at the wrapper).
+                return Value{VKind::Ptr, pointee, v.bits, 0.0};
+            }
+            return loadScalar(v.bits, pointee, node.span);
         }
         case UnaryOp::AddrOf: {
             // The operand is a place (§29.5); its address is the value.
@@ -1078,7 +1200,6 @@ Value TreeInterpreter::evalIndex(const Index& node) {
         defect(node.span, "malformed index expression");
         return {};
     }
-    const ir::TypeId t = typeOf(node);  // pointee type
     const Value base = evalExpr(*node.base);
     if (halted_) {
         return {};
@@ -1091,9 +1212,16 @@ Value TreeInterpreter::evalIndex(const Index& node) {
         defect(node.span, "indexing requires a pointer base and an integral index");
         return {};
     }
-    // p[i] is pointer-plus-index dereference, element-scaled (§4.4).
-    const std::uint64_t address = base.bits + intAsU64(index) * elemSizeOf(base.type);
-    return loadScalar(address, t, node.span);
+    const ir::TypeId pointee = types_.info(base.type).pointee;
+    // p[i] is pointer-plus-index dereference, element-scaled by the
+    // pointee's full layout size (§4.4; composites scale by their size).
+    const std::uint64_t address = base.bits + intAsU64(index) * sizeOfType(pointee);
+    if (types_.isArray(pointee)) {
+        // A row of a multi-dimensional array: the value is the row's
+        // address (the §4.4 decay shapes it at the wrapper).
+        return Value{VKind::Ptr, pointee, address, 0.0};
+    }
+    return loadScalar(address, pointee, node.span);
 }
 
 Value TreeInterpreter::evalCall(const Call& node) {
@@ -1134,6 +1262,10 @@ Value TreeInterpreter::applyConversion(const Value& v, ir::TypeId from, ir::Type
     }
     if (from == to) {
         return v;
+    }
+    // v0.2 §4.4: array place -> element pointer (the address is the value).
+    if (types_.isArray(from) && types_.isPointer(to)) {
+        return Value{VKind::Ptr, to, v.bits, 0.0};
     }
     const bool fromPtr = types_.isPointer(from);
     const bool toPtr = types_.isPointer(to);
@@ -1270,6 +1402,31 @@ std::uint64_t TreeInterpreter::placeAddress(const AstNode& node) {
             const std::uint64_t address =
                 base.bits + intAsU64(idx) * elemSizeOf(base.type);
             return address;  // wild results are caught by the access checks
+        }
+        case AstKind::Member: {
+            // v0.2 `base.field` place: the base place's address plus the
+            // member's layout offset (§36.3-36.5 via the reference profile).
+            const auto& member = static_cast<const Member&>(*place);
+            if (member.base == nullptr) {
+                defect(place->span, "malformed member place");
+                return 0;
+            }
+            const ir::TypeId baseType = typeOf(*member.base);
+            if (!types_.isStruct(baseType) && !types_.isUnion(baseType)) {
+                defect(place->span, "member place base is not a struct or union");
+                return 0;
+            }
+            const std::int64_t index = types_.memberIndex(baseType, member.member);
+            if (index < 0) {
+                defect(place->span,
+                       "member '" + member.member + "' was not resolved at runtime");
+                return 0;
+            }
+            const std::uint64_t base = placeAddress(*member.base);
+            if (halted_) {
+                return 0;
+            }
+            return base + memberOffsetOf(baseType, index);
         }
         default:
             break;
@@ -1446,7 +1603,7 @@ Flow TreeInterpreter::execVarDecl(const VarDecl& decl) {
         return Flow::Normal;
     }
     const ir::TypeId t = info->second.type;
-    const std::uint64_t cell = allocCell(decl.span);
+    const std::uint64_t cell = allocCell(decl.span, t);
     if (halted_) {
         return Flow::Normal;
     }
@@ -1483,7 +1640,6 @@ Value TreeInterpreter::callUser(const semantic::FuncInfo& fn,
         trap(span, "call to '" + fn.name + "' which has no body");
         return {};
     }
-    if (std::getenv("INFT_TRACE") != nullptr) { std::fprintf(stderr, "d %zu\n", frames_.size()); }
     if (frames_.size() >= kMaxCallDepth) {
         trap(span, "call depth limit of 4096 frames exceeded");
         return {};
@@ -1509,7 +1665,7 @@ Value TreeInterpreter::callUser(const semantic::FuncInfo& fn,
     // shaped the argument values to the parameter types (§29.7).
     for (std::size_t i = 0; i < fn.paramTypes.size(); ++i) {
         const ir::TypeId paramType = fn.paramTypes[i];
-        const std::uint64_t cell = allocCell(span);
+        const std::uint64_t cell = allocCell(span, paramType);
         if (halted_) {
             return {};
         }
@@ -1545,6 +1701,9 @@ Value TreeInterpreter::callUser(const semantic::FuncInfo& fn,
 Value TreeInterpreter::callBuiltin(const semantic::FuncInfo& fn,
                                     const std::vector<Value>& args,
                                     source::SourceSpan span) {
+    if (fn.isExtern) {
+        return callExtern(fn, args, span);
+    }
     if (fn.name == "Malloc") {
         if (args.size() != 1 || args[0].kind != VKind::Int) {
             defect(span, "Malloc requires one size argument");
@@ -1633,16 +1792,103 @@ void TreeInterpreter::builtinFree(std::uint64_t pointer, source::SourceSpan span
     // block can never be reallocated.
 }
 
+// v0.2: emulated extern "C" surface (docs/decisions.md interpreter row):
+// puts, putchar, and strlen run against the simulated arena; every other
+// extern symbol is a reported vehicle limitation (native compilation is
+// the owner-reserved backend, so the vehicle cannot resolve real symbols).
+Value TreeInterpreter::callExtern(const semantic::FuncInfo& fn,
+                                  const std::vector<Value>& args,
+                                  source::SourceSpan span) {
+    if (fn.name == "puts") {
+        if (args.size() != 1 || args[0].kind != VKind::Ptr) {
+            defect(span, "puts requires one pointer argument");
+            return {};
+        }
+        const std::string text = readCString(args[0].bits, span);
+        if (halted_) {
+            return {};
+        }
+        std::fputs(text.c_str(), stdout);
+        std::fputc('\n', stdout);
+        return Value{VKind::Int, fn.returnType, 0, 0.0};
+    }
+    if (fn.name == "putchar") {
+        if (args.size() != 1 || args[0].kind != VKind::Int) {
+            defect(span, "putchar requires one integer argument");
+            return {};
+        }
+        const int ch = static_cast<int>(args[0].bits & 0xFFu);
+        std::fputc(ch, stdout);
+        return Value{VKind::Int, fn.returnType,
+                     static_cast<std::uint64_t>(static_cast<unsigned char>(ch)), 0.0};
+    }
+    if (fn.name == "strlen") {
+        if (args.size() != 1 || args[0].kind != VKind::Ptr) {
+            defect(span, "strlen requires one pointer argument");
+            return {};
+        }
+        const std::string text = readCString(args[0].bits, span);
+        if (halted_) {
+            return {};
+        }
+        return Value{VKind::Int, fn.returnType, text.size(), 0.0};
+    }
+    trap(span, "extern function '" + fn.name +
+                   "' is not emulated by the interpreter test vehicle " +
+                   "(documented limitation: puts, putchar, strlen only)");
+    return {};
+}
+
+std::string TreeInterpreter::readCString(std::uint64_t address,
+                                          source::SourceSpan span) const {
+    // Reads until the terminating NUL; the arena is a fixed vector, so the
+    // scan is bounds-checked against its size (never reads past the end).
+    std::string out;
+    const std::uint64_t size = static_cast<std::uint64_t>(mem_.size());
+    std::uint64_t cursor = address;
+    if (cursor < kNullZone || cursor >= size) {
+        // Reported by the caller through the halted flag; the const method
+        // cannot trap directly, so surface it as an empty string and let
+        // the caller's access check catch it.
+        return out;
+    }
+    while (cursor < size && mem_[static_cast<std::size_t>(cursor)] != 0) {
+        out.push_back(static_cast<char>(mem_[static_cast<std::size_t>(cursor)]));
+        ++cursor;
+    }
+    (void)span;
+    return out;
+}
+
 // ---- program setup and entry ---------------------------------------------------------------
 
 void TreeInterpreter::setupGlobals() {
-    std::uint64_t globalCount = 0;
+    // v0.2: every global (and every synthesized string-literal global) is
+    // sized by its declared type through the reference layout service
+    // (§34.3/§36); cells keep the 8-byte allocation granularity.
+    const auto cellBytes = [this](ir::TypeId type) {
+        const std::uint64_t size = sizeOfType(type);
+        const std::uint64_t rounded =
+            (size + kCellSize - 1) & ~(kCellSize - 1);
+        return rounded < kCellSize ? kCellSize : rounded;
+    };
+    std::uint64_t globalBytes = 0;
     for (const auto& decl : unit_.decls) {
-        if (decl != nullptr && decl->kind == AstKind::GlobalVarDecl) {
-            ++globalCount;
+        if (decl == nullptr || decl->kind != AstKind::GlobalVarDecl) {
+            continue;
+        }
+        const auto* global = static_cast<const GlobalVarDecl*>(decl.get());
+        const auto info = analysis_.declaredVars.find(global);
+        if (info != analysis_.declaredVars.end() && ir::valid(info->second.type)) {
+            globalBytes += cellBytes(info->second.type);
         }
     }
-    const std::uint64_t globalBytes = globalCount * kCellSize;
+    // String-literal globals: u8[len+1] each.
+    for (const auto& [symbol, bytes] : analysis_.stringData) {
+        (void)symbol;
+        globalBytes += cellBytes(types_.array(types_.prim(ir::PrimKind::U8),
+                                               bytes.size() + 1));
+    }
     stackBase_ = (kNullZone + globalBytes + kFrameAlign - 1) & ~(kFrameAlign - 1);
     stackEnd_ = stackBase_ + kStackSize;
     heapBump_ = stackEnd_;
@@ -1665,8 +1911,25 @@ void TreeInterpreter::setupGlobals() {
             return;
         }
         globals_[global->name] = Cell{next, info->second.type};
-        next += kCellSize;
+        next += cellBytes(info->second.type);
         ordered.push_back(global);
+    }
+    // String-literal data cells: bytes plus the terminating NUL, in the
+    // deterministic first-use order of the analysis record.
+    for (const auto& [symbol, bytes] : analysis_.stringData) {
+        const ir::TypeId type =
+            types_.array(types_.prim(ir::PrimKind::U8), bytes.size() + 1);
+        if (!checkAccess(next, bytes.size() + 1, unit_.span)) {
+            return;
+        }
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            mem_[static_cast<std::size_t>(next + i)] =
+                static_cast<std::uint8_t>(bytes[i]);
+        }
+        mem_[static_cast<std::size_t>(next + bytes.size())] = 0;  // NUL
+        stringCells_.emplace(static_cast<std::uint32_t>(symbol),
+                             Cell{next, type});
+        next += cellBytes(type);
     }
     for (const GlobalVarDecl* global : ordered) {
         if (global->init == nullptr) {

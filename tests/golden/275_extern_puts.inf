@@ -1,0 +1,10 @@
+// v0.2 extern "C" calls: puts and putchar against the emulated libc subset.
+extern "C" i32 puts(u8* text);
+extern "C" i32 putchar(i32 ch);
+
+i32 main() {
+    puts("hello");
+    putchar(33);
+    putchar(10);
+    return 0;
+}

@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--interpret"
+  ],
+  "exit": 0,
+  "stdout": "hello\n!\n"
+}

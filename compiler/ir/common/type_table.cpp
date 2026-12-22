@@ -4,6 +4,25 @@ namespace infinity::ir {
 
 namespace {
 
+// Positional aggregate initialization of TypeRecord would trigger
+// -Werror=missing-field-initializers now that the record carries the v0.2
+// composite fields; build records field by field instead.
+TypeRecord primRecord(PrimKind kind) noexcept {
+    TypeRecord record;
+    record.kind = TypeKind::Prim;
+    record.prim = kind;
+    return record;
+}
+
+TypeRecord pointerRecord(TypeId pointee, bool pointeeConst) noexcept {
+    TypeRecord record;
+    record.kind = TypeKind::Pointer;
+    record.prim = PrimKind::Void;
+    record.pointee = pointee;
+    record.pointeeConst = pointeeConst;
+    return record;
+}
+
 std::string_view primName(PrimKind kind) noexcept {
     switch (kind) {
         case PrimKind::Void: return "void";
@@ -29,20 +48,20 @@ std::string_view primName(PrimKind kind) noexcept {
 TypeTable::TypeTable() {
     // Pre-interned primitives: TypeId = PrimKind value + 1; TypeId 1 is void.
     records_.reserve(16);
-    records_.push_back({TypeKind::Prim, PrimKind::Void, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::Bool, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::I8, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::I16, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::I32, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::I64, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::U8, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::U16, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::U32, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::U64, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::F32, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::F64, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::Size, TypeId::Invalid, false});
-    records_.push_back({TypeKind::Prim, PrimKind::Uintptr, TypeId::Invalid, false});
+    records_.push_back(primRecord(PrimKind::Void));
+    records_.push_back(primRecord(PrimKind::Bool));
+    records_.push_back(primRecord(PrimKind::I8));
+    records_.push_back(primRecord(PrimKind::I16));
+    records_.push_back(primRecord(PrimKind::I32));
+    records_.push_back(primRecord(PrimKind::I64));
+    records_.push_back(primRecord(PrimKind::U8));
+    records_.push_back(primRecord(PrimKind::U16));
+    records_.push_back(primRecord(PrimKind::U32));
+    records_.push_back(primRecord(PrimKind::U64));
+    records_.push_back(primRecord(PrimKind::F32));
+    records_.push_back(primRecord(PrimKind::F64));
+    records_.push_back(primRecord(PrimKind::Size));
+    records_.push_back(primRecord(PrimKind::Uintptr));
 }
 
 TypeId TypeTable::prim(PrimKind kind) const noexcept {
@@ -58,14 +77,59 @@ TypeId TypeTable::pointerTo(TypeId pointee, bool pointeeConst) {
             return TypeId(static_cast<std::uint32_t>(i) + 1);
         }
     }
-    records_.push_back({TypeKind::Pointer, PrimKind::Void, pointee, pointeeConst});
+    records_.push_back(pointerRecord(pointee, pointeeConst));
+    return TypeId(static_cast<std::uint32_t>(records_.size()));
+}
+
+TypeId TypeTable::declareComposite(TypeKind kind, const std::string& name) {
+    // Nominal interning (§4.7): one record per declared name. Duplicate
+    // names are rejected by semantic analysis before reaching this call.
+    TypeRecord record;
+    record.kind = kind;
+    record.name = name;
+    if (kind == TypeKind::Enum) {
+        // Recorded v0.2 implementation decision: enum representation is i32.
+        record.prim = PrimKind::I32;
+    }
+    records_.push_back(std::move(record));
+    return TypeId(static_cast<std::uint32_t>(records_.size()));
+}
+
+void TypeTable::defineComposite(TypeId id, std::vector<TypeId> members,
+                                 std::vector<std::string> memberNames) {
+    const std::size_t index = static_cast<std::size_t>(id);
+    if (index == 0 || index > records_.size()) {
+        return;  // invalid id; verifiers reject such types upstream
+    }
+    TypeRecord& record = records_[index - 1];
+    if (record.kind != TypeKind::Struct && record.kind != TypeKind::Union) {
+        return;
+    }
+    record.members = std::move(members);
+    record.memberNames = std::move(memberNames);
+}
+
+TypeId TypeTable::array(TypeId elem, std::uint64_t count) {
+    // Structural interning (§4.4): identical (elem, count) yields one id.
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        const TypeRecord& record = records_[i];
+        if (record.kind == TypeKind::Array && record.elem == elem &&
+            record.count == count) {
+            return TypeId(static_cast<std::uint32_t>(i) + 1);
+        }
+    }
+    TypeRecord record;
+    record.kind = TypeKind::Array;
+    record.elem = elem;
+    record.count = count;
+    records_.push_back(std::move(record));
     return TypeId(static_cast<std::uint32_t>(records_.size()));
 }
 
 const TypeRecord& TypeTable::info(TypeId id) const noexcept {
     const std::size_t index = static_cast<std::size_t>(id);
     if (index == 0 || index > records_.size()) {
-        static const TypeRecord kVoid{TypeKind::Prim, PrimKind::Void, TypeId::Invalid, false};
+        static const TypeRecord kVoid = primRecord(PrimKind::Void);
         return kVoid;
     }
     return records_[index - 1];
@@ -73,14 +137,30 @@ const TypeRecord& TypeTable::info(TypeId id) const noexcept {
 
 std::string TypeTable::toString(TypeId id) const {
     const TypeRecord& record = info(id);
-    if (record.kind == TypeKind::Prim) {
-        return std::string(primName(record.prim));
+    switch (record.kind) {
+        case TypeKind::Prim: {
+            return std::string(primName(record.prim));
+        }
+        case TypeKind::Pointer: {
+            // Locked postfix pointer notation (Design §1.2): "const u8*",
+            // "u8**".
+            if (record.pointeeConst) {
+                return "const " + toString(record.pointee) + "*";
+            }
+            return toString(record.pointee) + "*";
+        }
+        case TypeKind::Struct:
+            return "struct " + record.name;
+        case TypeKind::Union:
+            return "union " + record.name;
+        case TypeKind::Enum:
+            return "enum " + record.name;
+        case TypeKind::Array:
+            // Recorded v0.2 rendering decision: type-first "T[count]".
+            return toString(record.elem) + "[" + std::to_string(record.count) +
+                   "]";
     }
-    // Locked postfix pointer notation (Design §1.2): "const u8*", "u8**".
-    if (record.pointeeConst) {
-        return "const " + toString(record.pointee) + "*";
-    }
-    return toString(record.pointee) + "*";
+    return "?";
 }
 
 bool TypeTable::isVoid(TypeId id) const {
@@ -136,10 +216,60 @@ bool TypeTable::isPointerToVoid(TypeId id) const {
     return record.kind == TypeKind::Pointer && isVoid(record.pointee);
 }
 
+bool TypeTable::isStruct(TypeId id) const {
+    return info(id).kind == TypeKind::Struct;
+}
+
+bool TypeTable::isUnion(TypeId id) const {
+    return info(id).kind == TypeKind::Union;
+}
+
+bool TypeTable::isEnum(TypeId id) const {
+    return info(id).kind == TypeKind::Enum;
+}
+
+bool TypeTable::isArray(TypeId id) const {
+    return info(id).kind == TypeKind::Array;
+}
+
+bool TypeTable::isComposite(TypeId id) const {
+    switch (info(id).kind) {
+        case TypeKind::Struct:
+        case TypeKind::Union:
+        case TypeKind::Enum:
+        case TypeKind::Array:
+            return true;
+        case TypeKind::Prim:
+        case TypeKind::Pointer:
+            return false;
+    }
+    return false;
+}
+
+std::int64_t TypeTable::memberIndex(TypeId id, std::string_view name) const {
+    const TypeRecord& record = info(id);
+    if (record.kind != TypeKind::Struct && record.kind != TypeKind::Union) {
+        return -1;
+    }
+    for (std::size_t i = 0; i < record.memberNames.size(); ++i) {
+        if (record.memberNames[i] == name) {
+            return static_cast<std::int64_t>(i);
+        }
+    }
+    return -1;
+}
+
 std::uint32_t TypeTable::scalarBits(TypeId id) const {
     const TypeRecord& record = info(id);
     if (record.kind == TypeKind::Pointer) {
         return 64;  // target-independent address model; real layout via target
+    }
+    if (record.kind == TypeKind::Enum) {
+        // Recorded v0.2 decision: enums are represented as i32 values.
+        return 32;
+    }
+    if (record.kind != TypeKind::Prim) {
+        return 0;  // composites are not scalars; layout via target service
     }
     switch (record.prim) {
         case PrimKind::Void: return 0;

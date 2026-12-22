@@ -1,0 +1,20 @@
+// v0.2 enums: auto-numbering, explicit values, enum variables, and the
+// explicit enum<->i32 conversions (recorded decisions).
+enum Status {
+    Ok = 5,
+    Bad,
+    Weird = 100,
+    Last
+};
+
+enum Status table;
+
+i32 main() {
+    table = Weird;
+    enum Status local = Last;
+    if (table == local) {
+        return 1;
+    }
+    return (table as i32) + (local as i32) + (Bad as i32) + (Ok as i32) +
+           (30 as enum Status as i32);
+}

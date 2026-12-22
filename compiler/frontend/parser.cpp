@@ -44,12 +44,21 @@ bool isPrimKeyword(TokenKind kind) noexcept {
     }
 }
 
-// Starts a declaration's type spec: `const T`, `auto`, or a primitive.
+// Starts a declaration's type spec: `const T`, `auto`, a primitive, or an
+// elaborated composite reference (`struct N`, `union N`, `enum N`; v0.2 —
+// bare-name type references are deferred with `type` aliases).
 bool isTypeStart(TokenKind kind) noexcept {
-    return isPrimKeyword(kind) || kind == TokenKind::KwConst || kind == TokenKind::KwAuto;
+    return isPrimKeyword(kind) || kind == TokenKind::KwConst ||
+           kind == TokenKind::KwAuto || kind == TokenKind::KwStruct ||
+           kind == TokenKind::KwUnion || kind == TokenKind::KwEnum;
 }
 
-// Starts an expression in the v0.1 grammar.
+bool isCompositeKeyword(TokenKind kind) noexcept {
+    return kind == TokenKind::KwStruct || kind == TokenKind::KwUnion ||
+           kind == TokenKind::KwEnum;
+}
+
+// Starts an expression in the v0.2 grammar.
 bool isExprStart(TokenKind kind) noexcept {
     switch (kind) {
         case TokenKind::IntLit:
@@ -57,6 +66,8 @@ bool isExprStart(TokenKind kind) noexcept {
         case TokenKind::True:
         case TokenKind::False:
         case TokenKind::Null:
+        case TokenKind::StrLit:
+        case TokenKind::CharLit:
         case TokenKind::Identifier:
         case TokenKind::LParen:
         case TokenKind::Minus:
@@ -106,6 +117,9 @@ std::string describeToken(const Token& token) {
         case TokenKind::Identifier: return "identifier";
         case TokenKind::IntLit: return "integer literal";
         case TokenKind::FloatLit: return "float literal";
+        case TokenKind::StrLit: return "string literal";
+        case TokenKind::CharLit: return "char literal";
+        case TokenKind::Dot: return "'.'";
         case TokenKind::True: return "'true'";
         case TokenKind::False: return "'false'";
         case TokenKind::Null: return "'null'";
@@ -254,6 +268,36 @@ public:
         }
         while (!peek().is(TokenKind::Eof)) {
             const std::size_t before = position_;
+            // v0.2 top-level declarations: extern function declarations
+            // and composite type declarations. A composite keyword is a
+            // declaration only in `struct N {` form; otherwise it is the
+            // elaborated type reference of an ordinary declaration.
+            if (peek().is(TokenKind::KwExtern)) {
+                std::unique_ptr<AstNode> externDecl = parseExternFnDecl();
+                if (externDecl) {
+                    unit->decls.push_back(std::move(externDecl));
+                } else {
+                    skipToDeclarationStart();
+                }
+                if (position_ == before && !peek().is(TokenKind::Eof)) {
+                    advance();  // progress guarantee
+                }
+                continue;
+            }
+            if (isCompositeKeyword(peek().kind) && recordDeclFollows()) {
+                std::unique_ptr<AstNode> recordDecl =
+                    peek().is(TokenKind::KwEnum) ? parseEnumDecl()
+                                                 : parseRecordDecl();
+                if (recordDecl) {
+                    unit->decls.push_back(std::move(recordDecl));
+                } else {
+                    skipToDeclarationStart();
+                }
+                if (position_ == before && !peek().is(TokenKind::Eof)) {
+                    advance();  // progress guarantee
+                }
+                continue;
+            }
             if (!isTypeStart(peek().kind)) {
                 reportError(diag::DiagCode::ParserExpectedDeclaration,
                             "expected a declaration, found " + describeToken(peek()));
@@ -340,6 +384,21 @@ private:
             return true;
         }
         return false;
+    }
+
+    // Bounds-checked lookahead; the final Eof token saturates.
+    const Token& peekAhead(std::size_t k) const noexcept {
+        if (position_ + k < tokens_.size()) {
+            return tokens_[position_ + k];
+        }
+        return tokens_.back();
+    }
+
+    // A composite keyword is a type DECLARATION when spelled
+    // `struct|union|enum Name {` (two-token lookahead).
+    bool recordDeclFollows() const noexcept {
+        return peekAhead(1).is(TokenKind::Identifier) &&
+               peekAhead(2).is(TokenKind::LBrace);
     }
 
     source::SourceSpan spanFrom(std::uint32_t startOffset) const noexcept {
@@ -454,6 +513,28 @@ private:
         if (isPrimKeyword(peek().kind)) {
             type.prim = primFromKeyword(peek().kind);
             advance();
+        } else if (isCompositeKeyword(peek().kind)) {
+            // Elaborated composite reference (v0.2): `struct N` / `union N`
+            // / `enum N`. Bare-name references are deferred with `type`
+            // aliases (recorded decision).
+            const char* keyword = peek().is(TokenKind::KwStruct) ? "struct"
+                                : peek().is(TokenKind::KwUnion) ? "union"
+                                                                : "enum";
+            switch (peek().kind) {
+                case TokenKind::KwStruct: type.compositeKind = CompositeRef::Struct; break;
+                case TokenKind::KwUnion: type.compositeKind = CompositeRef::Union; break;
+                default: type.compositeKind = CompositeRef::Enum; break;
+            }
+            advance();
+            if (!peek().is(TokenKind::Identifier)) {
+                reportError(diag::DiagCode::ParserExpectedType,
+                            std::string("expected a type name after '") + keyword +
+                                "', found " + describeToken(peek()));
+                return std::nullopt;
+            }
+            type.isCompositeRef = true;
+            type.compositeName = std::string(peek().text);
+            advance();
         } else if (peek().is(TokenKind::KwAuto) && mode.allowAuto) {
             type.isAuto = true;
             advance();
@@ -486,43 +567,65 @@ private:
         return type;
     }
 
-    std::unique_ptr<FunctionDecl> parseFunction(AstTypeRef returnType, const Token& nameToken,
-                                                std::uint32_t startOffset,
-                                                const source::SourceSpan& openParen) {
-        auto function = std::make_unique<FunctionDecl>();
-        function->returnType = std::move(returnType);
-        function->name = std::string(nameToken.text);
-        function->nameSpan = nameToken.span;
-        advance();  // '(' — caller verified
+    // Postfix array declarator suffixes: `[N][M]...`. v0.2: the extent must
+    // be an integer literal (constants/expressions are not in the subset).
+    std::optional<std::vector<std::uint64_t>> parseArrayDims() {
+        std::vector<std::uint64_t> dims;
+        while (peek().is(TokenKind::LBracket)) {
+            const Token openBracket = peek();
+            advance();
+            if (!peek().is(TokenKind::IntLit)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "expected an integer constant for the array size, found " +
+                                describeToken(peek()));
+                return std::nullopt;
+            }
+            dims.push_back(peek().intValue);
+            advance();
+            if (!expectClose(TokenKind::RBracket, '[', ']', openBracket.span)) {
+                return std::nullopt;
+            }
+        }
+        return dims;
+    }
+
+    // Parameter list through the closing ')'. Shared by function and extern
+    // declarations. Array declarators on parameters are parsed and recorded;
+    // the semantic layer rejects them (recorded v0.2 restriction).
+    std::optional<std::vector<ParamDecl>> parseParamList(
+        const source::SourceSpan& openParen) {
+        std::vector<ParamDecl> params;
         if (!peek().is(TokenKind::RParen)) {
             while (true) {
                 if (!isTypeStart(peek().kind)) {
                     reportError(diag::DiagCode::ParserExpectedType,
                                 "expected a parameter type, found " + describeToken(peek()));
-                    skipToParenClose();
-                    return nullptr;
+                    return std::nullopt;
                 }
                 const std::uint32_t paramStart = peek().span.offset;
                 std::optional<AstTypeRef> paramType = parseTypeSpec(TypeMode::concrete());
                 if (!paramType) {
-                    skipToParenClose();
-                    return nullptr;
+                    return std::nullopt;
                 }
                 if (!peek().is(TokenKind::Identifier)) {
                     reportError(diag::DiagCode::ParserUnexpectedToken,
                                 "expected a parameter name, found " + describeToken(peek()));
-                    skipToParenClose();
-                    return nullptr;
+                    return std::nullopt;
                 }
                 const Token paramName = peek();
                 advance();
+                std::optional<std::vector<std::uint64_t>> dims = parseArrayDims();
+                if (!dims) {
+                    return std::nullopt;
+                }
                 ParamDecl param;
                 param.kind = AstKind::ParamDecl;
                 param.type = std::move(*paramType);
                 param.name = std::string(paramName.text);
                 param.nameSpan = paramName.span;
+                param.arrayDims = std::move(*dims);
                 param.span = spanFrom(paramStart);
-                function->params.push_back(std::move(param));
+                params.push_back(std::move(param));
                 if (accept(TokenKind::Comma)) {
                     continue;
                 }
@@ -533,10 +636,264 @@ private:
             reportAt(diag::DiagCode::ParserUnexpectedToken, peek().span,
                      "expected ',' or ')', found " + describeToken(peek()),
                      {diag::DiagnosticNote{openParen, "matching '(' opened here"}});
-            skipToParenClose();
-            return nullptr;
+            return std::nullopt;
         }
         advance();  // ')'
+        return params;
+    }
+
+    // `extern "C" ret name(params);` — v0.2 supports the "C" convention
+    // only (Design §21.1; recorded decision).
+    std::unique_ptr<ExternFnDecl> parseExternFnDecl() {
+        const std::uint32_t startOffset = peek().span.offset;
+        advance();  // 'extern'
+        if (!peek().is(TokenKind::StrLit) || peek().strValue != "C") {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "expected \"C\" after 'extern', found " + describeToken(peek()));
+            return nullptr;
+        }
+        advance();  // "C"
+        if (!isTypeStart(peek().kind)) {
+            reportError(diag::DiagCode::ParserExpectedType,
+                        "expected a return type in the extern declaration, found " +
+                            describeToken(peek()));
+            return nullptr;
+        }
+        std::optional<AstTypeRef> returnType = parseTypeSpec(TypeMode::concrete());
+        if (!returnType) {
+            return nullptr;
+        }
+        if (!peek().is(TokenKind::Identifier)) {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "expected a function name in the extern declaration, found " +
+                            describeToken(peek()));
+            return nullptr;
+        }
+        const Token nameToken = peek();
+        advance();
+        if (!peek().is(TokenKind::LParen)) {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "expected '(' after the extern function name, found " +
+                            describeToken(peek()));
+            return nullptr;
+        }
+        const source::SourceSpan openParen = peek().span;
+        advance();
+        std::optional<std::vector<ParamDecl>> params = parseParamList(openParen);
+        if (!params) {
+            return nullptr;
+        }
+        if (!expect(TokenKind::Semicolon, "';' after the extern declaration")) {
+            return nullptr;
+        }
+        auto decl = std::make_unique<ExternFnDecl>();
+        decl->kind = AstKind::ExternFnDecl;
+        decl->convention = "C";
+        decl->returnType = std::move(*returnType);
+        decl->name = std::string(nameToken.text);
+        decl->nameSpan = nameToken.span;
+        decl->params = std::move(*params);
+        decl->span = spanFrom(startOffset);
+        return decl;
+    }
+
+    // One struct/union field: `type name dims ;` (auto is not a field
+    // type; `const` fields are parsed and rejected by the semantic layer).
+    std::optional<FieldDecl> parseFieldDecl() {
+        const std::uint32_t startOffset = peek().span.offset;
+        if (!isTypeStart(peek().kind)) {
+            reportError(diag::DiagCode::ParserExpectedType,
+                        "expected a field type, found " + describeToken(peek()));
+            return std::nullopt;
+        }
+        std::optional<AstTypeRef> type = parseTypeSpec(TypeMode::concrete());
+        if (!type) {
+            return std::nullopt;
+        }
+        if (!peek().is(TokenKind::Identifier)) {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "expected a field name, found " + describeToken(peek()));
+            return std::nullopt;
+        }
+        const Token nameToken = peek();
+        advance();
+        std::optional<std::vector<std::uint64_t>> dims = parseArrayDims();
+        if (!dims) {
+            return std::nullopt;
+        }
+        if (!expect(TokenKind::Semicolon, "';' after the field")) {
+            return std::nullopt;
+        }
+        FieldDecl field;
+        field.type = std::move(*type);
+        field.name = std::string(nameToken.text);
+        field.nameSpan = nameToken.span;
+        field.arrayDims = std::move(*dims);
+        field.span = spanFrom(startOffset);
+        return field;
+    }
+
+    // `struct|union Name { fields };` — current token is the keyword.
+    // Composite declarations are top-level only in v0.2 (recorded
+    // decision; the statement grammar has no declaration form).
+    std::unique_ptr<AstNode> parseRecordDecl() {
+        const std::uint32_t startOffset = peek().span.offset;
+        const bool isUnion = peek().is(TokenKind::KwUnion);
+        const char* keyword = isUnion ? "union" : "struct";
+        advance();
+        if (!peek().is(TokenKind::Identifier)) {
+            reportError(diag::DiagCode::ParserExpectedType,
+                        std::string("expected a name after '") + keyword + "', found " +
+                            describeToken(peek()));
+            return nullptr;
+        }
+        const Token nameToken = peek();
+        advance();
+        if (!peek().is(TokenKind::LBrace)) {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        std::string("expected '{' to open the ") + keyword + " body, found " +
+                            describeToken(peek()));
+            return nullptr;
+        }
+        const Token openBrace = peek();
+        advance();
+        std::vector<FieldDecl> fields;
+        while (true) {
+            if (peek().is(TokenKind::RBrace)) {
+                advance();
+                break;
+            }
+            if (peek().is(TokenKind::Eof)) {
+                reportAt(diag::DiagCode::ParserUnclosedDelimiter, peek().span,
+                         "unclosed '{'", {{openBrace.span, "opened here"}});
+                return nullptr;
+            }
+            const std::size_t before = position_;
+            std::optional<FieldDecl> field = parseFieldDecl();
+            if (field) {
+                fields.push_back(std::move(*field));
+            } else {
+                skipToStatementBoundary();
+            }
+            if (position_ == before && !peek().is(TokenKind::RBrace) &&
+                !peek().is(TokenKind::Eof)) {
+                advance();  // progress guarantee
+            }
+        }
+        if (!expect(TokenKind::Semicolon, "';' after the declaration")) {
+            return nullptr;
+        }
+        if (isUnion) {
+            auto decl = std::make_unique<UnionDecl>();
+            decl->kind = AstKind::UnionDecl;
+            decl->name = std::string(nameToken.text);
+            decl->nameSpan = nameToken.span;
+            decl->fields = std::move(fields);
+            decl->span = spanFrom(startOffset);
+            return decl;
+        }
+        auto decl = std::make_unique<StructDecl>();
+        decl->kind = AstKind::StructDecl;
+        decl->name = std::string(nameToken.text);
+        decl->nameSpan = nameToken.span;
+        decl->fields = std::move(fields);
+        decl->span = spanFrom(startOffset);
+        return decl;
+    }
+
+    // `enum Name { A, B = 3, C };` — enumerators are bare names with an
+    // optional explicit integer value; auto-numbering and duplicate
+    // renumbering rules are semantic-layer decisions.
+    std::unique_ptr<AstNode> parseEnumDecl() {
+        const std::uint32_t startOffset = peek().span.offset;
+        advance();  // 'enum'
+        if (!peek().is(TokenKind::Identifier)) {
+            reportError(diag::DiagCode::ParserExpectedType,
+                        "expected a name after 'enum', found " + describeToken(peek()));
+            return nullptr;
+        }
+        const Token nameToken = peek();
+        advance();
+        if (!peek().is(TokenKind::LBrace)) {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "expected '{' to open the enum body, found " + describeToken(peek()));
+            return nullptr;
+        }
+        const Token openBrace = peek();
+        advance();
+        std::vector<EnumeratorDecl> enumerators;
+        while (true) {
+            if (peek().is(TokenKind::RBrace)) {
+                advance();
+                break;
+            }
+            if (peek().is(TokenKind::Eof)) {
+                reportAt(diag::DiagCode::ParserUnclosedDelimiter, peek().span,
+                         "unclosed '{'", {{openBrace.span, "opened here"}});
+                return nullptr;
+            }
+            if (!peek().is(TokenKind::Identifier)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "expected an enumerator name, found " + describeToken(peek()));
+                return nullptr;
+            }
+            EnumeratorDecl enumerator;
+            enumerator.name = std::string(peek().text);
+            enumerator.span = peek().span;
+            advance();
+            if (accept(TokenKind::Assign)) {
+                if (!peek().is(TokenKind::IntLit)) {
+                    reportError(diag::DiagCode::ParserUnexpectedToken,
+                                "expected an integer literal after '=', found " +
+                                    describeToken(peek()));
+                    return nullptr;
+                }
+                enumerator.explicitValue = peek().intValue;
+                advance();
+            }
+            enumerators.push_back(std::move(enumerator));
+            if (accept(TokenKind::Comma)) {
+                continue;
+            }
+            if (peek().is(TokenKind::RBrace)) {
+                advance();
+                break;
+            }
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "expected ',' or '}' in the enum body, found " +
+                            describeToken(peek()));
+            return nullptr;
+        }
+        if (enumerators.empty()) {
+            reportError(diag::DiagCode::ParserUnexpectedToken,
+                        "an enum requires at least one enumerator");
+            return nullptr;
+        }
+        if (!expect(TokenKind::Semicolon, "';' after the declaration")) {
+            return nullptr;
+        }
+        auto decl = std::make_unique<EnumDecl>();
+        decl->kind = AstKind::EnumDecl;
+        decl->name = std::string(nameToken.text);
+        decl->nameSpan = nameToken.span;
+        decl->enumerators = std::move(enumerators);
+        decl->span = spanFrom(startOffset);
+        return decl;
+    }
+
+    std::unique_ptr<FunctionDecl> parseFunction(AstTypeRef returnType, const Token& nameToken,
+                                                std::uint32_t startOffset,
+                                                const source::SourceSpan& openParen) {
+        auto function = std::make_unique<FunctionDecl>();
+        function->returnType = std::move(returnType);
+        function->name = std::string(nameToken.text);
+        function->nameSpan = nameToken.span;
+        advance();  // '(' — caller verified
+        std::optional<std::vector<ParamDecl>> params = parseParamList(openParen);
+        if (!params) {
+            return nullptr;
+        }
+        function->params = std::move(*params);
         if (!peek().is(TokenKind::LBrace)) {
             reportError(diag::DiagCode::ParserUnexpectedToken,
                         "expected '{' to open the function body, found " +
@@ -571,6 +928,12 @@ private:
         global->type = std::move(type);
         global->name = std::string(nameToken.text);
         global->nameSpan = nameToken.span;
+        std::optional<std::vector<std::uint64_t>> dims = parseArrayDims();
+        if (!dims) {
+            skipToDeclarationStart();
+            return nullptr;
+        }
+        global->arrayDims = std::move(*dims);
         if (accept(TokenKind::Assign)) {
             std::unique_ptr<AstNode> init = parseExpression();
             if (!init) {
@@ -722,6 +1085,11 @@ private:
         var->type = std::move(*type);
         var->name = std::string(nameToken.text);
         var->nameSpan = nameToken.span;
+        std::optional<std::vector<std::uint64_t>> dims = parseArrayDims();
+        if (!dims) {
+            return nullptr;  // reported; caller synchronizes
+        }
+        var->arrayDims = std::move(*dims);
         if (accept(TokenKind::Assign)) {
             std::unique_ptr<AstNode> init = parseExpression();
             if (!init) {
@@ -973,7 +1341,10 @@ private:
         }
         while (peek().is(TokenKind::KwAs)) {
             advance();
-            if (!isPrimKeyword(peek().kind)) {
+            // v0.2: a cast target is a primitive or an enum reference
+            // (enum<->integer conversions; struct/union casts are not in
+            // the subset and are rejected here).
+            if (!isPrimKeyword(peek().kind) && !peek().is(TokenKind::KwEnum)) {
                 reportError(diag::DiagCode::ParserExpectedType,
                             "expected a type after 'as', found " + describeToken(peek()));
                 return nullptr;
@@ -1045,6 +1416,28 @@ private:
                 expr = std::move(indexNode);
                 continue;
             }
+            if (peek().is(TokenKind::Dot)) {
+                // v0.2 member access `base.name`. On pointers the spelled
+                // form is `(*p).x`; `->` is deferred (recorded decision).
+                const Token dot = peek();
+                advance();
+                if (!peek().is(TokenKind::Identifier)) {
+                    reportError(diag::DiagCode::ParserExpectedExpression,
+                                "expected a field name after '.', found " +
+                                    describeToken(peek()));
+                    return nullptr;
+                }
+                const Token field = peek();
+                advance();
+                auto member = std::make_unique<Member>();
+                member->kind = AstKind::Member;
+                member->span = joinSpans(expr->span, field.span);
+                member->base = std::move(expr);
+                member->member = std::string(field.text);
+                member->memberSpan = field.span;
+                expr = std::move(member);
+                continue;
+            }
             return expr;
         }
     }
@@ -1082,6 +1475,22 @@ private:
                 auto literal = std::make_unique<NullLit>();
                 literal->kind = AstKind::NullLit;
                 literal->span = token.span;
+                advance();
+                return literal;
+            }
+            case TokenKind::StrLit: {
+                auto literal = std::make_unique<StrLit>();
+                literal->kind = AstKind::StrLit;
+                literal->span = token.span;
+                literal->value = token.strValue;
+                advance();
+                return literal;
+            }
+            case TokenKind::CharLit: {
+                auto literal = std::make_unique<CharLit>();
+                literal->kind = AstKind::CharLit;
+                literal->span = token.span;
+                literal->value = token.intValue;
                 advance();
                 return literal;
             }

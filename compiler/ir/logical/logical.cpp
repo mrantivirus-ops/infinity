@@ -63,8 +63,9 @@ const LNode& at(const LogicalModule& module, NodeId id) noexcept {
 
 // A TypeId is interned iff the table has a record for it. The table exposes
 // no size; info() answers the shared void record for every non-interned id.
-// TypeId 1 is the genuine `void`, pointer records have kind Pointer, and no
-// primitive record other than TypeId 1 has prim Void.
+// TypeId 1 is the genuine `void`, pointer records have kind Pointer, and
+// v0.2 composite records (struct/union/enum/array) are interned by
+// construction; no primitive record other than TypeId 1 has prim Void.
 bool interned(const ir::TypeTable& types, TypeId id) {
     const std::uint32_t value = static_cast<std::uint32_t>(id);
     if (value == 0) {
@@ -74,12 +75,17 @@ bool interned(const ir::TypeTable& types, TypeId id) {
         return true;
     }
     const ir::TypeRecord& record = types.info(id);
-    return record.kind == ir::TypeKind::Pointer || record.prim != ir::PrimKind::Void;
+    if (record.kind != ir::TypeKind::Prim) {
+        return true;  // Pointer, Struct, Union, Enum, Array
+    }
+    return record.prim != ir::PrimKind::Void;
 }
 
 bool knownOp(LOp op) noexcept {
     switch (op) {
         case LOp::Module: case LOp::Function: case LOp::Param:
+        case LOp::StructDecl: case LOp::UnionDecl: case LOp::EnumDecl:
+        case LOp::ExternFn:
         case LOp::VarDecl: case LOp::GlobalDecl: case LOp::Assign:
         case LOp::ExprStmt: case LOp::If: case LOp::While: case LOp::For:
         case LOp::Block: case LOp::Return: case LOp::Break: case LOp::Continue:
@@ -87,22 +93,24 @@ bool knownOp(LOp op) noexcept {
         case LOp::SymRead: case LOp::AddrOf: case LOp::Deref:
         case LOp::PtrOffset: case LOp::PtrDiff: case LOp::Conv: case LOp::Unary:
         case LOp::Binary: case LOp::LogicalAnd: case LOp::LogicalOr:
-        case LOp::Call: case LOp::CastAs: case LOp::Index:
+        case LOp::Call: case LOp::CastAs: case LOp::Index: case LOp::Member:
             return true;
     }
     return false;
 }
 
 // §29.10: "every value expression has a valid semantic type". Declaration
-// nodes carry their declared type; Function carries its return type.
+// nodes carry their declared type; Function/ExternFn carry their return type.
 bool typedOp(LOp op) noexcept {
     switch (op) {
         case LOp::Function: case LOp::Param: case LOp::VarDecl: case LOp::GlobalDecl:
+        case LOp::StructDecl: case LOp::UnionDecl: case LOp::EnumDecl:
+        case LOp::ExternFn:
         case LOp::LitInt: case LOp::LitFloat: case LOp::LitBool: case LOp::LitNull:
         case LOp::SymRead: case LOp::AddrOf: case LOp::Deref: case LOp::PtrOffset:
         case LOp::PtrDiff: case LOp::Conv: case LOp::Unary: case LOp::Binary:
         case LOp::LogicalAnd: case LOp::LogicalOr: case LOp::Call: case LOp::CastAs:
-        case LOp::Index:
+        case LOp::Index: case LOp::Member:
             return true;
         case LOp::Module: case LOp::Assign: case LOp::ExprStmt: case LOp::If:
         case LOp::While: case LOp::For: case LOp::Block: case LOp::Return:
@@ -124,9 +132,10 @@ bool statementOp(LOp op) noexcept {
     }
 }
 
-// The three ops that have place forms (§29.5).
+// The ops that have place forms (§29.5).
 bool placeCapableOp(LOp op) noexcept {
-    return op == LOp::SymRead || op == LOp::Deref || op == LOp::Index;
+    return op == LOp::SymRead || op == LOp::Deref || op == LOp::Index ||
+           op == LOp::Member;
 }
 
 bool knownConvKind(semantic::ConvKind kind) noexcept {
@@ -136,6 +145,7 @@ bool knownConvKind(semantic::ConvKind kind) noexcept {
         case semantic::ConvKind::VoidPtrToObjPtr:
         case semantic::ConvKind::Qualification:
         case semantic::ConvKind::ExplicitAs:
+        case semantic::ConvKind::ArrayToPointer:
             return true;
     }
     return false;
@@ -146,6 +156,10 @@ std::string_view opName(LOp op) noexcept {
         case LOp::Module: return "Module";
         case LOp::Function: return "Function";
         case LOp::Param: return "Param";
+        case LOp::StructDecl: return "StructDecl";
+        case LOp::UnionDecl: return "UnionDecl";
+        case LOp::EnumDecl: return "EnumDecl";
+        case LOp::ExternFn: return "ExternFn";
         case LOp::VarDecl: return "VarDecl";
         case LOp::GlobalDecl: return "GlobalDecl";
         case LOp::Assign: return "Assign";
@@ -174,6 +188,7 @@ std::string_view opName(LOp op) noexcept {
         case LOp::Call: return "Call";
         case LOp::CastAs: return "CastAs";
         case LOp::Index: return "Index";
+        case LOp::Member: return "Member";
     }
     return "Unknown";
 }
@@ -185,6 +200,7 @@ std::string_view convKindName(semantic::ConvKind kind) noexcept {
         case semantic::ConvKind::VoidPtrToObjPtr: return "voidptr_to_obj";
         case semantic::ConvKind::Qualification: return "qualify";
         case semantic::ConvKind::ExplicitAs: return "explicit_as";
+        case semantic::ConvKind::ArrayToPointer: return "array_to_ptr";
     }
     return "unknown";
 }
@@ -305,6 +321,24 @@ private:
         return true;
     }
 
+    // v0.2: the pre-decay type of an expression (§4.4). When semantic
+    // analysis recorded an array-to-pointer decay at this node, the IR node
+    // keeps the array type and the decay becomes the explicit Conv wrapper
+    // (§29.7); every other node uses its checked type unchanged.
+    bool preDecayType(const AstNode* ast, TypeId& out) {
+        const auto it = analysis_.conversions.find(ast);
+        if (it != analysis_.conversions.end() &&
+            it->second.kind == semantic::ConvKind::ArrayToPointer) {
+            if (!ir::valid(it->second.from)) {
+                fail(ast->span, "decay record has an invalid source type");
+                return false;
+            }
+            out = it->second.from;
+            return true;
+        }
+        return typeOf(ast, out);
+    }
+
     // §29.7: every conversion chosen by semantic analysis becomes an explicit
     // Conv node, even when the source syntax omits a cast. Identity records
     // state "no conversion" and produce no node.
@@ -343,6 +377,8 @@ private:
 
     NodeId buildFunction(const frontend::FunctionDecl& decl);
     NodeId buildGlobal(const frontend::GlobalVarDecl& decl);
+    NodeId buildTypeDecl(const AstNode& decl);
+    NodeId buildExternFn(const AstNode& decl);
     NodeId buildVarDecl(const AstNode& decl, LOp op);
     NodeId buildStmt(const AstNode* stmt);
     NodeId buildBlock(const frontend::Block& block);
@@ -355,6 +391,8 @@ private:
     NodeId buildCompoundAssign(const frontend::CompoundAssign& assign);
     NodeId buildCall(const frontend::Call& call);
     NodeId buildIndex(const frontend::Index& index);
+    NodeId buildMember(const frontend::Member& member,
+                       bool placeContext = false);
     NodeId buildUnary(const frontend::Unary& unary);
     NodeId buildBinary(const frontend::Binary& binary);
 
@@ -374,13 +412,47 @@ private:
 
 std::unique_ptr<LogicalModule> Builder::build() {
     std::vector<NodeId> topLevel;
+    // v0.2: string-literal globals are emitted before every source
+    // declaration so their SymRead references are always defined before
+    // use in construction order (§29.10), regardless of where the literal
+    // first appeared. Order follows analysis_.stringData (first use),
+    // which is deterministic.
+    for (const auto& [symbol, bytes] : analysis_.stringData) {
+        const semantic::VarInfo* var = symbolInfo(symbol);
+        if (var == nullptr || !ir::valid(var->type)) {
+            fail(tu_.span, "string-literal symbol has no declaration record");
+            return nullptr;
+        }
+        LNode node;
+        node.op = LOp::GlobalDecl;
+        node.type = var->type;  // u8[len+1]; the data lives in stringData
+        node.symbol = symbol;
+        node.category = LValueCategory::ReadOnlyPlace;  // const global
+        node.span = var->span;
+        topLevel.push_back(emit(std::move(node)));
+    }
     for (const std::unique_ptr<AstNode>& decl : tu_.decls) {
-        if (decl->kind == AstKind::FunctionDecl) {
-            topLevel.push_back(buildFunction(static_cast<const frontend::FunctionDecl&>(*decl)));
-        } else if (decl->kind == AstKind::GlobalVarDecl) {
-            topLevel.push_back(buildGlobal(static_cast<const frontend::GlobalVarDecl&>(*decl)));
-        } else {
-            fail(decl->span, "top-level declaration kind is not representable in LogicalIR");
+        switch (decl->kind) {
+            case AstKind::FunctionDecl:
+                topLevel.push_back(
+                    buildFunction(static_cast<const frontend::FunctionDecl&>(*decl)));
+                break;
+            case AstKind::GlobalVarDecl:
+                topLevel.push_back(
+                    buildGlobal(static_cast<const frontend::GlobalVarDecl&>(*decl)));
+                break;
+            case AstKind::StructDecl:
+            case AstKind::UnionDecl:
+            case AstKind::EnumDecl:
+                topLevel.push_back(buildTypeDecl(*decl));
+                break;
+            case AstKind::ExternFnDecl:
+                topLevel.push_back(buildExternFn(*decl));
+                break;
+            default:
+                fail(decl->span,
+                     "top-level declaration kind is not representable in LogicalIR");
+                return nullptr;
         }
         if (failed_) {
             return nullptr;
@@ -396,7 +468,57 @@ std::unique_ptr<LogicalModule> Builder::build() {
     auto module = std::make_unique<LogicalModule>();
     module->nodes = std::move(nodes_);
     module->root = rootId;
+    module->stringData = analysis_.stringData;
     return module;
+}
+
+NodeId Builder::buildTypeDecl(const AstNode& decl) {
+    // v0.2 composite declaration node (§4.3): carries the type identity
+    // and provenance; member names/types live in the TypeTable.
+    const auto it = analysis_.declaredTypeIds.find(&decl);
+    if (it == analysis_.declaredTypeIds.end() || !ir::valid(it->second)) {
+        fail(decl.span, "composite declaration has no resolved type identity");
+        return NodeId::Invalid;
+    }
+    LNode node;
+    switch (decl.kind) {
+        case AstKind::StructDecl: node.op = LOp::StructDecl; break;
+        case AstKind::UnionDecl: node.op = LOp::UnionDecl; break;
+        case AstKind::EnumDecl: node.op = LOp::EnumDecl; break;
+        default:
+            fail(decl.span, "declaration kind is not a composite declaration");
+            return NodeId::Invalid;
+    }
+    node.type = it->second;
+    node.category = LValueCategory::Value;
+    node.span = decl.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildExternFn(const AstNode& decl) {
+    // v0.2 extern declaration (§21.1): the signature lives in FuncInfo
+    // (resolved FunctionId); the node carries provenance and return type.
+    // No parameters are lowered: extern parameters bind no storage.
+    const auto& externDecl = static_cast<const frontend::ExternFnDecl&>(decl);
+    const semantic::FuncInfo* info = nullptr;
+    for (const semantic::FuncInfo& candidate : analysis_.functions) {
+        if (candidate.isExtern && candidate.name == externDecl.name &&
+            candidate.span == externDecl.nameSpan) {
+            info = &candidate;
+            break;
+        }
+    }
+    if (info == nullptr || !ir::valid(info->id)) {
+        fail(decl.span, "extern declaration has no resolved function record");
+        return NodeId::Invalid;
+    }
+    LNode node;
+    node.op = LOp::ExternFn;
+    node.type = info->returnType;
+    node.function = info->id;
+    node.category = LValueCategory::Value;
+    node.span = decl.span;
+    return emit(std::move(node));
 }
 
 source::SourceSpan Builder::moduleSpan() const {
@@ -761,7 +883,7 @@ NodeId Builder::buildIndex(const frontend::Index& index) {
     const NodeId element = buildExpr(index.index.get());
     if (failed_) return NodeId::Invalid;
     TypeId type{};
-    if (!typeOf(&index, type)) {
+    if (!preDecayType(&index, type)) {
         return NodeId::Invalid;
     }
     LNode node;
@@ -773,13 +895,48 @@ NodeId Builder::buildIndex(const frontend::Index& index) {
     return wrapConversion(emit(std::move(node)), &index);
 }
 
+NodeId Builder::buildMember(const frontend::Member& member, bool placeContext) {
+    // v0.2 `base.field` (§4.3). The base lowers in place context (§29.5):
+    // the field is addressed through the base place. intImm carries the
+    // member index; member identity resolves through the TypeTable.
+    const NodeId base = buildPlace(member.base.get());
+    if (failed_) return NodeId::Invalid;
+    TypeId type{};
+    if (!preDecayType(&member, type)) return NodeId::Invalid;
+    const std::int64_t index =
+        types_.memberIndex(at(nodes_, base).type, member.member);
+    if (index < 0) {
+        fail(member.memberSpan,
+             "member '" + member.member + "' does not resolve on its base type");
+        return NodeId::Invalid;
+    }
+    LNode node;
+    node.op = LOp::Member;
+    node.type = type;
+    node.intImm = index;
+    node.category = LValueCategory::Value;  // load of the member
+    if (placeContext) {
+        // Place-ness propagates from the base place (semantic analysis
+        // recorded it on the Member node's category chain).
+        const LNode& baseNode = at(nodes_, base);
+        if (baseNode.category == LValueCategory::ReadOnlyPlace) {
+            node.category = LValueCategory::ReadOnlyPlace;
+        } else {
+            node.category = LValueCategory::WritablePlace;
+        }
+    }
+    node.operands = {base};
+    node.span = member.span;
+    return wrapConversion(emit(std::move(node)), &member);
+}
+
 NodeId Builder::buildUnary(const frontend::Unary& unary) {
     switch (unary.op) {
         case frontend::UnaryOp::Deref: {
             const NodeId pointer = buildExpr(unary.operand.get());
             if (failed_) return NodeId::Invalid;
             TypeId type{};
-            if (!typeOf(&unary, type)) return NodeId::Invalid;
+            if (!preDecayType(&unary, type)) return NodeId::Invalid;
             LNode node;
             node.op = LOp::Deref;
             node.type = type;
@@ -936,6 +1093,9 @@ NodeId Builder::buildPlace(const AstNode* expr) {
             node.span = index.span;
             return emit(std::move(node));
         }
+        case AstKind::Member:
+            return buildMember(static_cast<const frontend::Member&>(*expr),
+                               /*placeContext=*/true);
         default:
             fail(expr->span, "assignment target is not a place");
             return NodeId::Invalid;
@@ -986,9 +1146,63 @@ NodeId Builder::buildExpr(const AstNode* expr) {
             node.span = expr->span;
             return wrapConversion(emit(std::move(node)), expr);
         }
+        case AstKind::CharLit: {
+            // v0.2: char literal is a u8 byte value (recorded typing
+            // decision); it lowers as an integer literal.
+            const auto& lit = static_cast<const frontend::CharLit&>(*expr);
+            TypeId type{};
+            if (!typeOf(expr, type)) return NodeId::Invalid;
+            LNode node;
+            node.op = LOp::LitInt;
+            node.type = type;
+            node.intImm = static_cast<std::int64_t>(lit.value);
+            node.span = lit.span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::StrLit: {
+            // v0.2: the literal is the decay of a synthesized const global
+            // (recorded decision): SymRead of the string global with the
+            // array type, then the explicit ArrayToPointer conversion.
+            const auto& lit = static_cast<const frontend::StrLit&>(*expr);
+            const auto symIt = analysis_.stringSymbols.find(&lit);
+            if (symIt == analysis_.stringSymbols.end() ||
+                !ir::valid(symIt->second)) {
+                fail(lit.span, "string literal has no synthesized symbol");
+                return NodeId::Invalid;
+            }
+            const semantic::VarInfo* var = symbolInfo(symIt->second);
+            if (var == nullptr || !ir::valid(var->type)) {
+                fail(lit.span, "string-literal symbol has no declaration record");
+                return NodeId::Invalid;
+            }
+            LNode node;
+            node.op = LOp::SymRead;
+            node.type = var->type;  // u8[len+1]; decay wraps as a Conv
+            node.symbol = symIt->second;
+            node.category = LValueCategory::Value;
+            node.span = lit.span;
+            return wrapConversion(emit(std::move(node)), expr);
+        }
+        case AstKind::Member:
+            return buildMember(static_cast<const frontend::Member&>(*expr));
         case AstKind::Ident: {
             // Value use: the read of the symbol's current value (§29.5).
             const auto& ident = static_cast<const frontend::Ident&>(*expr);
+            // v0.2: enumerator constants fold to typed literals (recorded
+            // decision; §27.4 compile-time values are resolved by the
+            // front end).
+            if (analysis_.resolvedSymbols.find(expr) == analysis_.resolvedSymbols.end()) {
+                const auto enumIt = analysis_.enumConstants.find(ident.name);
+                if (enumIt != analysis_.enumConstants.end()) {
+                    LNode node;
+                    node.op = LOp::LitInt;
+                    node.type = enumIt->second.enumType;
+                    node.intImm = enumIt->second.value;
+                    node.category = LValueCategory::Value;
+                    node.span = ident.span;
+                    return wrapConversion(emit(std::move(node)), expr);
+                }
+            }
             const auto it = analysis_.resolvedSymbols.find(&ident);
             if (it == analysis_.resolvedSymbols.end() || !ir::valid(it->second)) {
                 fail(ident.span, "identifier reference was not resolved");
@@ -999,7 +1213,7 @@ NodeId Builder::buildExpr(const AstNode* expr) {
                 return NodeId::Invalid;
             }
             TypeId type{};
-            if (!typeOf(expr, type)) return NodeId::Invalid;
+            if (!preDecayType(expr, type)) return NodeId::Invalid;
             LNode node;
             node.op = LOp::SymRead;
             node.type = type;
@@ -1282,6 +1496,54 @@ void Checker::checkNode(NodeId id) {
             }
             break;
         }
+        case LOp::StructDecl:
+        case LOp::UnionDecl:
+        case LOp::EnumDecl: {
+            // v0.2 composite declaration: type identity and provenance;
+            // member identity lives in the TypeTable.
+            if (!ir::valid(node.type)) {
+                add(id, "composite declaration has no type identity");
+                break;
+            }
+            const ir::TypeRecord& record = types_.info(node.type);
+            bool matches = false;
+            if (node.op == LOp::StructDecl) {
+                matches = record.kind == ir::TypeKind::Struct;
+            } else if (node.op == LOp::UnionDecl) {
+                matches = record.kind == ir::TypeKind::Union;
+            } else {
+                matches = record.kind == ir::TypeKind::Enum;
+            }
+            if (!matches) {
+                add(id, "composite declaration type kind does not match the node");
+            }
+            if (!node.operands.empty()) {
+                add(id, "composite declaration must not have operands");
+            }
+            break;
+        }
+        case LOp::ExternFn: {
+            if (!ir::valid(node.function)) {
+                add(id, "extern declaration has no FunctionId");
+                break;
+            }
+            const semantic::FuncInfo* info = functionInfo(node.function);
+            if (info == nullptr) {
+                add(id, "extern function id " + std::to_string(raw(node.function)) +
+                            " does not resolve to a function (stale FunctionId)");
+                break;
+            }
+            if (!info->isExtern) {
+                add(id, "extern declaration names a non-extern function");
+            }
+            if (ir::valid(node.type) && node.type != info->returnType) {
+                add(id, "extern declaration type does not match the return type");
+            }
+            if (!node.operands.empty()) {
+                add(id, "extern declaration must not have operands");
+            }
+            break;
+        }
         case LOp::VarDecl:
         case LOp::GlobalDecl: {
             if (!ir::valid(node.symbol)) {
@@ -1313,6 +1575,22 @@ void Checker::checkNode(NodeId id) {
                 if (init != nullptr && ir::valid(init->type) && ir::valid(node.type) &&
                     init->type != node.type) {
                     add(id, "initializer type does not match the declared type");
+                }
+            }
+            // v0.2: string-literal globals carry their data in
+            // module.stringData; the declared type must be u8[len+1].
+            for (const auto& [dataSymbol, bytes] : module_.stringData) {
+                if (dataSymbol == node.symbol) {
+                    const ir::TypeRecord& record = types_.info(node.type);
+                    if (record.kind != ir::TypeKind::Array ||
+                        record.elem != types_.prim(ir::PrimKind::U8) ||
+                        record.count != bytes.size() + 1) {
+                        add(id, "string-literal global type does not match its data");
+                    }
+                    if (node.category != LValueCategory::ReadOnlyPlace) {
+                        add(id, "string-literal global must be a read-only place");
+                    }
+                    break;
                 }
             }
             break;
@@ -1445,8 +1723,11 @@ void Checker::checkNode(NodeId id) {
             }
             break;  // loop nesting checked in the walk
         case LOp::LitInt:
-            if (ir::valid(node.type) && !types_.isIntegral(node.type)) {
-                add(id, "integer literal must have an integral type");
+            // v0.2: enumerator constants fold to LitInt with their
+            // nominal enum type (recorded decision).
+            if (ir::valid(node.type) && !types_.isIntegral(node.type) &&
+                !types_.isEnum(node.type)) {
+                add(id, "integer literal must have an integral or enum type");
             }
             break;
         case LOp::LitFloat:
@@ -1592,6 +1873,40 @@ void Checker::checkNode(NodeId id) {
             }
             break;
         }
+        case LOp::Member: {
+            // v0.2 `base.field`: operand[0] is a struct/union place,
+            // intImm is the member index, type is the member type.
+            if (node.operands.size() != 1) {
+                add(id, "member access must have exactly one base operand");
+                break;
+            }
+            const LNode* base = operand(0);
+            if (base == nullptr) break;
+            if (!ir::valid(base->type) ||
+                (!types_.isStruct(base->type) && !types_.isUnion(base->type))) {
+                add(id, "member access base must be a struct or union place");
+                break;
+            }
+            const ir::TypeRecord& record = types_.info(base->type);
+            if (node.intImm < 0 ||
+                node.intImm >= static_cast<std::int64_t>(record.members.size())) {
+                add(id, "member index is out of range for the base type");
+                break;
+            }
+            if (ir::valid(node.type) &&
+                node.type != record.members[static_cast<std::size_t>(node.intImm)]) {
+                add(id, "member access type does not match the field type");
+            }
+            if (node.category != LValueCategory::Value &&
+                !placeCapableOp(LOp::Member)) {
+                add(id, "member place category is invalid");
+            }
+            if (node.category != LValueCategory::Value &&
+                base->category == LValueCategory::Value) {
+                add(id, "member place requires a place base");
+            }
+            break;
+        }
         case LOp::Conv: {
             if (node.operands.size() != 1) {
                 add(id, "conversion must have exactly one operand");
@@ -1600,8 +1915,25 @@ void Checker::checkNode(NodeId id) {
             checkValueOperand(id, 0, "conversion operand");
             if (!knownConvKind(node.convKind)) {
                 add(id, "conversion kind is not a defined ConvKind");
-            } else if (node.convKind == semantic::ConvKind::Identity) {
+                break;
+            }
+            if (node.convKind == semantic::ConvKind::Identity) {
                 add(id, "conversion node must not record an identity conversion");
+            } else if (node.convKind == semantic::ConvKind::ArrayToPointer) {
+                // v0.2 §4.4: array place decays to a pointer to its
+                // element type.
+                const LNode* array = operand(0);
+                if (array != nullptr && ir::valid(array->type) &&
+                    ir::valid(node.type)) {
+                    const ir::TypeRecord& arrayRecord = types_.info(array->type);
+                    const ir::TypeRecord& pointerRecord = types_.info(node.type);
+                    if (arrayRecord.kind != ir::TypeKind::Array ||
+                        pointerRecord.kind != ir::TypeKind::Pointer ||
+                        pointerRecord.pointee != arrayRecord.elem ||
+                        pointerRecord.pointeeConst) {
+                        add(id, "array decay must produce a pointer to the element type");
+                    }
+                }
             }
             break;
         }
@@ -1935,6 +2267,9 @@ std::string dump(const LogicalModule& module, const ir::TypeTable& types) {
             out += " imm=";
             out += (node.op == LOp::Unary) ? unaryOpName(node.intImm)
                                            : binaryOpName(node.intImm);
+        } else if (node.op == LOp::Member) {
+            out += " idx=";
+            out += std::to_string(node.intImm);
         }
         if (node.op == LOp::Conv || node.op == LOp::CastAs) {
             out += " conv=";
@@ -1955,6 +2290,14 @@ std::string dump(const LogicalModule& module, const ir::TypeTable& types) {
         out += std::to_string(node.span.offset);
         out += ':';
         out += std::to_string(node.span.length);
+        out += '\n';
+    }
+    // v0.2 string-literal data section: one line per synthesized global.
+    for (const auto& [symbol, bytes] : module.stringData) {
+        out += "str sym=";
+        out += std::to_string(raw(symbol));
+        out += " data=";
+        out += frontend::debugEscapeBytes(bytes);
         out += '\n';
     }
     return out;

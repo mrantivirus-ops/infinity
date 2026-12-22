@@ -20,17 +20,21 @@ namespace infinity::frontend {
 enum class TokenKind : std::uint8_t {
     // Literals
     IntLit, FloatLit, True, False, Null,
+    StrLit, CharLit,  // v0.2 text/byte literals (Design §4.2 candidates;
+                      // recorded typing decisions in docs/decisions.md)
     // Names
     Identifier,
     // Primitive type keywords (subset)
     KwVoid, KwBool, KwI8, KwI16, KwI32, KwI64,
     KwU8, KwU16, KwU32, KwU64, KwF32, KwF64, KwSize, KwUintptr,
+    // Composite type keywords (v0.2 systems foundation, Design §4.3)
+    KwStruct, KwUnion, KwEnum,
     // Other keywords
     KwIf, KwElse, KwWhile, KwFor, KwReturn, KwBreak, KwContinue,
-    KwConst, KwAuto, KwAs,
+    KwConst, KwAuto, KwAs, KwExtern,
     // Punctuation and operators
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
-    Semicolon, Comma,
+    Semicolon, Comma, Dot,
     Plus, Minus, Star, Slash, Percent,
     Amp, Pipe, Caret, Tilde,
     Less, Greater, LessEq, GreaterEq, EqEq, NotEq,
@@ -48,9 +52,13 @@ struct Token {
     TokenKind kind{TokenKind::Eof};
     source::SourceSpan span{};
     std::string_view text{};     // slice of the file buffer
-    std::uint64_t intValue{0};   // valid when kind == IntLit
+    std::uint64_t intValue{0};   // valid when kind == IntLit or CharLit
     double floatValue{0.0};      // valid when kind == FloatLit
     Radix radix{Radix::Decimal}; // valid for IntLit
+    // Decoded bytes of a StrLit token (escape sequences resolved); empty
+    // for every other kind. Owns its storage because decoding escapes
+    // produces bytes that differ from the source slice. v0.2 additive.
+    std::string strValue{};
 
     [[nodiscard]] bool is(TokenKind k) const noexcept { return kind == k; }
     [[nodiscard]] bool isOneOf(TokenKind a, TokenKind b) const noexcept {
@@ -76,5 +84,10 @@ LexerOutput tokenize(const source::SourceManager&, source::FileId,
 
 // Deterministic token rendering used by golden tests and dumps.
 [[nodiscard]] std::string tokenDebugText(const Token&);
+
+// Deterministic rendering of literal byte content, shared by the token,
+// AST, and IR dump surfaces: printable ASCII as-is, the documented escape
+// set reversed, every other byte as \xNN (v0.2).
+[[nodiscard]] std::string debugEscapeBytes(std::string_view bytes);
 
 }  // namespace infinity::frontend

@@ -501,24 +501,23 @@ INF_TEST(lexer_invalid_escape_and_character) {
     INF_CHECK_EQ(c2.d(0).code, diag::DiagCode::LexerInvalidEscape);
     INF_CHECK(kindsAre(c2, {TokenKind::Identifier}));
 
-    // Invalid ASCII characters.
+    // Invalid ASCII characters. v0.2: '.' is the member-access token, so
+    // it is no longer in the invalid set (docs/decisions.md v0.2).
     Case c3;
     c3.lex("a @ # $ ? ` .");
     INF_CHECK(c3.out.hasErrors);
-    INF_CHECK_EQ(c3.errors(), 6u);
-    for (std::size_t i = 0; i < 6; ++i) {
+    INF_CHECK_EQ(c3.errors(), 5u);
+    for (std::size_t i = 0; i < 5; ++i) {
         INF_CHECK_EQ(c3.d(i).code, diag::DiagCode::LexerInvalidCharacter);
     }
-    INF_CHECK(kindsAre(c3, {TokenKind::Identifier}));
+    INF_CHECK(kindsAre(c3, {TokenKind::Identifier, TokenKind::Dot}));
 
-    // A dot that begins no float is an invalid character.
+    // A dot that begins no float is the member-access dot (v0.2 surface).
     Case c4;
     c4.lex("..x");
-    INF_CHECK(c4.out.hasErrors);
-    INF_CHECK_EQ(c4.errors(), 2u);
-    INF_CHECK_EQ(c4.d(0).code, diag::DiagCode::LexerInvalidCharacter);
-    INF_CHECK_EQ(c4.d(1).code, diag::DiagCode::LexerInvalidCharacter);
-    INF_CHECK(kindsAre(c4, {TokenKind::Identifier}));
+    INF_CHECK(!c4.out.hasErrors);
+    INF_CHECK(kindsAre(c4, {TokenKind::Dot, TokenKind::Dot,
+                          TokenKind::Identifier}));
 }
 
 INF_TEST(lexer_span_lines_and_columns) {
@@ -721,4 +720,56 @@ INF_TEST(lexer_program_golden_kinds) {
     INF_CHECK_EQ(c.errors(), 0u);
     INF_CHECK_MSG(kindsAre(c, expected), "golden kind sequence mismatch");
     INF_CHECK(isKind(c, expected.size(), TokenKind::Eof));
+}
+
+// v0.2 text literals (Design §14.1 deferred set; docs/decisions.md v0.2).
+INF_TEST(lexer_string_and_char_literals) {
+    Case c1;
+    c1.lex("\"hi\\n\\t\\x41\" 'a' '\\n' '\\0'");
+    INF_CHECK(!c1.out.hasErrors);
+    INF_CHECK(c1.t(0).is(TokenKind::StrLit));
+    INF_CHECK(c1.t(0).strValue == std::string("hi\n\t\x41"));
+    INF_CHECK(c1.t(1).is(TokenKind::CharLit));
+    INF_CHECK_EQ(c1.t(1).intValue, 97u);   // 'a'
+    INF_CHECK(c1.t(2).is(TokenKind::CharLit));
+    INF_CHECK_EQ(c1.t(2).intValue, 10u);   // '\n'
+    INF_CHECK(c1.t(3).is(TokenKind::CharLit));
+    INF_CHECK_EQ(c1.t(3).intValue, 0u);    // '\0'
+    INF_CHECK(kindsAre(c1, {TokenKind::StrLit, TokenKind::CharLit,
+                           TokenKind::CharLit, TokenKind::CharLit}));
+
+    // Deterministic debug rendering round-trips the documented escapes.
+    Case c2;
+    c2.lex("\"a\\\"b\\\\c\"");
+    INF_CHECK(frontend::tokenDebugText(c2.t(0)) == "StrLit \"a\\\"b\\\\c\"");
+
+    // Unterminated string: one diagnostic, token still emitted.
+    Case c3;
+    c3.lex("\"oops");
+    INF_CHECK(c3.out.hasErrors);
+    INF_CHECK_EQ(c3.errors(), 1u);
+    INF_CHECK_EQ(c3.d(0).code, diag::DiagCode::LexerUnterminatedString);
+    INF_CHECK(c3.t(0).is(TokenKind::StrLit));
+
+    // \x requires at least one hex digit; unknown escapes are reported and
+    // taken literally (recovery).
+    Case c4;
+    c4.lex("\"\\xzz\"");
+    INF_CHECK(c4.out.hasErrors);
+    INF_CHECK_EQ(c4.d(0).code, diag::DiagCode::LexerInvalidEscape);
+    INF_CHECK(c4.t(0).strValue == std::string("zz"));
+
+    // Multi-byte and empty char literals are rejected.
+    Case c5;
+    c5.lex("'ab' ''");
+    INF_CHECK_EQ(c5.errors(), 2u);
+    INF_CHECK_EQ(c5.d(0).code, diag::DiagCode::LexerMalformedCharLiteral);
+    INF_CHECK_EQ(c5.d(1).code, diag::DiagCode::LexerMalformedCharLiteral);
+
+    // v0.2 keywords are distinct tokens.
+    Case c6;
+    c6.lex("struct union enum extern");
+    INF_CHECK(!c6.out.hasErrors);
+    INF_CHECK(kindsAre(c6, {TokenKind::KwStruct, TokenKind::KwUnion,
+                           TokenKind::KwEnum, TokenKind::KwExtern}));
 }

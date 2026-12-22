@@ -94,6 +94,75 @@
       "actual_result": "unsat",
       "evidence_class": "candidate",
       "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-LAY-001",
+      "file": "verification/z3/vcs/vc-0005-struct-layout.smt2",
+      "query_sha256": "9f2348b5761b7e407f03257c1921654f8d93772588e229c3d818a290e44ed803",
+      "description": "Native struct layout rule (Design v0.4 \u00a736.3) - under the",
+      "source": "compiler/target/target_model.cpp (layoutOfType, struct case) and",
+      "logic": "QF_NIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "field sizes are non-negative integers, field alignments are",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-LAY-002",
+      "file": "verification/z3/vcs/vc-0006-union-layout.smt2",
+      "query_sha256": "fa7a02312f832045b41af42a59ee2282576991c1ce76f6b4a5ecc4b1bde8835c",
+      "description": "Native union layout rule (Design v0.4 \u00a736.4) - the union",
+      "source": "compiler/target/target_model.cpp (layoutOfType, union case)",
+      "logic": "QF_NIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "member sizes are non-negative integers; member alignments are",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-LAY-003",
+      "file": "verification/z3/vcs/vc-0007-array-layout.smt2",
+      "query_sha256": "ccceb16b5c0a65b3d07ac38161f65025967be0863618abc7fe4f0dbb9928ca6b",
+      "description": "Array layout rule (Design v0.4 \u00a736.5) - the total size is",
+      "source": "compiler/target/target_model.cpp (layoutOfType, array case) and",
+      "logic": "QF_NIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "the stride is a positive integer (element allocation size),",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
     }
   ]
 }

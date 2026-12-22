@@ -48,6 +48,11 @@ enum class SOp : std::uint16_t {
     Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr,
     Neg, Not, BitNot,
     Cmp, Cast, PtrOffset, PtrDiff,
+    MemberAddr,   // v0.2: address of a struct/union field (§4.3); data[0]
+                  // is the struct pointer, intImm is the member index, the
+                  // result is a pointer to the member type. Pure address
+                  // computation (§31.7: the accesses, not the address,
+                  // carry the memory effect).
     // Value merges (§31.6)
     Phi,          // value merge at control merges
     // Memory (§31.7)
@@ -94,6 +99,9 @@ struct SGraph {
 struct SoNModule {
     std::vector<std::pair<ir::FunctionId, SGraph>> functions;
     std::vector<std::pair<ir::SymbolId, ir::TypeId>> globals;
+    // v0.2 string-literal data backing the synthesized const-global
+    // symbols; same content and order as the HIR module's stringData.
+    std::vector<std::pair<ir::SymbolId, std::string>> stringData;
 };
 
 // HIR -> SoN lowering (§27.6: convert structured control into graph control

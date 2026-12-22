@@ -12,6 +12,7 @@
 // IC23-PX: no exceptions, RAII, strict diagnostics.
 #include "compiler/semantic/semantic.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -36,9 +37,14 @@ using frontend::BoolLit;
 using frontend::Break;
 using frontend::Call;
 using frontend::CastAs;
+using frontend::CharLit;
 using frontend::CompoundAssign;
 using frontend::Continue;
+using frontend::EnumDecl;
+using frontend::EnumeratorDecl;
 using frontend::ExprStmt;
+using frontend::ExternFnDecl;
+using frontend::FieldDecl;
 using frontend::FloatLit;
 using frontend::For;
 using frontend::FunctionDecl;
@@ -47,13 +53,17 @@ using frontend::Ident;
 using frontend::If;
 using frontend::Index;
 using frontend::IntLit;
+using frontend::Member;
 using frontend::NullLit;
 using frontend::ParamDecl;
 using frontend::Paren;
 using frontend::Return;
+using frontend::StrLit;
+using frontend::StructDecl;
 using frontend::TranslationUnit;
 using frontend::Unary;
 using frontend::UnaryOp;
+using frontend::UnionDecl;
 using frontend::VarDecl;
 using frontend::While;
 
@@ -122,10 +132,12 @@ private:
         bool isVar{false};
         ir::SymbolId symbol{ir::SymbolId::Invalid};
         ir::FunctionId function{ir::FunctionId::Invalid};
+        const EnumConstInfo* enumConst{nullptr};  // v0.2 enumerator
     };
 
-    // Lexical lookup: innermost variable scope outward, then the function
-    // namespace (user functions and builtins). Locals may shadow functions.
+    // Lexical lookup: innermost variable scope outward, then enumerator
+    // constants, then the function namespace (user functions, externs, and
+    // builtins). Locals may shadow enumerators and functions.
     Found lookup(const std::string& name) const {
         Found out;
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
@@ -137,6 +149,13 @@ private:
                 return out;
             }
         }
+        const auto en = result_->enumConstants.find(name);
+        if (en != result_->enumConstants.end()) {
+            out.found = true;
+            out.isVar = false;
+            out.enumConst = &en->second;
+            return out;
+        }
         const auto fn = functionNames_.find(name);
         if (fn != functionNames_.end()) {
             out.found = true;
@@ -147,14 +166,67 @@ private:
     }
 
     // ---- types ---------------------------------------------------------------
-    ir::TypeId resolveTypeRef(const AstTypeRef& ref) const {
-        ir::TypeId t = types_.prim(ref.prim);
+    // Resolves a source type reference to a TypeId. Composite references
+    // resolve through the declared-type registry; unknown names are
+    // diagnosed. v0.2: `span` locates the diagnostic.
+    ir::TypeId resolveTypeRef(const AstTypeRef& ref, source::SourceSpan span) {
+        ir::TypeId base = ir::TypeId::Invalid;
+        if (ref.isCompositeRef) {
+            const auto it = compositeTypes_.find(ref.compositeName);
+            if (it == compositeTypes_.end()) {
+                errorAt(diag::DiagCode::SemanticUnknownName, span,
+                        "unknown type '" + ref.compositeName + "'");
+                return ir::TypeId::Invalid;
+            }
+            base = it->second;
+        } else {
+            base = types_.prim(ref.prim);
+        }
         for (std::uint8_t i = 0; i < ref.pointerDepth; ++i) {
             // `const T*` qualifies the base pointee (Design §3.2); repeated
             // asterisks are plain indirection levels (§4.4).
-            t = types_.pointerTo(t, i == 0 && ref.isConstPointer);
+            base = types_.pointerTo(base, i == 0 && ref.isConstPointer);
         }
-        return t;
+        return base;
+    }
+
+    // Applies postfix array declarator dims (Design §4.4:
+    // `i32 m[4][5]` is array 4 of array 5 of i32). Counts must be in
+    // [1, 2^32-1]; total-size overflow is detected later by the layout
+    // service's u32 saturation rule (recorded in docs/decisions.md).
+    ir::TypeId applyDims(ir::TypeId base, const std::vector<std::uint64_t>& dims,
+                         source::SourceSpan span) {
+        if (dims.empty()) {
+            return base;
+        }
+        ir::TypeId type = base;
+        for (std::size_t i = dims.size(); i-- > 0;) {
+            if (dims[i] == 0 || dims[i] > 0xFFFFFFFFULL) {
+                errorAt(diag::DiagCode::SemanticBadArraySize, span,
+                        "array size must be a positive constant that fits the u32 "
+                        "model");
+                return ir::TypeId::Invalid;
+            }
+            type = types_.array(type, dims[i]);
+        }
+        return type;
+    }
+
+    // v0.2 restriction (recorded): aggregates are passed, returned, and
+    // assigned by pointer only; by-value aggregate ABI classification is
+    // deferred with the owner's backend work (§35).
+    bool isAggregate(ir::TypeId t) const {
+        return types_.isStruct(t) || types_.isUnion(t) || types_.isArray(t);
+    }
+
+    void rejectAggregateByValue(ir::TypeId t, source::SourceSpan span,
+                                const std::string& context) {
+        if (isAggregate(t)) {
+            errorAt(diag::DiagCode::SemanticAggregateByValue, span,
+                    context + ": aggregate type '" + typeName(t) +
+                        "' is not passed by value in the v0.2 subset; use a "
+                        "pointer");
+        }
     }
 
     bool isScalar(ir::TypeId t) const {
@@ -198,14 +270,19 @@ private:
         return false;
     }
 
-    // Literal-like source form: IntLit, or Neg applied directly to an IntLit
-    // (`-128` must adapt to i8 even though 128 alone does not).
+    // Literal-like source form: IntLit, CharLit, or Neg applied directly to
+    // an IntLit (`-128` must adapt to i8 even though 128 alone does not).
     std::optional<LiteralValue> literalOf(const AstNode* node) const {
         if (node == nullptr) {
             return std::nullopt;
         }
         if (node->kind == AstKind::IntLit) {
             return LiteralValue{static_cast<const IntLit*>(node)->value, false};
+        }
+        if (node->kind == AstKind::CharLit) {
+            // v0.2: char literals are u8 byte values that adapt like
+            // integer literals (recorded decision).
+            return LiteralValue{static_cast<const CharLit*>(node)->value, false};
         }
         if (node->kind == AstKind::Unary) {
             const auto* u = static_cast<const Unary*>(node);
@@ -320,15 +397,23 @@ private:
     }
 
     // Explicit `as` cast validation (§16.5; docs/decisions.md: numeric and
-    // pointer conversions including integer-pointer via uintptr).
+    // pointer conversions including integer-pointer via uintptr). v0.2:
+    // enum <-> integer conversions are explicit (nominal types never
+    // implicitly mix with integers, recorded decision).
     bool validAsCast(ir::TypeId from, ir::TypeId to) const {
         if (from == to) {
             return true;
         }
-        const bool fromNum = types_.isIntegral(from) || types_.isFloat(from);
-        const bool toNum = types_.isIntegral(to) || types_.isFloat(to);
+        const bool fromNum = types_.isIntegral(from) || types_.isFloat(from) ||
+                             types_.isEnum(from);
+        const bool toNum = types_.isIntegral(to) || types_.isFloat(to) ||
+                           types_.isEnum(to);
         if (fromNum && toNum) {
-            return true;  // numeric <-> numeric (incl. narrowing, by request)
+            // enum<->enum of different nominal types is not a numeric cast.
+            const bool bothEnums = types_.isEnum(from) && types_.isEnum(to);
+            if (!bothEnums) {
+                return true;
+            }
         }
         if (types_.isPointer(from) && types_.isPointer(to)) {
             return true;  // any pointer <-> pointer (incl. void*)
@@ -360,9 +445,14 @@ private:
 
     // ---- pass A: registration ---------------------------------------------
     void registerBuiltins();
+    void registerCompositeNames();
+    void defineComposites();
+    void registerEnums();
+    void registerExterns();
     void registerFunction(const FunctionDecl& fn);
     void registerGlobal(const GlobalVarDecl& g);
     bool declareGlobalName(const std::string& name, source::SourceSpan span);
+    bool declareTypeName(const std::string& name, source::SourceSpan span);
 
     // ---- pass B/C: checking ----------------------------------------------
     void checkGlobalInit(const GlobalVarDecl& g);
@@ -375,7 +465,9 @@ private:
     void analyzeFor(const For& node);
     void checkReturn(const Return& node);
 
-    ir::TypeId analyzeExpr(const AstNode* node, bool suppressUninitRead = false);
+    ir::TypeId analyzeExpr(const AstNode* node, bool suppressUninitRead = false,
+                           bool asPlace = false);
+    ir::TypeId analyzeExprInner(const AstNode* node, bool suppressUninitRead);
     ir::TypeId analyzeIdent(const Ident& node, bool suppressUninitRead);
     ir::TypeId analyzeUnary(const Unary& node);
     ir::TypeId analyzeBinary(const Binary& node);
@@ -383,8 +475,19 @@ private:
     ir::TypeId analyzeCompoundAssign(const CompoundAssign& node);
     ir::TypeId analyzeCall(const Call& node);
     ir::TypeId analyzeIndex(const Index& node);
+    ir::TypeId analyzeMember(const Member& node);
     ir::TypeId analyzeCast(const CastAs& node);
     ir::TypeId analyzeCondition(const AstNode* cond);
+
+    // v0.2: array-to-pointer decay (Design §4.4) applied where an
+    // expression's value is consumed. Assignment targets pass asPlace and
+    // are checked for aggregate assignment instead.
+    ir::TypeId decayIfNeeded(const AstNode* node, ir::TypeId t);
+
+    // v0.2: synthesizes the const-global backing of a string literal
+    // (recorded decision: literals are u8* to immutable NUL-terminated
+    // static data).
+    void internString(const StrLit& node);
 
     // Definite-assignment helpers (docs/decisions.md: warning, not error).
     void markAssigned(const AstNode* placeChain);
@@ -405,9 +508,19 @@ private:
     std::vector<VarInfo> symbols_;              // SymbolId N -> symbols_[N-1]
     std::vector<char> assigned_;                // parallel to symbols_
     std::vector<std::pair<const FunctionDecl*, ir::FunctionId>> userFunctions_;
+    // v0.2 composite/enum/string state (mirrors into result_).
+    std::unordered_map<std::string, ir::TypeId> compositeTypes_;
+    std::unordered_set<std::string> definedComposites_;
+    std::unordered_map<std::string, ir::SymbolId> stringDedup_;  // bytes -> symbol
+    std::uint32_t stringCount_{0};
 
     ir::TypeId currentReturn_{ir::TypeId::Invalid};
     int loopDepth_{0};
+    // v0.2: set while analyzing a plain-assignment target. The base place
+    // of a member/index store is an address computation, not a value read
+    // (docs/decisions.md definite-assignment row); dereference operands
+    // still read the pointer value and keep the warning.
+    bool inAssignTarget_{false};
 };
 
 // ---- pass A ------------------------------------------------------------------
@@ -453,17 +566,249 @@ bool Analyzer::declareGlobalName(const std::string& name, source::SourceSpan spa
                 "redefinition of '" + name + "'", std::move(notes));
         return false;
     }
+    // v0.2: enumerators are ordinary identifiers (recorded decision).
+    const auto en = result_->enumConstants.find(name);
+    if (en != result_->enumConstants.end()) {
+        errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                "redefinition of enumerator '" + name + "'");
+        return false;
+    }
     return true;
 }
 
+// Composite type names occupy their own tag namespace (recorded v0.2
+// decision, C-family tag rule): a struct name never collides with a
+// function or variable name.
+bool Analyzer::declareTypeName(const std::string& name, source::SourceSpan span) {
+    const auto prev = compositeTypes_.find(name);
+    if (prev != compositeTypes_.end()) {
+        std::vector<diag::DiagnosticNote> notes;
+        notes.push_back({span, "previous declaration here"});
+        errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                "redefinition of composite type '" + name + "'", std::move(notes));
+        return false;
+    }
+    return true;
+}
+
+void Analyzer::registerCompositeNames() {
+    for (const auto& decl : unit_.decls) {
+        if (decl == nullptr) {
+            continue;
+        }
+        const AstKind kind = decl->kind;
+        if (kind != AstKind::StructDecl && kind != AstKind::UnionDecl &&
+            kind != AstKind::EnumDecl) {
+            continue;
+        }
+        std::string name;
+        source::SourceSpan span{};
+        if (kind == AstKind::StructDecl) {
+            const auto& s = static_cast<const StructDecl&>(*decl);
+            name = s.name;
+            span = s.nameSpan;
+        } else if (kind == AstKind::UnionDecl) {
+            const auto& u = static_cast<const UnionDecl&>(*decl);
+            name = u.name;
+            span = u.nameSpan;
+        } else {
+            const auto& e = static_cast<const EnumDecl&>(*decl);
+            name = e.name;
+            span = e.nameSpan;
+        }
+        if (declareTypeName(name, span)) {
+            const ir::TypeKind kind2 =
+                kind == AstKind::StructDecl
+                    ? ir::TypeKind::Struct
+                    : (kind == AstKind::UnionDecl ? ir::TypeKind::Union
+                                                  : ir::TypeKind::Enum);
+            const ir::TypeId id = types_.declareComposite(kind2, name);
+            compositeTypes_.emplace(name, id);
+            result_->declaredTypes.emplace(name, id);
+            result_->declaredTypeIds.emplace(decl.get(), id);
+        }
+    }
+}
+
+void Analyzer::defineComposites() {
+    for (const auto& decl : unit_.decls) {
+        if (decl == nullptr) {
+            continue;
+        }
+        if (decl->kind != AstKind::StructDecl && decl->kind != AstKind::UnionDecl) {
+            continue;
+        }
+        const bool isUnion = decl->kind == AstKind::UnionDecl;
+        const std::string& recordName =
+            isUnion ? static_cast<const UnionDecl&>(*decl).name
+                    : static_cast<const StructDecl&>(*decl).name;
+        const std::vector<FieldDecl>& recordFields =
+            isUnion ? static_cast<const UnionDecl&>(*decl).fields
+                    : static_cast<const StructDecl&>(*decl).fields;
+        const auto idIt = result_->declaredTypeIds.find(decl.get());
+        if (idIt == result_->declaredTypeIds.end()) {
+            continue;  // duplicate name; already diagnosed
+        }
+        const ir::TypeId id = idIt->second;
+        if (recordFields.empty()) {
+            // Recorded v0.2 decision: empty composites are rejected (the
+            // size of an empty struct is an OPEN design point, §14.3; a
+            // zero-size aggregate would break the frame-object model).
+            errorAt(diag::DiagCode::SemanticTypeMismatch, decl->span,
+                    "composite '" + recordName + "' must have at least one field");
+            continue;
+        }
+        std::vector<ir::TypeId> memberTypes;
+        std::vector<std::string> memberNames;
+        memberTypes.reserve(recordFields.size());
+        memberNames.reserve(recordFields.size());
+        for (const FieldDecl& field : recordFields) {
+            if (field.type.isAuto) {
+                errorAt(diag::DiagCode::SemanticAutoNeedsInit, field.nameSpan,
+                        "'auto' is not a valid field type");
+                continue;
+            }
+            if (field.type.isConst) {
+                // Recorded v0.2 restriction: const fields are deferred with
+                // the object model (§14.3); they would need per-field
+                // mutability rules.
+                errorAt(diag::DiagCode::SemanticTypeMismatch, field.nameSpan,
+                        "const fields are not in the v0.2 subset");
+            }
+            ir::TypeId ft = resolveTypeRef(field.type, field.nameSpan);
+            ft = applyDims(ft, field.arrayDims, field.nameSpan);
+            if (ft == ir::TypeId::Invalid) {
+                continue;
+            }
+            // By-value members must be complete: a composite member type
+            // must already be fully defined here (no recursion by value).
+            if (field.type.pointerDepth == 0) {
+                const ir::TypeRecord& fr = types_.info(ft);
+                const bool memberComposite =
+                    fr.kind == ir::TypeKind::Struct || fr.kind == ir::TypeKind::Union;
+                if (memberComposite && !definedComposites_.count(fr.name)) {
+                    errorAt(diag::DiagCode::SemanticIncompleteType, field.nameSpan,
+                            "field '" + field.name + "' has incomplete type '" +
+                                typeName(ft) + "'");
+                    continue;
+                }
+            }
+            const auto dup = std::find(memberNames.begin(), memberNames.end(),
+                                       field.name);
+            if (dup != memberNames.end()) {
+                errorAt(diag::DiagCode::SemanticDuplicateDefinition, field.nameSpan,
+                        "duplicate field '" + field.name + "' in '" + recordName +
+                            "'");
+                continue;
+            }
+            memberTypes.push_back(ft);
+            memberNames.push_back(field.name);
+        }
+        types_.defineComposite(id, std::move(memberTypes), std::move(memberNames));
+        definedComposites_.insert(recordName);
+    }
+}
+
+void Analyzer::registerEnums() {
+    for (const auto& decl : unit_.decls) {
+        if (decl == nullptr || decl->kind != AstKind::EnumDecl) {
+            continue;
+        }
+        const auto& e = static_cast<const EnumDecl&>(*decl);
+        const auto idIt = result_->declaredTypeIds.find(decl.get());
+        if (idIt == result_->declaredTypeIds.end()) {
+            continue;  // duplicate name; already diagnosed
+        }
+        // Recorded decisions: enumerators are ordinary identifiers; values
+        // auto-increment from the previous enumerator; explicit values must
+        // fit the i32 representation; duplicate values are permitted.
+        std::int64_t next = 0;
+        for (const EnumeratorDecl& enumerator : e.enumerators) {
+            if (enumerator.explicitValue.has_value()) {
+                if (*enumerator.explicitValue > 0x7FFFFFFFULL) {
+                    errorAt(diag::DiagCode::SemanticTypeMismatch, enumerator.span,
+                            "enumerator '" + enumerator.name +
+                                "' is out of the i32 enum range");
+                } else {
+                    next = static_cast<std::int64_t>(*enumerator.explicitValue);
+                }
+            } else if (next > 0x7FFFFFFFLL) {
+                errorAt(diag::DiagCode::SemanticTypeMismatch, enumerator.span,
+                        "enumerator '" + enumerator.name +
+                            "' is out of the i32 enum range");
+            }
+            if (result_->enumConstants.count(enumerator.name) != 0 ||
+                scopes_[0].vars.count(enumerator.name) != 0 ||
+                functionNames_.count(enumerator.name) != 0) {
+                errorAt(diag::DiagCode::SemanticDuplicateDefinition, enumerator.span,
+                        "redefinition of '" + enumerator.name + "'");
+            } else {
+                result_->enumConstants.emplace(
+                    enumerator.name, EnumConstInfo{idIt->second, next});
+            }
+            ++next;
+        }
+    }
+}
+
+void Analyzer::registerExterns() {
+    for (const auto& decl : unit_.decls) {
+        if (decl == nullptr || decl->kind != AstKind::ExternFnDecl) {
+            continue;
+        }
+        const auto& e = static_cast<const ExternFnDecl&>(*decl);
+        ir::TypeId ret = resolveTypeRef(e.returnType, e.nameSpan);
+        if (ret != ir::TypeId::Invalid) {
+            rejectAggregateByValue(ret, e.nameSpan,
+                                   "extern function '" + e.name + "' return type");
+        }
+        std::vector<ir::TypeId> paramTypes;
+        std::vector<std::string> paramNames;
+        for (const ParamDecl& p : e.params) {
+            ir::TypeId pt = resolveTypeRef(p.type, p.nameSpan);
+            if (!p.arrayDims.empty()) {
+                errorAt(diag::DiagCode::SemanticBadArraySize, p.nameSpan,
+                        "array parameters are not in the v0.2 subset; declare a "
+                        "pointer parameter");
+                pt = applyDims(pt, p.arrayDims, p.nameSpan);
+            }
+            if (pt != ir::TypeId::Invalid) {
+                rejectAggregateByValue(pt, p.nameSpan,
+                                       "parameter '" + p.name + "' of '" + e.name + "'");
+            }
+            paramTypes.push_back(pt);
+            paramNames.push_back(p.name);
+        }
+        FuncInfo info;
+        info.id =
+            ir::FunctionId(static_cast<std::uint32_t>(result_->functions.size() + 1));
+        info.name = e.name;
+        info.returnType = ret;
+        info.paramTypes = std::move(paramTypes);
+        info.paramNames = std::move(paramNames);
+        info.decl = nullptr;
+        info.span = e.nameSpan;
+        info.isExtern = true;
+        const ir::FunctionId id = info.id;
+        result_->functions.push_back(std::move(info));
+        if (declareGlobalName(e.name, e.nameSpan)) {
+            functionNames_.emplace(e.name, id);
+        }
+    }
+}
+
 void Analyzer::registerFunction(const FunctionDecl& fn) {
-    ir::TypeId ret = resolveTypeRef(fn.returnType);
+    ir::TypeId ret = resolveTypeRef(fn.returnType, fn.nameSpan);
     if (fn.returnType.isAuto) {
         // No initializer exists to infer from (Design §16.3).
         errorAt(diag::DiagCode::SemanticAutoNeedsInit, fn.nameSpan,
                 "'auto' is not a valid return type: a return type has no "
                 "initializer to infer from");
         ret = ir::TypeId::Invalid;
+    }
+    if (ret != ir::TypeId::Invalid) {
+        rejectAggregateByValue(ret, fn.nameSpan,
+                               "function '" + fn.name + "' return type");
     }
 
     std::vector<ir::TypeId> paramTypes;
@@ -472,12 +817,24 @@ void Analyzer::registerFunction(const FunctionDecl& fn) {
     paramNames.reserve(fn.params.size());
     std::unordered_map<std::string, source::SourceSpan> paramSpans;
     for (const ParamDecl& p : fn.params) {
-        ir::TypeId pt = resolveTypeRef(p.type);
+        ir::TypeId pt = resolveTypeRef(p.type, p.nameSpan);
+        if (!p.arrayDims.empty()) {
+            // Recorded v0.2 restriction: array parameters decay explicitly
+            // through a pointer type instead.
+            errorAt(diag::DiagCode::SemanticBadArraySize, p.nameSpan,
+                    "array parameters are not in the v0.2 subset; declare a "
+                    "pointer parameter");
+            pt = applyDims(pt, p.arrayDims, p.nameSpan);
+        }
         if (p.type.isAuto) {
             errorAt(diag::DiagCode::SemanticAutoNeedsInit, p.nameSpan,
                     "'auto' parameter '" + p.name +
                         "' has no initializer to infer from");
             pt = ir::TypeId::Invalid;
+        }
+        if (pt != ir::TypeId::Invalid) {
+            rejectAggregateByValue(pt, p.nameSpan,
+                                   "parameter '" + p.name + "' of '" + fn.name + "'");
         }
         const ir::SymbolId sym =
             addSymbol(p.name, pt, SymbolKind::Param, p.type.isConst, p.nameSpan);
@@ -521,7 +878,15 @@ void Analyzer::registerGlobal(const GlobalVarDecl& g) {
         }
         // Inferred in pass B (declaration order).
     } else {
-        type = resolveTypeRef(g.type);
+        type = resolveTypeRef(g.type, g.nameSpan);
+        type = applyDims(type, g.arrayDims, g.nameSpan);
+        if (type != ir::TypeId::Invalid && isAggregate(type) && g.init != nullptr) {
+            // Recorded v0.2 restriction: aggregate initializers are not in
+            // the subset; aggregate globals are zero-initialized.
+            errorAt(diag::DiagCode::SemanticTypeMismatch, g.nameSpan,
+                    "aggregate global '" + g.name +
+                        "' cannot have an initializer in the v0.2 subset");
+        }
     }
     const ir::SymbolId sym =
         addSymbol(g.name, type, SymbolKind::Global, g.type.isConst, g.nameSpan);
@@ -628,12 +993,21 @@ void Analyzer::declareLocal(const VarDecl& decl) {
             }
         }
     } else {
-        type = resolveTypeRef(decl.type);
+        type = resolveTypeRef(decl.type, decl.nameSpan);
+        type = applyDims(type, decl.arrayDims, decl.nameSpan);
         if (hasInit) {
-            const ir::TypeId vt = analyzeExpr(decl.init.get());
-            checkConversion(decl.init.get(), vt, type,
-                            "initializing '" + decl.name + "'",
-                            diag::DiagCode::SemanticTypeMismatch);
+            if (type != ir::TypeId::Invalid && isAggregate(type)) {
+                // Recorded v0.2 restriction: aggregate initializers are not
+                // in the subset; assign members/elements individually.
+                errorAt(diag::DiagCode::SemanticTypeMismatch, decl.nameSpan,
+                        "aggregate '" + decl.name +
+                            "' cannot have an initializer in the v0.2 subset");
+            } else {
+                const ir::TypeId vt = analyzeExpr(decl.init.get());
+                checkConversion(decl.init.get(), vt, type,
+                                "initializing '" + decl.name + "'",
+                                diag::DiagCode::SemanticTypeMismatch);
+            }
         }
     }
 
@@ -721,6 +1095,14 @@ void Analyzer::checkReturn(const Return& node) {
     if (node.value != nullptr) {
         const ir::TypeId vt = analyzeExpr(node.value.get());
         if (vt == ir::TypeId::Invalid) {
+            return;
+        }
+        if (types_.isStruct(vt) || types_.isUnion(vt)) {
+            // Arrays decayed to pointers by the rvalue rule; aggregates
+            // by value are outside the v0.2 subset (recorded restriction).
+            errorAt(diag::DiagCode::SemanticAggregateByValue, node.span,
+                    "cannot return '" + typeName(vt) +
+                        "' by value in the v0.2 subset");
             return;
         }
         if (types_.isVoid(currentReturn_)) {
@@ -843,6 +1225,13 @@ ir::TypeId Analyzer::analyzeIdent(const Ident& node, bool suppressUninitRead) {
                             : ValueCategory::WritablePlace);
         return var.type;
     }
+    if (found.enumConst != nullptr) {
+        // v0.2: enumerator constant. A compile-time constant of the enum's
+        // nominal type (recorded decision); the IR builder folds it to a
+        // literal.
+        setNode(&node, found.enumConst->enumType, ValueCategory::Value);
+        return found.enumConst->enumType;
+    }
     // Function name in value position: function values are outside the v0.1
     // subset (documented in docs/reports/wave1-semantic.md).
     errorAt(diag::DiagCode::SemanticTypeMismatch, node.span,
@@ -900,7 +1289,9 @@ ir::TypeId Analyzer::analyzeUnary(const Unary& node) {
         setNode(&node, t, ValueCategory::Value);
         return t;
     }
-    const ir::TypeId t = analyzeExpr(operand);
+    const ir::TypeId t = node.op == UnaryOp::AddrOf
+                             ? analyzeExpr(operand, false, /*asPlace=*/true)
+                             : analyzeExpr(operand);
     if (t == ir::TypeId::Invalid) {
         setNode(&node, t, ValueCategory::Value);
         return t;
@@ -1080,6 +1471,14 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
         setNode(&node, lt, ValueCategory::Value);
         return lt;
     }
+    // v0.2: enumerator comparison is legal between values of the SAME
+    // nominal enum type (recorded decision); mixed enums or enum/int
+    // comparisons take an explicit `as` cast first.
+    if (cmpEq && types_.isEnum(lt) && lt == rt) {
+        const ir::TypeId b = types_.prim(ir::PrimKind::Bool);
+        setNode(&node, b, ValueCategory::Value);
+        return b;
+    }
     // Remaining operators: scalar operands. Literal-like operands adapt to
     // the other side's scalar type when lossless (docs/decisions.md rule
     // extended to operator context; recorded in the report).
@@ -1136,7 +1535,10 @@ ir::TypeId Analyzer::analyzeAssign(const Assign& node) {
             break;
         }
     }
-    const ir::TypeId targetType = analyzeExpr(target, directIdent);
+    const bool savedAssignTarget = inAssignTarget_;
+    inAssignTarget_ = true;
+    const ir::TypeId targetType = analyzeExpr(target, directIdent, /*asPlace=*/true);
+    inAssignTarget_ = savedAssignTarget;
     const ir::TypeId valueType = analyzeExpr(node.value.get());
     if (targetType == ir::TypeId::Invalid || valueType == ir::TypeId::Invalid) {
         setNode(&node, targetType == ir::TypeId::Invalid ? ir::TypeId::Invalid
@@ -1146,6 +1548,15 @@ ir::TypeId Analyzer::analyzeAssign(const Assign& node) {
             markAssigned(target);
         }
         return targetType;
+    }
+    if (isAggregate(targetType)) {
+        // Recorded v0.2 restriction: aggregate assignment (including array
+        // assignment) is not in the subset; element/member stores only.
+        errorAt(diag::DiagCode::SemanticAggregateByValue, target->span,
+                "cannot assign to an aggregate of type '" + typeName(targetType) +
+                    "' in the v0.2 subset");
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
     }
     const auto catIt = result_->nodeCategories.find(target);
     const ValueCategory cat =
@@ -1174,7 +1585,10 @@ ir::TypeId Analyzer::analyzeAssign(const Assign& node) {
 
 ir::TypeId Analyzer::analyzeCompoundAssign(const CompoundAssign& node) {
     const AstNode* target = node.target.get();
-    const ir::TypeId targetType = analyzeExpr(target);  // reads the target
+    // Place form: an array/struct target must stay an aggregate so the
+    // scalar checks below reject it (a decayed pointer target would
+    // silently rebind local pointers instead of failing).
+    const ir::TypeId targetType = analyzeExpr(target, false, /*asPlace=*/true);
     const ir::TypeId valueType = analyzeExpr(node.value.get());
     if (targetType == ir::TypeId::Invalid) {
         setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
@@ -1310,6 +1724,14 @@ ir::TypeId Analyzer::analyzeCall(const Call& node) {
         node.args.size() < fn.paramTypes.size() ? node.args.size() : fn.paramTypes.size();
     for (std::size_t i = 0; i < node.args.size(); ++i) {
         const ir::TypeId at = analyzeExpr(node.args[i].get());
+        if (at != ir::TypeId::Invalid &&
+            (types_.isStruct(at) || types_.isUnion(at))) {
+            // Arrays decayed to pointers above; structs/unions by value are
+            // outside the v0.2 subset (recorded restriction).
+            errorAt(diag::DiagCode::SemanticAggregateByValue, node.args[i]->span,
+                    "cannot pass '" + typeName(at) + "' by value in the v0.2 "
+                    "subset; pass a pointer");
+        }
         if (i < count) {
             checkConversion(node.args[i].get(), at, fn.paramTypes[i],
                             "passing argument " + std::to_string(i + 1) + " to '" +
@@ -1322,7 +1744,7 @@ ir::TypeId Analyzer::analyzeCall(const Call& node) {
 }
 
 ir::TypeId Analyzer::analyzeIndex(const Index& node) {
-    const ir::TypeId base = analyzeExpr(node.base.get());
+    const ir::TypeId base = analyzeExpr(node.base.get(), inAssignTarget_);
     const ir::TypeId index = analyzeExpr(node.index.get());
     if (base == ir::TypeId::Invalid || index == ir::TypeId::Invalid) {
         setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
@@ -1362,7 +1784,7 @@ ir::TypeId Analyzer::analyzeCast(const CastAs& node) {
         setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
         return ir::TypeId::Invalid;
     }
-    const ir::TypeId to = resolveTypeRef(node.targetType);
+    const ir::TypeId to = resolveTypeRef(node.targetType, node.span);
     if (from == ir::TypeId::Invalid || to == ir::TypeId::Invalid) {
         setNode(&node, to == ir::TypeId::Invalid ? ir::TypeId::Invalid : to,
                 ValueCategory::Value);
@@ -1383,7 +1805,106 @@ ir::TypeId Analyzer::analyzeCast(const CastAs& node) {
     return to;
 }
 
-ir::TypeId Analyzer::analyzeExpr(const AstNode* node, bool suppressUninitRead) {
+ir::TypeId Analyzer::decayIfNeeded(const AstNode* node, ir::TypeId t) {
+    if (t == ir::TypeId::Invalid || !types_.isArray(t)) {
+        return t;
+    }
+    // Design §4.4: an array place used as a value decays to a pointer to
+    // its first element (pointerTo(element)). Recorded as an explicit
+    // conversion per §29.7.
+    const ir::TypeId ptr = types_.pointerTo(types_.info(t).elem, false);
+    result_->conversions[node] = ConvRecord{t, ptr, ConvKind::ArrayToPointer};
+    result_->nodeTypes[node] = ptr;
+    result_->nodeCategories[node] = ValueCategory::Value;
+    return ptr;
+}
+
+void Analyzer::internString(const StrLit& node) {
+    const ir::TypeId u8 = types_.prim(ir::PrimKind::U8);
+    // Synthesized const global `__str.N` of type u8[len+1]; its bytes are
+    // the decoded literal content plus the terminating NUL, which the array
+    // type accounts for (recorded decision). Identical literals share one
+    // global; EVERY literal node still records its own symbol reference,
+    // decay conversion, and type (§29.7).
+    const ir::TypeId arr = types_.array(u8, node.value.size() + 1);
+    const ir::TypeId ptr = types_.pointerTo(u8, false);
+    ir::SymbolId sym = ir::SymbolId::Invalid;
+    const auto existing = stringDedup_.find(node.value);
+    if (existing != stringDedup_.end()) {
+        sym = existing->second;
+    } else {
+        sym = addSymbol("__str." + std::to_string(stringCount_++), arr,
+                        SymbolKind::Global, true, node.span);
+        result_->stringData.emplace_back(sym, node.value);
+        // The synthesized global is a declared variable for the IR
+        // builders (keyed by the literal node, which owns stable storage
+        // in the AST).
+        result_->declaredVars[&node] = symbol(sym);
+        stringDedup_.emplace(node.value, sym);
+    }
+    result_->stringSymbols[&node] = sym;
+    result_->resolvedSymbols[&node] = sym;
+    // The literal expression is the decay of that global.
+    result_->conversions[&node] = ConvRecord{arr, ptr, ConvKind::ArrayToPointer};
+    setNode(&node, ptr, ValueCategory::Value);
+}
+
+ir::TypeId Analyzer::analyzeMember(const Member& node) {
+    // `base.name` (v0.2). The base is a struct/union place; `(*p).x` is the
+    // pointer form (`->` deferred, recorded decision).
+    const ir::TypeId base =
+        analyzeExpr(node.base.get(), inAssignTarget_, true);
+    if (base == ir::TypeId::Invalid) {
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    if (!types_.isStruct(base) && !types_.isUnion(base)) {
+        errorAt(diag::DiagCode::SemanticBadOperandType, node.span,
+                "member access requires a struct or union base, got '" +
+                    typeName(base) + "'");
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    const std::int64_t index = types_.memberIndex(base, node.member);
+    if (index < 0) {
+        std::vector<diag::DiagnosticNote> notes;
+        notes.push_back({node.base->span, "base has type '" + typeName(base) + "'"});
+        errorAt(diag::DiagCode::SemanticUnknownMember, node.memberSpan,
+                "'" + node.member + "' is not a member of '" + typeName(base) + "'",
+                std::move(notes));
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    const ir::TypeRecord& rec = types_.info(base);
+    const ir::TypeId memberType = rec.members[static_cast<std::size_t>(index)];
+    // Place-ness propagates from the base (a read-only base gives a
+    // read-only member).
+    const auto catIt = result_->nodeCategories.find(node.base.get());
+    const ValueCategory baseCat = catIt != result_->nodeCategories.end()
+                                      ? catIt->second
+                                      : ValueCategory::Value;
+    const ValueCategory cat = baseCat == ValueCategory::ReadOnlyPlace
+                                  ? ValueCategory::ReadOnlyPlace
+                                  : baseCat;
+    // Record the member index for the IR builder (LNode::intImm).
+    setNode(&node, memberType, cat);
+    return memberType;
+}
+
+ir::TypeId Analyzer::analyzeExpr(const AstNode* node, bool suppressUninitRead,
+                                 bool asPlace) {
+    const ir::TypeId t = analyzeExprInner(node, suppressUninitRead);
+    // v0.2 decay (§4.4): array-typed values decay to element pointers at
+    // every rvalue consumption. Place-form queries (assignment targets,
+    // &-operands, member bases) opt out and are checked for aggregate
+    // semantics by their callers.
+    if (!asPlace && t != ir::TypeId::Invalid && types_.isArray(t)) {
+        return decayIfNeeded(node, t);
+    }
+    return t;
+}
+
+ir::TypeId Analyzer::analyzeExprInner(const AstNode* node, bool suppressUninitRead) {
     if (node == nullptr) {
         return ir::TypeId::Invalid;
     }
@@ -1413,6 +1934,19 @@ ir::TypeId Analyzer::analyzeExpr(const AstNode* node, bool suppressUninitRead) {
             setNode(node, t, ValueCategory::Value);
             return t;
         }
+        case AstKind::StrLit: {
+            // v0.2: u8* to immutable NUL-terminated static bytes
+            // (recorded typing decision; §14.1 representation is OPEN).
+            internString(*static_cast<const StrLit*>(node));
+            return result_->nodeTypes[node];
+        }
+        case AstKind::CharLit: {
+            // v0.2: u8 byte value (recorded typing decision).
+            setNode(node, types_.prim(ir::PrimKind::U8), ValueCategory::Value);
+            return types_.prim(ir::PrimKind::U8);
+        }
+        case AstKind::Member:
+            return analyzeMember(*static_cast<const Member*>(node));
         case AstKind::Ident:
             return analyzeIdent(*static_cast<const Ident*>(node), suppressUninitRead);
         case AstKind::Paren: {
@@ -1454,9 +1988,16 @@ std::unique_ptr<AnalysisResult> Analyzer::run() {
     registerBuiltins();
     scopes_.emplace_back();  // global scope
 
-    // Pass A: register all function signatures and global symbols so that
-    // every name is visible throughout the translation unit (recorded in the
-    // report; global initializers still follow declaration order).
+    // Pass A (v0.2 order): composite names first (mutual pointer references
+    // resolve), then composite definitions (by-value completeness enforced
+    // in declaration order), then enum constants, then extern signatures,
+    // then function signatures and global symbols — so that every name is
+    // visible throughout the translation unit (recorded in the report;
+    // global initializers still follow declaration order).
+    registerCompositeNames();
+    defineComposites();
+    registerEnums();
+    registerExterns();
     for (const auto& decl : unit_.decls) {
         if (decl == nullptr) {
             continue;

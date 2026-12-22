@@ -180,6 +180,7 @@ std::string_view opName(SOp op) noexcept {
         case SOp::Cmp: return "cmp";
         case SOp::Cast: return "cast";
         case SOp::PtrOffset: return "ptroffset";
+        case SOp::MemberAddr: return "memberaddr";
         case SOp::PtrDiff: return "ptrdiff";
         case SOp::Phi: return "phi";
         case SOp::Load: return "load";
@@ -210,6 +211,7 @@ std::string_view convKindName(semantic::ConvKind kind) noexcept {
         case semantic::ConvKind::VoidPtrToObjPtr: return "VoidPtrToObjPtr";
         case semantic::ConvKind::Qualification: return "Qualification";
         case semantic::ConvKind::ExplicitAs: return "ExplicitAs";
+        case semantic::ConvKind::ArrayToPointer: return "ArrayToPointer";
     }
     return "?";
 }
@@ -603,6 +605,17 @@ void GraphLowering::lowerOp(const HInstr& op) {
         }
         case HOpcode::PtrDiff: {
             emitPure(op, SOp::PtrDiff, types_.prim(ir::PrimKind::I64));
+            return;
+        }
+        case HOpcode::MemberAddr: {
+            // v0.2: pure field-address computation; the member index rides
+            // in intImm (the byte offset is resolved downstream against the
+            // pinned reference-profile layout facts).
+            const ir::NodeId id = emitPure(op, SOp::MemberAddr, op.type);
+            if (failed_) {
+                return;
+            }
+            node(id).intImm = op.intImm;
             return;
         }
         case HOpcode::Call: {
@@ -1013,6 +1026,7 @@ std::unique_ptr<SoNModule> lowerToSoN(const hir::HModule& module,
                                       diag::DiagnosticEngine& diags) {
     auto out = std::make_unique<SoNModule>();
     out->globals = module.globals;  // carried over from the HIR module
+    out->stringData = module.stringData;  // v0.2 string-literal data
     bool failed = false;
     for (const hir::HFunction& fn : module.functions) {
         SGraph graph;
@@ -1142,6 +1156,10 @@ std::string dump(const SoNModule& module, const ir::TypeTable& types) {
     for (const auto& [symbol, type] : module.globals) {
         out += "global @s" + std::to_string(raw(symbol)) + " : " +
                types.toString(type) + "\n";
+    }
+    for (const auto& [symbol, bytes] : module.stringData) {
+        out += "str @s" + std::to_string(raw(symbol)) + " = " +
+               frontend::debugEscapeBytes(bytes) + "\n";
     }
     for (const auto& [function, graph] : module.functions) {
         out += "func #" + std::to_string(raw(function)) + " {\n";
@@ -1585,8 +1603,19 @@ void Checker::checkOp(const SNode& node, const semantic::FuncInfo* info) {
                 nfail(node, "Cast has no target type");
             }
             if (node.castConvKind >
-                static_cast<std::uint8_t>(semantic::ConvKind::ExplicitAs)) {
+                static_cast<std::uint8_t>(semantic::ConvKind::ArrayToPointer)) {
                 nfail(node, "Cast carries an unknown conversion kind");
+            }
+            if (static_cast<semantic::ConvKind>(node.castConvKind) ==
+                semantic::ConvKind::ArrayToPointer) {
+                // v0.2 §4.4: pointer-to-array -> pointer-to-element.
+                const ir::TypeId from = typeOfNode(node.data[0]);
+                if (!types_.isPointer(from) || !types_.isPointer(node.type) ||
+                    !types_.isArray(types_.info(from).pointee) ||
+                    types_.info(node.type).pointee !=
+                        types_.info(types_.info(from).pointee).elem) {
+                    nfail(node, "array decay does not produce an element pointer");
+                }
             }
             break;
         }
@@ -1621,6 +1650,33 @@ void Checker::checkOp(const SNode& node, const semantic::FuncInfo* info) {
             }
             if (node.type != types_.prim(ir::PrimKind::I64)) {
                 nfail(node, "PtrDiff result is not i64");
+            }
+            break;
+        }
+        case SOp::MemberAddr: {
+            requirePure(node);
+            if (node.data.size() != 1) {
+                nfail(node, "MemberAddr does not take one operand");
+                break;
+            }
+            const ir::TypeId base = typeOfNode(node.data[0]);
+            if (!types_.isPointer(base) ||
+                (!types_.isStruct(types_.info(base).pointee) &&
+                 !types_.isUnion(types_.info(base).pointee))) {
+                nfail(node, "MemberAddr base is not a pointer to a struct or union");
+                break;
+            }
+            const ir::TypeRecord& record = types_.info(types_.info(base).pointee);
+            if (node.intImm < 0 ||
+                node.intImm >= static_cast<std::int64_t>(record.members.size())) {
+                nfail(node, "MemberAddr index is out of range");
+                break;
+            }
+            const ir::TypeId member =
+                record.members[static_cast<std::size_t>(node.intImm)];
+            if (!types_.isPointer(node.type) ||
+                types_.info(node.type).pointee != member) {
+                nfail(node, "MemberAddr result is not a pointer to the member type");
             }
             break;
         }

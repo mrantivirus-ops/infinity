@@ -13,8 +13,7 @@
 // docs/reports/wave1-lexer.md, never silent):
 //  - `//` line comments and non-nested `/* */` block comments are skipped
 //    and produce no tokens.
-//  - A backslash outside a literal is LexerInvalidEscape: escapes are
-//    reserved for the string/char literals deferred by docs/decisions.md.
+//  - A backslash outside a string or char literal is LexerInvalidEscape.
 //  - Float literal grammar: digits ('.' digits*)? exponent? or '.' digits
 //    exponent?, where exponent = ('e'|'E') ('+'|'-')? digits. No hex
 //    floats, no digit separators, no octal (leading zeros are decimal).
@@ -29,6 +28,18 @@
 //    0xC0, 0xC1, 0xF5..0xFF). Overlong encodings with 0xC2.. lead bytes
 //    and surrogate sequences are accepted per the literal documented
 //    rule (OPEN item, see the report).
+//
+// v0.2 text literals (docs/decisions.md v0.2 section):
+//  - String literal: "..." with escapes \n \t \r \0 \\ \" \' \xNN
+//    (exactly one or two hex digits). A raw newline or end of input
+//    before the closing quote reports LexerUnterminatedString; the token
+//    is still emitted with the bytes scanned so far so parsing continues.
+//    Bytes >= 0x80 pass through unvalidated: strings are byte sequences.
+//  - Char literal: 'x' or an escape, exactly one byte (v0.2 typing
+//    decision: char literals are u8 byte values). Empty or multi-byte
+//    content reports LexerMalformedCharLiteral and yields value 0.
+//  - An invalid escape inside either literal reports LexerInvalidEscape
+//    and the escaped character is taken literally (recovery).
 #include "compiler/diagnostics/diagnostics.hpp"
 
 #include "compiler/frontend/token.hpp"
@@ -100,6 +111,8 @@ constexpr KeywordEntry kKeywords[] = {
     {"continue", TokenKind::KwContinue},
     {"const", TokenKind::KwConst},   {"auto", TokenKind::KwAuto},
     {"as", TokenKind::KwAs},
+    {"struct", TokenKind::KwStruct}, {"union", TokenKind::KwUnion},
+    {"enum", TokenKind::KwEnum},     {"extern", TokenKind::KwExtern},
 };
 
 // Required UTF-8 continuation count for a lead byte; 0 means the byte
@@ -236,6 +249,15 @@ class Lexer {
             return;
         }
 
+        if (c == '"') {
+            scanStringLiteral();
+            return;
+        }
+        if (c == '\'') {
+            scanCharLiteral();
+            return;
+        }
+
         if (isAsciiDigit(c) || (c == '.' && has(1) && isAsciiDigit(peek(1)))) {
             scanNumber();
             return;
@@ -257,6 +279,12 @@ class Lexer {
             case ']': emit(TokenKind::RBracket, cursor_, cursor_ + 1); ++cursor_; return;
             case ';': emit(TokenKind::Semicolon, cursor_, cursor_ + 1); ++cursor_; return;
             case ',': emit(TokenKind::Comma, cursor_, cursor_ + 1); ++cursor_; return;
+            case '.':
+                // A '.' that begins a number was routed to scanNumber above;
+                // here it is the member-access dot (v0.2).
+                emit(TokenKind::Dot, cursor_, cursor_ + 1);
+                ++cursor_;
+                return;
             case '~': emit(TokenKind::Tilde, cursor_, cursor_ + 1); ++cursor_; return;
             case '+': scanAssignOrPlain(TokenKind::Plus, TokenKind::PlusAssign); return;
             case '-': scanAssignOrPlain(TokenKind::Minus, TokenKind::MinusAssign); return;
@@ -377,6 +405,136 @@ class Lexer {
             emit(plain, cursor_, cursor_ + 1);
             ++cursor_;
         }
+    }
+
+    // Decodes one escape sequence at the cursor (positioned at the char
+    // after the backslash). Appends the decoded byte(s) to `out` and
+    // advances past the sequence. An unknown escape reports
+    // LexerInvalidEscape and the character is taken literally (recovery).
+    // Returns false when the input ended inside the sequence.
+    bool decodeEscape(std::string& out) {
+        if (cursor_ >= text_.size()) {
+            return false;
+        }
+        const char c = text_[cursor_];
+        const std::size_t escapeStart = cursor_ - 1;
+        switch (c) {
+            case 'n': out.push_back('\n'); ++cursor_; return true;
+            case 't': out.push_back('\t'); ++cursor_; return true;
+            case 'r': out.push_back('\r'); ++cursor_; return true;
+            case '0': out.push_back('\0'); ++cursor_; return true;
+            case '\\': out.push_back('\\'); ++cursor_; return true;
+            case '"': out.push_back('"'); ++cursor_; return true;
+            case '\'': out.push_back('\''); ++cursor_; return true;
+            case 'x': {
+                ++cursor_;
+                const std::size_t digitsStart = cursor_;
+                unsigned value = 0;
+                while (cursor_ < text_.size() && isHexDigit(text_[cursor_]) &&
+                       cursor_ - digitsStart < 2) {
+                    value = value * 16u + hexDigitValue(text_[cursor_]);
+                    ++cursor_;
+                }
+                if (cursor_ == digitsStart) {
+                    reportError(diag::DiagCode::LexerInvalidEscape, escapeStart,
+                                cursor_, "\\x escape requires a hex digit");
+                    return true;  // no byte appended; parse continues
+                }
+                out.push_back(static_cast<char>(value));
+                return true;
+            }
+            default: {
+                reportError(diag::DiagCode::LexerInvalidEscape, escapeStart,
+                            cursor_ + 1, "invalid escape sequence");
+                out.push_back(c);  // taken literally (recovery)
+                ++cursor_;
+                return true;
+            }
+        }
+    }
+
+    void scanStringLiteral() {
+        const std::size_t start = cursor_;
+        ++cursor_;  // opening quote
+        std::string value;
+        bool terminated = false;
+        while (cursor_ < text_.size()) {
+            const char c = text_[cursor_];
+            if (c == '"') {
+                ++cursor_;
+                terminated = true;
+                break;
+            }
+            if (c == '\n') {
+                break;  // unterminated: report at the newline
+            }
+            if (c == '\\') {
+                ++cursor_;
+                if (!decodeEscape(value)) {
+                    break;
+                }
+                continue;
+            }
+            value.push_back(c);
+            ++cursor_;
+        }
+        if (!terminated) {
+            reportError(diag::DiagCode::LexerUnterminatedString, start, cursor_,
+                        "unterminated string literal");
+        }
+        Token token;
+        token.kind = TokenKind::StrLit;
+        token.span = source::SourceSpan{
+            file_, static_cast<std::uint32_t>(start),
+            static_cast<std::uint32_t>(cursor_ - start)};
+        token.text = text_.substr(start, cursor_ - start);
+        token.strValue = std::move(value);
+        tokens_.push_back(std::move(token));
+    }
+
+    void scanCharLiteral() {
+        const std::size_t start = cursor_;
+        ++cursor_;  // opening quote
+        std::string content;
+        bool terminated = false;
+        while (cursor_ < text_.size()) {
+            const char c = text_[cursor_];
+            if (c == '\'') {
+                ++cursor_;
+                terminated = true;
+                break;
+            }
+            if (c == '\n') {
+                break;
+            }
+            if (c == '\\') {
+                ++cursor_;
+                if (!decodeEscape(content)) {
+                    break;
+                }
+                continue;
+            }
+            content.push_back(c);
+            ++cursor_;
+        }
+        std::uint64_t value = 0;
+        if (!terminated) {
+            reportError(diag::DiagCode::LexerMalformedCharLiteral, start, cursor_,
+                        "unterminated char literal");
+        } else if (content.size() != 1) {
+            reportError(diag::DiagCode::LexerMalformedCharLiteral, start, cursor_,
+                        "char literal must contain exactly one byte");
+        } else {
+            value = static_cast<unsigned char>(content[0]);
+        }
+        Token token;
+        token.kind = TokenKind::CharLit;
+        token.span = source::SourceSpan{
+            file_, static_cast<std::uint32_t>(start),
+            static_cast<std::uint32_t>(cursor_ - start)};
+        token.text = text_.substr(start, cursor_ - start);
+        token.intValue = value;
+        tokens_.push_back(std::move(token));
     }
 
     void skipLineComment() {
@@ -678,6 +836,8 @@ constexpr std::string_view kindName(TokenKind kind) noexcept {
         case TokenKind::True: return "True";
         case TokenKind::False: return "False";
         case TokenKind::Null: return "Null";
+        case TokenKind::StrLit: return "StrLit";
+        case TokenKind::CharLit: return "CharLit";
         case TokenKind::Identifier: return "Identifier";
         case TokenKind::KwVoid: return "KwVoid";
         case TokenKind::KwBool: return "KwBool";
@@ -693,6 +853,9 @@ constexpr std::string_view kindName(TokenKind kind) noexcept {
         case TokenKind::KwF64: return "KwF64";
         case TokenKind::KwSize: return "KwSize";
         case TokenKind::KwUintptr: return "KwUintptr";
+        case TokenKind::KwStruct: return "KwStruct";
+        case TokenKind::KwUnion: return "KwUnion";
+        case TokenKind::KwEnum: return "KwEnum";
         case TokenKind::KwIf: return "KwIf";
         case TokenKind::KwElse: return "KwElse";
         case TokenKind::KwWhile: return "KwWhile";
@@ -703,6 +866,7 @@ constexpr std::string_view kindName(TokenKind kind) noexcept {
         case TokenKind::KwConst: return "KwConst";
         case TokenKind::KwAuto: return "KwAuto";
         case TokenKind::KwAs: return "KwAs";
+        case TokenKind::KwExtern: return "KwExtern";
         case TokenKind::LParen: return "LParen";
         case TokenKind::RParen: return "RParen";
         case TokenKind::LBrace: return "LBrace";
@@ -711,6 +875,7 @@ constexpr std::string_view kindName(TokenKind kind) noexcept {
         case TokenKind::RBracket: return "RBracket";
         case TokenKind::Semicolon: return "Semicolon";
         case TokenKind::Comma: return "Comma";
+        case TokenKind::Dot: return "Dot";
         case TokenKind::Plus: return "Plus";
         case TokenKind::Minus: return "Minus";
         case TokenKind::Star: return "Star";
@@ -769,6 +934,39 @@ std::string formatDouble(double value) {
     return std::string(buffer, result.ptr);
 }
 
+// Deterministic rendering of string-literal bytes for dumps and golden
+// tests: printable ASCII as-is, the documented escapes reversed, every
+// other byte as \xNN. Exported through token.hpp as debugEscapeBytes for
+// the AST and IR dump surfaces (one shared format, not per-stage copies).
+std::string escapeBytes(std::string_view bytes) {
+    std::string out;
+    out.push_back('"');
+    for (const char c : bytes) {
+        switch (c) {
+            case '\n': out += "\\n"; break;
+            case '\t': out += "\\t"; break;
+            case '\r': out += "\\r"; break;
+            case '\0': out += "\\0"; break;
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            default: {
+                const auto byte = static_cast<unsigned char>(c);
+                if (byte >= 0x20 && byte < 0x7F) {
+                    out.push_back(c);
+                } else {
+                    constexpr char kHex[] = "0123456789ABCDEF";
+                    out += "\\x";
+                    out.push_back(kHex[byte >> 4]);
+                    out.push_back(kHex[byte & 0xF]);
+                }
+                break;
+            }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
 }  // namespace
 
 LexerOutput tokenize(const source::SourceManager& manager, source::FileId file,
@@ -789,9 +987,17 @@ std::string tokenDebugText(const Token& token) {
                    std::string(radixName(token.radix));
         case TokenKind::FloatLit:
             return "FloatLit " + formatDouble(token.floatValue);
+        case TokenKind::CharLit:
+            return "CharLit " + std::to_string(token.intValue);
+        case TokenKind::StrLit:
+            return "StrLit " + escapeBytes(token.strValue);
         default:
             return std::string(kindName(token.kind));
     }
+}
+
+std::string debugEscapeBytes(std::string_view bytes) {
+    return escapeBytes(bytes);
 }
 
 }  // namespace infinity::frontend

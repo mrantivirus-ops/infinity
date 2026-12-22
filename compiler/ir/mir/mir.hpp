@@ -92,6 +92,9 @@ struct MFunction {
 struct MModule {
     std::vector<MFunction> functions;
     std::vector<std::pair<ir::SymbolId, ir::TypeId>> globals;
+    // v0.2 string-literal data backing the synthesized const-global
+    // symbols; same content and order as the SoN module's stringData.
+    std::vector<std::pair<ir::SymbolId, std::string>> stringData;
 };
 
 // SoN -> MIR lowering (§27.6: materialize the explicit CFG and schedule

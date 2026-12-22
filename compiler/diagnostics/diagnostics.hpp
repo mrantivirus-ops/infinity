@@ -30,6 +30,8 @@ enum class DiagCode : std::uint32_t {
     LexerInvalidEscape = 1003,
     LexerMalformedNumber = 1004,
     LexerInvalidUtf8 = 1005,
+    LexerUnterminatedString = 1006,   // v0.2 string literals
+    LexerMalformedCharLiteral = 1007, // v0.2 char literals
     // Parser
     ParserUnexpectedToken = 2001,
     ParserExpectedDeclaration = 2002,
@@ -49,6 +51,11 @@ enum class DiagCode : std::uint32_t {
     SemanticMissingMain = 3009,
     SemanticBadCast = 3010,
     SemanticAutoNeedsInit = 3011,
+    // v0.2 composites and extern declarations (docs/decisions.md)
+    SemanticUnknownMember = 3012,
+    SemanticIncompleteType = 3013,
+    SemanticAggregateByValue = 3014,
+    SemanticBadArraySize = 3015,
     // IR pipeline (compiler defects)
     IrVerificationFailed = 4001,
     IrLoweringError = 4002,

@@ -1,0 +1,16 @@
+// v0.2: an array member inside a struct, addressed member-wise then
+// element-wise.
+struct Buf {
+    i32 tag;
+    i32 cells[3];
+};
+
+i32 main() {
+    struct Buf b;
+    b.tag = 7;
+    b.cells[0] = 1;
+    b.cells[1] = 2;
+    b.cells[2] = 3;
+    struct Buf* q = &b;
+    return b.tag + (*q).cells[0] + (*q).cells[2];
+}

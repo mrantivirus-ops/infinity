@@ -1,0 +1,13 @@
+// v0.2 unions: members share storage (§36.4); the active member's value is
+// what was last written.
+union Raw {
+    i64 wide;
+    i32 narrow;
+};
+
+i32 main() {
+    union Raw u;
+    u.wide = 0;
+    u.narrow = 42;
+    return (u.wide as i32) + u.narrow;
+}

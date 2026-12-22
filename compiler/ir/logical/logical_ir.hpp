@@ -24,6 +24,10 @@ namespace infinity::ir::logical {
 enum class LOp : std::uint16_t {
     // Module and declarations
     Module, Function, Param,
+    // v0.2 composite and extern declarations (§4.3, §21.1). Member identity
+    // lives in the TypeTable; these nodes carry provenance and type identity.
+    StructDecl, UnionDecl, EnumDecl,
+    ExternFn,     // extern "C" declaration: signature in FuncInfo, no body
     // Statements
     VarDecl, GlobalDecl, Assign, ExprStmt, If, While, For,
     Block, Return, Break, Continue,
@@ -41,6 +45,8 @@ enum class LOp : std::uint16_t {
     Call,          // resolved call (callee FunctionId)
     CastAs,         // source-level `as` conversion
     Index,          // language-level indexing (lowered later)
+    Member,         // v0.2 `base.field` (§4.3); intImm = member index,
+                    // operand[0] = struct/union place
 };
 
 enum class LValueCategory : std::uint8_t { Value, WritablePlace, ReadOnlyPlace };
@@ -61,6 +67,11 @@ struct LNode {
 struct LogicalModule {
     std::vector<LNode> nodes;   // NodeId indexes this vector (1-based)
     ir::NodeId root{ir::NodeId::Invalid};  // Module node
+    // v0.2 string-literal data backing the synthesized const-global
+    // symbols (docs/decisions.md): order of first use, deterministic;
+    // bytes are the decoded literal content WITHOUT the terminating NUL
+    // (the u8[count+1] global type accounts for it).
+    std::vector<std::pair<ir::SymbolId, std::string>> stringData;
 };
 
 // Builds LogicalIR from an analyzed translation unit. Reports IrLoweringError

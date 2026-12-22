@@ -1,0 +1,22 @@
+// v0.2: member access through a pointer (the spelled `(*p).x` form) and a
+// nested struct field.
+struct Inner {
+    i32 a;
+    i32 b;
+};
+
+struct Outer {
+    i32 first;
+    struct Inner second;
+};
+
+i32 main() {
+    struct Outer o;
+    o.first = 10;
+    o.second.a = 20;
+    o.second.b = 30;
+    struct Outer* p = &o;
+    (*p).first = 40;
+    (*p).second.b = 50;
+    return o.first + o.second.a + o.second.b;
+}

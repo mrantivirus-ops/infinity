@@ -188,6 +188,9 @@ struct LModule {
     std::vector<LFunction> functions;
     std::vector<std::pair<ir::SymbolId, ir::TypeId>> globals;
     bool isPostRA{false};  // pre-RA in the v0.1 milestone (§33.2)
+    // v0.2 string-literal data backing the synthesized const-global
+    // symbols; same content and order as the MIR module's stringData.
+    std::vector<std::pair<ir::SymbolId, std::string>> stringData;
 };
 
 // MIR -> pre-RA LIR lowering. This is the delegated boundary of the pipeline:

@@ -1,0 +1,16 @@
+// v0.2 multi-dimensional arrays: `i32 m[2][3]` is an array of 2 rows of 3.
+i32 main() {
+    i32 m[2][3];
+    i32 sum = 0;
+    for (i32 i = 0; i < 2; i += 1) {
+        for (i32 j = 0; j < 3; j += 1) {
+            m[i][j] = (i + 1) * (j + 2);
+        }
+    }
+    for (i32 i = 0; i < 2; i += 1) {
+        for (i32 j = 0; j < 3; j += 1) {
+            sum += m[i][j];
+        }
+    }
+    return sum;
+}

@@ -403,23 +403,125 @@ std::uint32_t TargetMachine::alignOfScalar(ir::PrimKind kind) const {
     return sizeOfScalar(kind);
 }
 
-TypeLayout TargetMachine::layoutOfType(ir::TypeId type, const ir::TypeTable& types) const {
+namespace {
+
+// Layout recursion guard (Design §28.5: a defect is a diagnostic, not a
+// crash). Semantic analysis rejects self-referential and mutually recursive
+// composites before layout is queried, so real depth is small; the guard
+// bounds the damage if that invariant is ever broken.
+constexpr std::uint32_t kMaxLayoutDepth = 64;
+
+TypeLayout layoutOfTypeImpl(const TargetMachine& machine, ir::TypeId type,
+                            const ir::TypeTable& types, std::uint32_t depth) {
     TypeLayout layout;
-    const ir::TypeRecord& record = types.info(type);
-    std::uint32_t size = 0;
-    if (record.kind == ir::TypeKind::Pointer) {
-        size = pointerSize;
-    } else {
-        size = sizeOfScalar(record.prim);
+    if (depth > kMaxLayoutDepth) {
+        return layout;  // zero layout; the semantic layer rejects such input
     }
-    layout.sizeBytes = size;
-    layout.abiAlignBytes = size;
-    layout.preferredAlignBytes = size;
-    layout.tailPaddingBytes = 0;
-    if (record.kind == ir::TypeKind::Pointer || size != 0) {
-        layout.fields.push_back(FieldLayout{0, size, type});
+    const ir::TypeRecord& record = types.info(type);
+    switch (record.kind) {
+        case ir::TypeKind::Pointer: {
+            layout.sizeBytes = machine.pointerSize;
+            layout.abiAlignBytes = layout.sizeBytes;
+            layout.preferredAlignBytes = layout.sizeBytes;
+            layout.fields.push_back(FieldLayout{0, layout.sizeBytes, type});
+            return layout;
+        }
+        case ir::TypeKind::Prim: {
+            const std::uint32_t size = machine.sizeOfScalar(record.prim);
+            layout.sizeBytes = size;
+            layout.abiAlignBytes = size;
+            layout.preferredAlignBytes = size;
+            if (size != 0) {
+                layout.fields.push_back(FieldLayout{0, size, type});
+            }
+            return layout;
+        }
+        case ir::TypeKind::Enum: {
+            // Recorded v0.2 implementation decision: i32 representation.
+            const std::uint32_t size = machine.sizeOfScalar(ir::PrimKind::I32);
+            layout.sizeBytes = size;
+            layout.abiAlignBytes = size;
+            layout.preferredAlignBytes = size;
+            layout.fields.push_back(FieldLayout{0, size, type});
+            return layout;
+        }
+        case ir::TypeKind::Struct: {
+            // §36.3 native default, identical to the C rule for the eligible
+            // subset on this profile (recorded in docs/decisions.md):
+            // declaration order preserved, each field at the next offset
+            // satisfying its ABI alignment, aggregate alignment = strictest
+            // field alignment, size rounded to the aggregate alignment.
+            std::uint32_t offset = 0;
+            std::uint32_t maxAlign = 1;
+            for (const ir::TypeId member : record.members) {
+                const TypeLayout memberLayout =
+                    layoutOfTypeImpl(machine, member, types, depth + 1);
+                const std::uint32_t align =
+                    memberLayout.abiAlignBytes == 0 ? 1 : memberLayout.abiAlignBytes;
+                offset = roundUp(offset, align);
+                layout.fields.push_back(
+                    FieldLayout{offset, memberLayout.sizeBytes, member});
+                offset += memberLayout.sizeBytes;
+                maxAlign = std::max(maxAlign, align);
+            }
+            const std::uint32_t rawEnd = offset;
+            layout.sizeBytes = roundUp(rawEnd, maxAlign);
+            layout.abiAlignBytes = maxAlign;
+            layout.preferredAlignBytes = maxAlign;
+            layout.tailPaddingBytes = layout.sizeBytes - rawEnd;
+            return layout;
+        }
+        case ir::TypeKind::Union: {
+            // §36.4: size sufficient for the largest member, rounded to the
+            // union alignment; alignment = maximum member alignment; every
+            // member sits at offset 0; no implicit runtime tag.
+            std::uint32_t maxSize = 0;
+            std::uint32_t maxAlign = 1;
+            for (const ir::TypeId member : record.members) {
+                const TypeLayout memberLayout =
+                    layoutOfTypeImpl(machine, member, types, depth + 1);
+                maxSize = std::max(maxSize, memberLayout.sizeBytes);
+                const std::uint32_t align =
+                    memberLayout.abiAlignBytes == 0 ? 1 : memberLayout.abiAlignBytes;
+                maxAlign = std::max(maxAlign, align);
+                layout.fields.push_back(
+                    FieldLayout{0, memberLayout.sizeBytes, member});
+            }
+            layout.sizeBytes = roundUp(maxSize, maxAlign);
+            layout.abiAlignBytes = maxAlign;
+            layout.preferredAlignBytes = maxAlign;
+            layout.tailPaddingBytes = layout.sizeBytes - maxSize;
+            return layout;
+        }
+        case ir::TypeKind::Array: {
+            // §36.5: stride = element allocation size; total size =
+            // stride * count. u32-saturating; the semantic layer rejects
+            // programs whose aggregate size overflows the u32 span model
+            // (docs/decisions.md v0.2).
+            const TypeLayout elem =
+                layoutOfTypeImpl(machine, record.elem, types, depth + 1);
+            const std::uint64_t total =
+                static_cast<std::uint64_t>(elem.sizeBytes) * record.count;
+            layout.strideBytes = elem.sizeBytes;
+            layout.sizeBytes = total > 0xFFFFFFFFu
+                                   ? 0xFFFFFFFFu
+                                   : static_cast<std::uint32_t>(total);
+            layout.abiAlignBytes =
+                elem.abiAlignBytes == 0 ? 1 : elem.abiAlignBytes;
+            layout.preferredAlignBytes = layout.abiAlignBytes;
+            // One element-descriptor field at offset 0; per-element entries
+            // are not materialized (the stride fully determines them).
+            layout.fields.push_back(FieldLayout{0, elem.sizeBytes, record.elem});
+            return layout;
+        }
     }
     return layout;
+}
+
+}  // namespace
+
+TypeLayout TargetMachine::layoutOfType(ir::TypeId type, const ir::TypeTable& types) const {
+    return layoutOfTypeImpl(*this, type, types, 0);
 }
 
 TypeLayout TargetMachine::layoutCompound(const std::vector<ir::TypeId>& members) const {

@@ -178,6 +178,112 @@ std::uint32_t pinnedScalarSize(const ir::TypeTable& types, ir::TypeId id) {
     return 0;
 }
 
+// Pinned reference-profile aggregate layout facts (v0.2; Design
+// §36.3-36.5, identical to TargetMachine::layoutOfType for
+// x86_64-sysv-elf — recorded in docs/decisions.md v0.2). These are
+// profile data, not host data (Design §27.3 rule 3), and mirror the
+// target-model rules: structs sequential in declaration order at natural
+// alignment rounded to the strictest member alignment; unions the size of
+// the largest member rounded to the union alignment; arrays stride *
+// count. Semantic analysis rejects recursive composites, so the
+// recursion is bounded by the declared nesting.
+std::uint32_t pinnedTypeAlign(const ir::TypeTable& types, ir::TypeId id);
+
+std::uint32_t pinnedTypeSize(const ir::TypeTable& types, ir::TypeId id) {
+    const ir::TypeRecord& record = types.info(id);
+    switch (record.kind) {
+        case ir::TypeKind::Pointer:
+            return 8;
+        case ir::TypeKind::Prim:
+        case ir::TypeKind::Enum:
+            return pinnedScalarSize(types, id);
+        case ir::TypeKind::Array: {
+            const std::uint64_t total =
+                static_cast<std::uint64_t>(pinnedTypeSize(types, record.elem)) *
+                record.count;
+            return total > 0xFFFFFFFFull ? 0xFFFFFFFFu
+                                          : static_cast<std::uint32_t>(total);
+        }
+        case ir::TypeKind::Struct: {
+            std::uint32_t offset = 0;
+            std::uint32_t maxAlign = 1;
+            for (const ir::TypeId member : record.members) {
+                const std::uint32_t align = pinnedTypeAlign(types, member);
+                offset = (offset + align - 1) / align * align;
+                offset += pinnedTypeSize(types, member);
+                if (align > maxAlign) {
+                    maxAlign = align;
+                }
+            }
+            return (offset + maxAlign - 1) / maxAlign * maxAlign;
+        }
+        case ir::TypeKind::Union: {
+            std::uint32_t maxSize = 0;
+            std::uint32_t maxAlign = 1;
+            for (const ir::TypeId member : record.members) {
+                const std::uint32_t size = pinnedTypeSize(types, member);
+                const std::uint32_t align = pinnedTypeAlign(types, member);
+                if (size > maxSize) {
+                    maxSize = size;
+                }
+                if (align > maxAlign) {
+                    maxAlign = align;
+                }
+            }
+            return (maxSize + maxAlign - 1) / maxAlign * maxAlign;
+        }
+    }
+    return 0;
+}
+
+std::uint32_t pinnedTypeAlign(const ir::TypeTable& types, ir::TypeId id) {
+    const ir::TypeRecord& record = types.info(id);
+    switch (record.kind) {
+        case ir::TypeKind::Pointer:
+            return 8;
+        case ir::TypeKind::Prim:
+        case ir::TypeKind::Enum:
+            return pinnedScalarSize(types, id);
+        case ir::TypeKind::Array:
+            return pinnedTypeAlign(types, record.elem);
+        case ir::TypeKind::Struct:
+        case ir::TypeKind::Union: {
+            std::uint32_t maxAlign = 1;
+            for (const ir::TypeId member : record.members) {
+                const std::uint32_t align = pinnedTypeAlign(types, member);
+                if (align > maxAlign) {
+                    maxAlign = align;
+                }
+            }
+            return maxAlign;
+        }
+    }
+    return 1;
+}
+
+// Byte offset of member `index` under the sequential §36.3 rule (union
+// members all sit at offset 0; no implicit tag, §36.4).
+std::uint32_t pinnedMemberOffset(const ir::TypeTable& types, ir::TypeId composite,
+                                 std::int64_t index) {
+    const ir::TypeRecord& record = types.info(composite);
+    if (record.kind == ir::TypeKind::Union) {
+        return 0;
+    }
+    if (record.kind != ir::TypeKind::Struct || index < 0 ||
+        index >= static_cast<std::int64_t>(record.members.size())) {
+        return 0;
+    }
+    std::uint32_t offset = 0;
+    for (std::size_t i = 0; i <= static_cast<std::size_t>(index); ++i) {
+        const std::uint32_t align = pinnedTypeAlign(types, record.members[i]);
+        offset = (offset + align - 1) / align * align;
+        if (i != static_cast<std::size_t>(index)) {
+            offset += pinnedTypeSize(types, record.members[i]);
+        }
+    }
+    return offset;
+}
+
 // SoN op classification (wave-1 conventions, docs/decisions.md).
 bool isControlRegion(son::SOp op) {
     switch (op) {
@@ -215,6 +321,7 @@ bool isPureNode(son::SOp op) {
         case son::SOp::Cast:
         case son::SOp::PtrOffset:
         case son::SOp::PtrDiff:
+        case son::SOp::MemberAddr:
             return true;
         default:
             return false;
@@ -295,6 +402,7 @@ std::string_view convName(ConvKind kind) noexcept {
         case ConvKind::VoidPtrToObjPtr: return "VoidPtrToObjPtr";
         case ConvKind::Qualification: return "Qualification";
         case ConvKind::ExplicitAs: return "ExplicitAs";
+        case ConvKind::ArrayToPointer: return "ArrayToPointer";
     }
     return "?";
 }
@@ -500,6 +608,7 @@ private:
     bool emitBlocks();
     bool emitNode(std::size_t b, const son::SNode& n);
     bool emitPtrOffset(std::size_t b, const son::SNode& n);
+    bool emitMemberAddr(std::size_t b, const son::SNode& n);
     bool operandValues(const son::SNode& n, std::vector<ir::ValueId>& out);
 
     // Placement helpers.
@@ -708,6 +817,13 @@ void FunctionLowering::assignValues() {
                     ptrScaleValue_[n.id] = newValue();  // element-size constant
                     ptrByteValue_[n.id] = newValue();   // scale-multiply result
                 }
+                break;
+            }
+            case son::SOp::MemberAddr: {
+                // v0.2: the field address expands to base + constant byte
+                // offset (pinned layout facts); the offset gets its own value.
+                valueOf_[n.id] = newValue();
+                ptrByteValue_[n.id] = newValue();
                 break;
             }
             case son::SOp::Const:
@@ -1360,7 +1476,8 @@ bool FunctionLowering::emitNode(std::size_t b, const son::SNode& n) {
                 fail(n.span, "cast has no valid result type");
                 return false;
             }
-            if (n.castConvKind > static_cast<std::uint8_t>(ConvKind::ExplicitAs)) {
+            if (n.castConvKind >
+                static_cast<std::uint8_t>(ConvKind::ArrayToPointer)) {
                 fail(n.span, "conversion kind is out of range");
                 return false;
             }
@@ -1449,6 +1566,8 @@ bool FunctionLowering::emitNode(std::size_t b, const son::SNode& n) {
         }
         case son::SOp::PtrOffset:
             return emitPtrOffset(b, n);
+        case son::SOp::MemberAddr:
+            return emitMemberAddr(b, n);
         default:
             // Structure/effect/terminator nodes are never scheduled here.
             fail(n.span, "node cannot be scheduled into a basic block");
@@ -1464,10 +1583,12 @@ bool FunctionLowering::emitPtrOffset(std::size_t b, const son::SNode& n) {
     const ir::TypeRecord& record = types_.info(n.type);
     if (!types_.isPointer(n.type) || !ir::valid(record.pointee) ||
         types_.isVoid(record.pointee)) {
-        fail(n.span, "pointer offset type is not a pointer to a scalar");
+        fail(n.span, "pointer offset type is not a pointer to a complete type");
         return false;
     }
-    const std::uint32_t element = pinnedScalarSize(types_, record.pointee);
+    // Element size by the pinned layout facts: scalars by their size,
+    // composites by their full aggregate size (§4.4 complete object type).
+    const std::uint32_t element = pinnedTypeSize(types_, record.pointee);
     if (element == 0) {
         fail(n.span, "pointer offset element size is unknown for the reference profile");
         return false;
@@ -1526,6 +1647,54 @@ bool FunctionLowering::emitPtrOffset(std::size_t b, const son::SNode& n) {
     return true;
 }
 
+bool FunctionLowering::emitMemberAddr(std::size_t b, const son::SNode& n) {
+    // v0.2 field address: base + pinned constant byte offset (§4.3; the
+    // offsets are the §36.3-36.5 layout facts of the reference profile).
+    if (n.data.size() != 1) {
+        fail(n.span, "member address does not have one base operand");
+        return false;
+    }
+    const son::SNode* baseNode = nodeAt(graph_, n.data[0]);
+    if (baseNode == nullptr || !types_.isPointer(baseNode->type)) {
+        fail(n.span, "member address base is not a pointer value");
+        return false;
+    }
+    const ir::TypeId composite = types_.info(baseNode->type).pointee;
+    if (!types_.isStruct(composite) && !types_.isUnion(composite)) {
+        fail(n.span, "member address base does not point to a struct or union");
+        return false;
+    }
+    const ir::TypeRecord& record = types_.info(composite);
+    if (n.intImm < 0 ||
+        n.intImm >= static_cast<std::int64_t>(record.members.size())) {
+        fail(n.span, "member address index is out of range");
+        return false;
+    }
+    const std::uint32_t offsetBytes =
+        pinnedMemberOffset(types_, composite, n.intImm);
+    const ir::ValueId base = valueOfNode(n.data[0]);
+    if (!ir::valid(base)) {
+        fail(n.span, "member address base does not produce a value");
+        return false;
+    }
+    const source::SourceSpan span = spanOf(n);
+    MInstr constant;
+    constant.opcode = MOpcode::Const;
+    constant.result = ptrByteValue_.at(n.id);
+    constant.type = types_.prim(ir::PrimKind::I64);
+    constant.intImm = static_cast<std::int64_t>(offsetBytes);
+    constant.span = span;
+    emitInstr(b, std::move(constant));
+    MInstr offsetInstr;
+    offsetInstr.opcode = MOpcode::PtrAddByte;
+    offsetInstr.result = valueOfNode(n.id);
+    offsetInstr.operands = {base, ptrByteValue_.at(n.id)};
+    offsetInstr.type = n.type;
+    offsetInstr.span = span;
+    emitInstr(b, std::move(offsetInstr));
+    return true;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1707,7 @@ bool FunctionLowering::emitPtrOffset(std::size_t b, const son::SNode& n) {
                                                  diag::DiagnosticEngine& diags) {
     auto out = std::make_unique<MModule>();
     out->globals = son.globals;
+    out->stringData = son.stringData;  // v0.2 string-literal data
     bool failed = false;
     for (const auto& [id, graph] : son.functions) {
         // Names/types/spans come from the semantic record (the SoN module
@@ -2202,8 +2372,30 @@ private:
                         break;
                     case MOpcode::Cast:
                         if (instr.castConvKind >
-                            static_cast<std::uint8_t>(ConvKind::ExplicitAs)) {
+                            static_cast<std::uint8_t>(ConvKind::ArrayToPointer)) {
                             add(owner, object, "unknown conversion kind", instr.span);
+                        }
+                        if (static_cast<ConvKind>(instr.castConvKind) ==
+                            ConvKind::ArrayToPointer) {
+                            // v0.2 §4.4: pointer-to-array -> element pointer.
+                            if (instr.operands.size() == 1) {
+                                if (operandTypes.size() == 1 &&
+                                    ir::valid(operandTypes[0]) &&
+                                    types_.isPointer(operandTypes[0]) &&
+                                    types_.isPointer(instr.type) &&
+                                    (!types_.isArray(types_.info(operandTypes[0]).pointee) ||
+                                     types_.info(instr.type).pointee !=
+                                         types_.info(
+                                             types_.info(operandTypes[0]).pointee)
+                                             .elem)) {
+                                    add(owner, object,
+                                        "array decay does not produce an element pointer",
+                                        instr.span);
+                                }
+                            } else {
+                                add(owner, object,
+                                    "array decay does not take one operand", instr.span);
+                            }
                         }
                         if (!ir::valid(instr.type) || types_.isVoid(instr.type)) {
                             add(owner, object, "cast has no valid result type", instr.span);
@@ -2372,6 +2564,10 @@ private:
     out.reserve(64 * (module.functions.size() + module.globals.size() + 8));
     for (const auto& [symbol, type] : module.globals) {
         out += "global " + symbolName(symbol) + " : " + types.toString(type) + "\n";
+    }
+    for (const auto& [symbol, bytes] : module.stringData) {
+        out += "str " + symbolName(symbol) + " = " +
+               frontend::debugEscapeBytes(bytes) + "\n";
     }
     for (const MFunction& fn : module.functions) {
         out += "func @" + fn.name + "(";

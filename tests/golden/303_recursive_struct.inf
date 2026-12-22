@@ -1,0 +1,2 @@
+struct A { struct A inner; };
+i32 main() { return 0; }

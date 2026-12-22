@@ -1,0 +1,12 @@
+// v0.2 string literals: u8* to immutable NUL-terminated static data
+// (recorded typing decision); strlen consumes it through the extern C ABI.
+extern "C" i64 strlen(u8* text);
+
+i32 main() {
+    u8* greeting = "infinity";
+    i64 n = strlen("infinity");
+    if (strlen(greeting) != n) {
+        return 1;
+    }
+    return (n as i32) + (greeting[0] as i32) - 105;
+}

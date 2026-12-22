@@ -1,0 +1,8 @@
+// v0.2 char literals: u8 byte values that adapt like integer literals.
+i32 main() {
+    const i32 a = 'A';
+    const i32 b = '\n';
+    const u8 c = '\x41';
+    const i32 d = 'z';
+    return a + b + (c as i32) + d - 65 - 10 - 65 - 122 + 60;
+}

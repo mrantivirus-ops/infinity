@@ -1,0 +1,2 @@
+struct P { const i32 x; };
+i32 main() { return 0; }

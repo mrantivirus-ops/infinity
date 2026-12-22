@@ -404,17 +404,14 @@ private:
     }
 
     std::uint32_t sizeOfType(ir::TypeId type) const {
-        if (types_.isPointer(type)) {
-            return machine_.pointerSize;
-        }
-        return machine_.sizeOfScalar(types_.info(type).prim);
+        // v0.2: layout queries route through the target data-layout service
+        // (§34.3) so aggregate types (struct §36.3, union §36.4, array §36.5,
+        // enum as its recorded i32 representation) report their full sizes.
+        return machine_.layoutOfType(type, types_).sizeBytes;
     }
 
     std::uint32_t alignOfType(ir::TypeId type) const {
-        if (types_.isPointer(type)) {
-            return machine_.pointerAlign();
-        }
-        return machine_.alignOfScalar(types_.info(type).prim);
+        return machine_.layoutOfType(type, types_).abiAlignBytes;
     }
 
     // --- instruction walk --------------------------------------------------
@@ -1693,6 +1690,7 @@ std::unique_ptr<LModule> lowerToLIR(const mir::MModule& module,
                                     diag::DiagnosticEngine& diags) {
     auto out = std::make_unique<LModule>();
     out->globals = module.globals;
+    out->stringData = module.stringData;  // v0.2 string-literal data
     out->isPostRA = false;  // v0.1 milestone state (§33.2, §46.1-2)
     bool failed = false;
     for (const mir::MFunction& mf : module.functions) {
@@ -1721,6 +1719,10 @@ std::string dump(const LModule& module, const ir::TypeTable&) {
     }
     std::string out;
     out.reserve(module.functions.size() * 512u + 64u);
+    for (const auto& [symbol, bytes] : module.stringData) {
+        out += "str @s" + std::to_string(raw(symbol)) + " = " +
+               frontend::debugEscapeBytes(bytes) + "\n";
+    }
     for (const LFunction& fn : module.functions) {
         out += "func @";
         out += fn.name.empty() ? std::string("?") : fn.name;

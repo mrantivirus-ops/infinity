@@ -39,6 +39,9 @@ struct TypeLayout {
     std::uint32_t abiAlignBytes{0};
     std::uint32_t preferredAlignBytes{0};
     std::uint32_t tailPaddingBytes{0};
+    // §36.1 array stride: element allocation size. Zero for non-arrays.
+    // v0.2 additive field (recorded in docs/decisions.md).
+    std::uint32_t strideBytes{0};
     std::vector<FieldLayout> fields;
 };
 
@@ -113,10 +116,13 @@ struct TargetMachine {
 
     // ---- §34 additive descriptive queries (target data, never host data) --
     // §34.3 layout queries: size, ABI alignment, preferred alignment, field
-    // offsets, tail padding.
+    // offsets, tail padding. v0.2: handles semantic composite types
+    // (struct §36.3, union §36.4, array §36.5, enum as its recorded i32
+    // representation).
     [[nodiscard]] TypeLayout layoutOfType(ir::TypeId, const ir::TypeTable&) const;
-    // C-style sequential compound layout for ABI descriptors (v0.1 has no
-    // semantic composite types; §34.3 aggregate rules and field offsets).
+    // C-style sequential compound layout for ABI descriptors (kept as the
+    // §34.3 aggregate service over an explicit member list; struct layout
+    // follows the identical sequential rule).
     [[nodiscard]] TypeLayout layoutCompound(const std::vector<ir::TypeId>& members) const;
 
     // §33.7/§34.4 register model queries.

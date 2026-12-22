@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "compiler/ir/common/ids.hpp"
@@ -15,8 +16,8 @@
 namespace infinity::ir {
 
 // Primitive kinds of the implemented v0.1 subset. Fixed-width families and
-// naming follow Design §4.2/§16.2; i128/u128/f16/f128 and composite types are
-// outside the initial subset and recorded in docs/decisions.md.
+// naming follow Design §4.2/§16.2; i128/u128/f16/f128 are outside the
+// subset and recorded in docs/decisions.md.
 enum class PrimKind : std::uint8_t {
     Void, Bool,
     I8, I16, I32, I64,
@@ -25,13 +26,28 @@ enum class PrimKind : std::uint8_t {
     Size, Uintptr,
 };
 
-enum class TypeKind : std::uint8_t { Prim, Pointer };
+// v0.2 composite kinds (Design §4.3, systems-foundation milestone): nominal
+// struct/union/enum plus structural arrays (§4.4). Semantics per §4.7:
+// composites are nominal; arrays are structural.
+enum class TypeKind : std::uint8_t {
+    Prim, Pointer,
+    Struct, Union, Enum, Array,
+};
 
 struct TypeRecord {
     TypeKind kind{TypeKind::Prim};
     PrimKind prim{PrimKind::Void};
     TypeId pointee{TypeId::Invalid};  // valid only for TypeKind::Pointer
     bool pointeeConst{false};         // `const T*` (Design §3.2/§16.4)
+
+    // v0.2 composites (additive fields, docs/decisions.md v0.2 section).
+    // `prim` doubles as the enum representation type (I32; recorded
+    // implementation decision); struct/union/array leave it Void.
+    std::string name;                      // nominal name (Struct/Union/Enum)
+    std::vector<TypeId> members;            // field types, declaration order
+    std::vector<std::string> memberNames;   // field names, parallel to members
+    TypeId elem{TypeId::Invalid};           // Array element type
+    std::uint64_t count{0};                 // Array element count
 
     bool operator==(const TypeRecord&) const noexcept = default;
 };
@@ -46,8 +62,22 @@ public:
     [[nodiscard]] TypeId pointerTo(TypeId pointee, bool pointeeConst);  // interns
     [[nodiscard]] const TypeRecord& info(TypeId) const noexcept;
 
+    // v0.2 composites (additive; Design §4.3/§4.4, §4.7). Structs, unions,
+    // and enums are NOMINAL: declareComposite creates one record per call
+    // and duplicate names are rejected by semantic analysis before this
+    // table is consulted. Arrays are STRUCTURAL: identical (elem, count)
+    // pairs always intern to the same TypeId. Field definition (struct and
+    // union) happens after declaration to allow member-recursive layout
+    // queries through the target data-layout service.
+    [[nodiscard]] TypeId declareComposite(TypeKind kind, const std::string& name);
+    void defineComposite(TypeId id, std::vector<TypeId> members,
+                         std::vector<std::string> memberNames);
+    [[nodiscard]] TypeId array(TypeId elem, std::uint64_t count);
+
     // Deterministic rendering using locked postfix pointer notation:
-    // "u8", "i32", "const u8*", "u8**" (Design §1.2/§4.4).
+    // "u8", "i32", "const u8*", "u8**" (Design §1.2/§4.4). Composites render
+    // as "struct N", "union N", "enum N", and "T[count]" (recorded v0.2
+    // rendering decision).
     [[nodiscard]] std::string toString(TypeId) const;
 
     // Classification helpers. Member functions: classification requires the
@@ -61,6 +91,15 @@ public:
     [[nodiscard]] bool isFloat(TypeId) const;
     [[nodiscard]] bool isPointer(TypeId) const;
     [[nodiscard]] bool isPointerToVoid(TypeId) const;
+    [[nodiscard]] bool isStruct(TypeId) const;
+    [[nodiscard]] bool isUnion(TypeId) const;
+    [[nodiscard]] bool isEnum(TypeId) const;
+    [[nodiscard]] bool isArray(TypeId) const;
+    [[nodiscard]] bool isComposite(TypeId) const;  // struct/union/enum/array
+
+    // Index of a named field within a struct/union record, or -1 when the
+    // record is not such a composite or has no field of that name.
+    [[nodiscard]] std::int64_t memberIndex(TypeId, std::string_view) const;
 
     // Logical (target-independent) bit width of a scalar primitive; pointers
     // report the target-independent address-model width of 64 (actual layout

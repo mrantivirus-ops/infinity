@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--interpret"
+  ],
+  "exit": 1,
+  "stderr": "at least one field"
+}

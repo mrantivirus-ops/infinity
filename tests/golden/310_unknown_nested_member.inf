@@ -1,0 +1,3 @@
+struct B { i32 y; };
+struct A { struct B b; };
+i32 main() { struct A a; return a.b.missing; }

@@ -1,0 +1,2 @@
+struct Empty {};
+i32 main() { struct Empty e; return 0; }

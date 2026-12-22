@@ -1,0 +1,2 @@
+struct P { i32 x; };
+i32 main() { struct P a; struct P b; a.x = 1; b.x = 2; a = b; return a.x; }

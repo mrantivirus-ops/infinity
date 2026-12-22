@@ -49,6 +49,10 @@ enum class HOpcode : std::uint16_t {
     PtrOffset,  // element-scaled pointer arithmetic (byte scaling resolved
                 // before MIR per §32.9)
     PtrDiff,
+    // v0.2: address of a struct/union field (§4.3). operands[0] is a
+    // pointer to the struct; intImm is the member index; the result is a
+    // pointer to the member type. Pure address computation.
+    MemberAddr,
     // Calls (§30.8: resolved callee FunctionId, semantic signature)
     Call,
     // Structured control (§30.4)
@@ -105,6 +109,10 @@ struct HFunction {
 struct HModule {
     std::vector<HFunction> functions;
     std::vector<std::pair<ir::SymbolId, ir::TypeId>> globals;  // symbol + type
+    // v0.2 string-literal data backing the synthesized const-global
+    // symbols (docs/decisions.md v0.2): same content and order as the
+    // LogicalIR module's stringData.
+    std::vector<std::pair<ir::SymbolId, std::string>> stringData;
 };
 
 // LogicalIR -> HIR lowering (§27.6).

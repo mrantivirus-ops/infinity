@@ -1,0 +1,16 @@
+// v0.2 structs: local and global aggregate places, member reads/writes.
+struct Point {
+    i32 x;
+    i32 y;
+};
+
+struct Point origin;
+
+i32 main() {
+    origin.x = 10;
+    origin.y = 20;
+    struct Point p;
+    p.x = 3;
+    p.y = 4;
+    return origin.x + origin.y + p.x + p.y;
+}

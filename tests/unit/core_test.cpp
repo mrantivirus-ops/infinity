@@ -113,3 +113,47 @@ INF_TEST(type_table_interning_and_names) {
     INF_CHECK_EQ(types.scalarBits(ptrA), 64u);
     INF_CHECK_EQ(types.scalarBits(types.prim(ir::PrimKind::Bool)), 1u);
 }
+
+// v0.2 composites: nominal struct/union/enum records, structural arrays,
+// classification, rendering, and member lookup (Design §4.3/§4.7).
+INF_TEST(type_table_composites) {
+    ir::TypeTable types;
+    const ir::TypeId i32 = types.prim(ir::PrimKind::I32);
+    const ir::TypeId f64 = types.prim(ir::PrimKind::F64);
+
+    const ir::TypeId s = types.declareComposite(ir::TypeKind::Struct, "Point");
+    types.defineComposite(s, {i32, f64}, {"x", "y"});
+    const ir::TypeId u = types.declareComposite(ir::TypeKind::Union, "Raw");
+    types.defineComposite(u, {i32, f64}, {"a", "b"});
+    const ir::TypeId e = types.declareComposite(ir::TypeKind::Enum, "Status");
+
+    INF_CHECK(types.isStruct(s));
+    INF_CHECK(types.isUnion(u));
+    INF_CHECK(types.isEnum(e));
+    INF_CHECK(types.isComposite(s));
+    INF_CHECK(types.isComposite(e));
+    INF_CHECK(!types.isComposite(i32));
+    INF_CHECK(!types.isIntegral(e));   // nominal: not an integer type
+    INF_CHECK_EQ(types.scalarBits(e), 32u);  // recorded i32 representation
+
+    // Arrays intern structurally; composites are nominal per declaration.
+    const ir::TypeId a1 = types.array(i32, 4);
+    const ir::TypeId a2 = types.array(i32, 4);
+    const ir::TypeId a3 = types.array(i32, 5);
+    INF_CHECK(a1 == a2);
+    INF_CHECK(a1 != a3);
+    INF_CHECK(types.isArray(a1));
+    const ir::TypeId s2 = types.declareComposite(ir::TypeKind::Struct, "Other");
+    types.defineComposite(s2, {i32, f64}, {"x", "y"});
+    INF_CHECK(s != s2);  // nominal identity despite identical members
+
+    INF_CHECK(types.toString(s) == "struct Point");
+    INF_CHECK(types.toString(u) == "union Raw");
+    INF_CHECK(types.toString(e) == "enum Status");
+    INF_CHECK(types.toString(a1) == "i32[4]");
+
+    INF_CHECK_EQ(types.memberIndex(s, "x"), 0);
+    INF_CHECK_EQ(types.memberIndex(s, "y"), 1);
+    INF_CHECK_EQ(types.memberIndex(s, "z"), -1);
+    INF_CHECK_EQ(types.memberIndex(i32, "x"), -1);  // not a composite
+}
