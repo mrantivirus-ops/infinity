@@ -1,0 +1,14 @@
+// Regression (wave 3): float arithmetic uses the plain add/sub/mul/neg
+// vocabulary (Design 32.7: opcodes must state exact semantics; wrapping
+// names are integral-only). The MIR dump pins the split.
+i32 main() {
+    f64 a = 1.5;
+    f64 b = 2.25;
+    f64 c = a * b + a;    // 4.875
+    f64 d = a - b;        // -0.75
+    f64 e = -a;           // -1.5
+    if (c > 4.0) {
+        return ((d + e + 2.25) as i32) + 4;  // 4
+    }
+    return 1;
+}

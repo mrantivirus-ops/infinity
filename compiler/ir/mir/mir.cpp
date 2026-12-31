@@ -56,7 +56,7 @@
 //     pure value (code identity) scheduled through the standard pure-node
 //     placement; callee and the fn-ptr result type carry over. A SoN
 //     indirect Call (callee Invalid, data[0] = target) lowers to a MIR Call
-//     with callee Invalid and operands[0] = the target vreg ahead of the
+//     with callee Invalid and operands[0] = the target value ahead of the
 //     arguments; effect scheduling is the direct-call path (the SoN
 //     effect-token chains) with the extra leading operand.
 //   * v0.3 (§16.8): distinct-typed values keep their distinct TypeId in the
@@ -85,6 +85,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -135,10 +136,39 @@ std::string blockLabel(std::size_t index) {
 std::string formatDouble(double v) {
     char buffer[40];
     const int written = std::snprintf(buffer, sizeof(buffer), "%.17g", v);
-    if (written <= 0) {
+    // written is the untruncated length: reject encoding errors (<= 0) and
+    // truncation (>= the buffer bound) so a cut-off render can never
+    // construct an out-of-bounds string.
+    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(buffer)) {
         return "0";
     }
     return std::string(buffer, static_cast<std::size_t>(written));
+}
+
+// Checked signed 64-bit product (pointer-offset constant folding: the
+// index times the element size). `multiplier` is a pinned element size,
+// always positive. The bound is tested by division against
+// INT64_MAX/INT64_MIN before the multiply: computing the product in the
+// signed domain first would be UB whenever it leaves the int64 range (an
+// unsigned-domain product cannot detect the wrap either — a large exact
+// product can land anywhere in the wrapped bit pattern). Returns false
+// when the exact product does not fit.
+bool mulInt64Checked(std::int64_t index, std::int64_t multiplier, std::int64_t& out) {
+    if (multiplier == 0) {
+        out = 0;
+        return true;
+    }
+    if (index >= 0) {
+        if (index > INT64_MAX / multiplier) {
+            return false;  // wraps above INT64_MAX
+        }
+    } else if (index < INT64_MIN / multiplier) {
+        // C++ division truncates toward zero, so INT64_MIN / multiplier is
+        // ceil of the real quotient — the exact lower bound.
+        return false;
+    }
+    out = index * multiplier;  // in range by the bound check above
+    return true;
 }
 
 // Local stand-in for AnalysisResult::findFunction (hir.cpp pattern: the
@@ -393,6 +423,10 @@ std::string_view mOpName(MOpcode op) noexcept {
         case MOpcode::Const: return "const";
         case MOpcode::Param: return "param";
         case MOpcode::GlobalRef: return "globalref";
+        case MOpcode::Add: return "add";
+        case MOpcode::Sub: return "sub";
+        case MOpcode::Mul: return "mul";
+        case MOpcode::Neg: return "neg";
         case MOpcode::AddWrap: return "add.wrap";
         case MOpcode::SubWrap: return "sub.wrap";
         case MOpcode::MulWrap: return "mul.wrap";
@@ -1649,10 +1683,21 @@ bool FunctionLowering::emitNode(std::size_t b, const son::SNode& n) {
                 return false;
             }
             MInstr op;
+            // §32.7: the wrap vocabulary states a wraparound precondition
+            // only integral arithmetic has; float arithmetic (the semantic
+            // layer allows float operands) takes the plain non-wrap opcodes
+            // so the opcode never lies about overflow semantics.
+            const bool floatArithmetic = types_.isFloat(n.type);
             switch (n.op) {
-                case son::SOp::Add: op.opcode = MOpcode::AddWrap; break;
-                case son::SOp::Sub: op.opcode = MOpcode::SubWrap; break;
-                case son::SOp::Mul: op.opcode = MOpcode::MulWrap; break;
+                case son::SOp::Add:
+                    op.opcode = floatArithmetic ? MOpcode::Add : MOpcode::AddWrap;
+                    break;
+                case son::SOp::Sub:
+                    op.opcode = floatArithmetic ? MOpcode::Sub : MOpcode::SubWrap;
+                    break;
+                case son::SOp::Mul:
+                    op.opcode = floatArithmetic ? MOpcode::Mul : MOpcode::MulWrap;
+                    break;
                 case son::SOp::Div: op.opcode = MOpcode::Div; break;
                 case son::SOp::Rem: op.opcode = MOpcode::Rem; break;
                 case son::SOp::BitAnd: op.opcode = MOpcode::BitAnd; break;
@@ -1660,7 +1705,9 @@ bool FunctionLowering::emitNode(std::size_t b, const son::SNode& n) {
                 case son::SOp::BitXor: op.opcode = MOpcode::BitXor; break;
                 case son::SOp::Shl: op.opcode = MOpcode::ShlWrap; break;
                 case son::SOp::Shr: op.opcode = MOpcode::ShrWrap; break;
-                case son::SOp::Neg: op.opcode = MOpcode::NegWrap; break;
+                case son::SOp::Neg:
+                    op.opcode = floatArithmetic ? MOpcode::Neg : MOpcode::NegWrap;
+                    break;
                 case son::SOp::Not: op.opcode = MOpcode::Not; break;
                 case son::SOp::BitNot: op.opcode = MOpcode::BitNot; break;
                 default: return false;  // unreachable: op filtered above
@@ -1714,12 +1761,22 @@ bool FunctionLowering::emitPtrOffset(std::size_t b, const son::SNode& n) {
     const source::SourceSpan span = spanOf(n);
     const bool fold = index->op == son::SOp::Const;  // integral is validated
     if (fold) {
-        // Constant index: the byte offset folds into one constant.
+        // Constant index: the byte offset folds into one constant. The
+        // product is checked: index->intImm * element can leave the int64
+        // range for large constants, and a signed multiply there would be
+        // UB; on overflow the lowering fails with the pointer-offset
+        // overflow (an unrepresentable byte displacement).
+        std::int64_t byteOffset = 0;
+        if (!mulInt64Checked(index->intImm, static_cast<std::int64_t>(element),
+                             byteOffset)) {
+            fail(span, "pointer offset byte displacement overflows int64");
+            return false;
+        }
         MInstr constant;
         constant.opcode = MOpcode::Const;
         constant.result = ptrByteValue_.at(n.id);
         constant.type = index->type;
-        constant.intImm = index->intImm * static_cast<std::int64_t>(element);
+        constant.intImm = byteOffset;
         constant.span = span;
         emitInstr(b, std::move(constant));
     } else {
@@ -2026,6 +2083,9 @@ bool operandCountOk(MOpcode op, std::size_t count) {
         case MOpcode::Alloca:
         case MOpcode::FnAddr:
             return count == 0;
+        case MOpcode::Add:
+        case MOpcode::Sub:
+        case MOpcode::Mul:
         case MOpcode::AddWrap:
         case MOpcode::SubWrap:
         case MOpcode::MulWrap:
@@ -2041,6 +2101,7 @@ bool operandCountOk(MOpcode op, std::size_t count) {
         case MOpcode::PtrDiff:
         case MOpcode::Store:
             return count == 2;
+        case MOpcode::Neg:
         case MOpcode::NegWrap:
         case MOpcode::Not:
         case MOpcode::BitNot:
@@ -2175,6 +2236,68 @@ private:
                 add(owner, object,
                     "recorded alignment does not match the scalar type of the access",
                     instr.span);
+            }
+        }
+    }
+
+    // §32.7 operand-kind rules: the *.wrap family states a wraparound
+    // precondition and the bitwise/shift ops state bitwise semantics, so
+    // their result and operand types must be integral; the plain float
+    // family (Add/Sub/Mul/Neg) is float arithmetic, which has no wraparound
+    // precondition; Not is logical negation and requires bool. Div/Rem mix
+    // integral trapping with IEEE float semantics and carry no kind rule.
+    // A violation is a finding: the opcode's stated semantics would be
+    // false (a wrap opcode over float types, or float arithmetic stated as
+    // wrapping).
+    void checkOperandKinds(const std::string& owner, const std::string& object,
+                           const MInstr& instr,
+                           const std::vector<ir::TypeId>& operandTypes) {
+        enum class Required { Integral, Float, Bool };
+        Required required;
+        switch (instr.opcode) {
+            case MOpcode::AddWrap:
+            case MOpcode::SubWrap:
+            case MOpcode::MulWrap:
+            case MOpcode::NegWrap:
+            case MOpcode::ShlWrap:
+            case MOpcode::ShrWrap:
+            case MOpcode::BitAnd:
+            case MOpcode::BitOr:
+            case MOpcode::BitXor:
+            case MOpcode::BitNot:
+                required = Required::Integral;
+                break;
+            case MOpcode::Add:
+            case MOpcode::Sub:
+            case MOpcode::Mul:
+            case MOpcode::Neg:
+                required = Required::Float;
+                break;
+            case MOpcode::Not:
+                required = Required::Bool;
+                break;
+            default:
+                return;  // Div/Rem: no pinned kind rule
+        }
+        const auto satisfies = [&](ir::TypeId t) {
+            switch (required) {
+                case Required::Integral: return types_.isIntegral(t);
+                case Required::Float: return types_.isFloat(t);
+                case Required::Bool: return types_.isBool(t);
+            }
+            return false;
+        };
+        const std::string want = required == Required::Integral ? "an integer"
+                                : required == Required::Float ? "a float"
+                                                               : "bool";
+        if (ir::valid(instr.type) && !satisfies(instr.type)) {
+            add(owner, object,
+                std::string(mOpName(instr.opcode)) + " result type is not " + want,
+                instr.span);
+        }
+        for (const ir::TypeId t : operandTypes) {
+            if (ir::valid(t) && !satisfies(t)) {
+                add(owner, object, "operand type is not " + want, instr.span);
             }
         }
     }
@@ -2396,6 +2519,17 @@ private:
 
         DomTree dom;
         dom.build(succ);
+        // §32.14 reachability: the predCount check above catches dangling
+        // blocks, not disconnected cycles (a self-contained loop has
+        // predecessors but no path from the entry); the dominator tree's
+        // reachability flags every block the entry cannot reach.
+        for (std::size_t b = 0; b < fn.blocks.size(); ++b) {
+            if (!dom.reachable(b)) {
+                add(owner, "block " + blockLabel(b),
+                    "block " + blockLabel(b) + " is unreachable",
+                    fn.blocks[b].term.span);
+            }
+        }
 
         // Pass B: dominance and per-opcode checks.
         for (std::size_t b = 0; b < fn.blocks.size(); ++b) {
@@ -2466,6 +2600,21 @@ private:
                             add(owner, object, "load address is not a pointer value",
                                 instr.span);
                         }
+                        // §32.8: the access type must equal the address
+                        // pointee, with distinct unwrapped on both sides (the
+                        // recorded v0.3 distinct-representation equivalence).
+                        if (operandTypes.size() >= 1 && ir::valid(operandTypes[0]) &&
+                            types_.isPointer(operandTypes[0]) && ir::valid(instr.type)) {
+                            const ir::TypeId pointee =
+                                types_.info(operandTypes[0]).pointee;
+                            if (ir::valid(pointee) &&
+                                types_.unwrapDistinct(pointee) !=
+                                    types_.unwrapDistinct(instr.type)) {
+                                add(owner, object,
+                                    "load access type does not match the address pointee",
+                                    instr.span);
+                            }
+                        }
                         break;
                     case MOpcode::Store:
                         checkMemoryAttrs(owner, object, instr);
@@ -2481,6 +2630,21 @@ private:
                             ir::valid(instr.type) && operandTypes[1] != instr.type) {
                             add(owner, object,
                                 "stored value type does not match the store type", instr.span);
+                        }
+                        // §32.8: the access type must equal the address
+                        // pointee, with distinct unwrapped on both sides (the
+                        // recorded v0.3 distinct-representation equivalence).
+                        if (operandTypes.size() >= 1 && ir::valid(operandTypes[0]) &&
+                            types_.isPointer(operandTypes[0]) && ir::valid(instr.type)) {
+                            const ir::TypeId pointee =
+                                types_.info(operandTypes[0]).pointee;
+                            if (ir::valid(pointee) &&
+                                types_.unwrapDistinct(pointee) !=
+                                    types_.unwrapDistinct(instr.type)) {
+                                add(owner, object,
+                                    "store access type does not match the address pointee",
+                                    instr.span);
+                            }
                         }
                         break;
                     case MOpcode::Cmp:
@@ -2524,6 +2688,10 @@ private:
                             add(owner, object, "cast has no valid result type", instr.span);
                         }
                         break;
+                    case MOpcode::Add:
+                    case MOpcode::Sub:
+                    case MOpcode::Mul:
+                    case MOpcode::Neg:
                     case MOpcode::AddWrap:
                     case MOpcode::SubWrap:
                     case MOpcode::MulWrap:
@@ -2547,6 +2715,7 @@ private:
                                     instr.span);
                             }
                         }
+                        checkOperandKinds(owner, object, instr, operandTypes);
                         break;
                     case MOpcode::PtrAddByte:
                         if (operandTypes.size() >= 1 && ir::valid(operandTypes[0]) &&
@@ -2721,7 +2890,12 @@ private:
             const MTerm& term = block.term;
             const std::string object = "term " + std::string(termName(term.kind));
             if (term.kind == TermKind::CondBr) {
-                checkUse(owner, defs, dom, b, end, term.cond, object, "condition", term.span);
+                const ir::TypeId condType =
+                    checkUse(owner, defs, dom, b, end, term.cond, object, "condition",
+                             term.span);
+                if (ir::valid(condType) && !types_.isBool(condType)) {
+                    add(owner, object, "condbr condition type is not bool", term.span);
+                }
             }
             if (term.kind == TermKind::Return) {
                 for (std::size_t k = 0; k < term.returnValues.size(); ++k) {
@@ -2946,6 +3120,61 @@ private:
         } else if (found->second != type) {
             findings.push_back("global " + std::to_string(raw(symbol)) +
                                ": type differs between input and output");
+        }
+    }
+
+    // v0.2 stringData survival: the output carries the input's string
+    // literals with the same symbols, byte content, and order (the module
+    // contract), compared entry-for-entry because the order is part of it.
+    if (input.stringData.size() != output.stringData.size()) {
+        findings.push_back("module: input has " +
+                           std::to_string(input.stringData.size()) +
+                           " string entries, the output has " +
+                           std::to_string(output.stringData.size()));
+    }
+    const std::size_t strings =
+        std::min(input.stringData.size(), output.stringData.size());
+    for (std::size_t i = 0; i < strings; ++i) {
+        const auto& [inSymbol, inBytes] = input.stringData[i];
+        const auto& [outSymbol, outBytes] = output.stringData[i];
+        if (inSymbol != outSymbol) {
+            findings.push_back("module: string entry #" + std::to_string(i + 1) +
+                               " symbol differs between input and output");
+        } else if (inBytes != outBytes) {
+            findings.push_back("module: string " + std::to_string(raw(inSymbol)) +
+                               " bytes differ between input and output");
+        }
+    }
+
+    // Reverse direction (the SoN transition's fabrication check): an
+    // output function or global no input declares is fabricated, not lowered.
+    for (const MFunction& fn : output.functions) {
+        bool found = false;
+        for (const auto& [id, graph] : input.functions) {
+            if (id == fn.function) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            findings.push_back("module: output function " +
+                               std::to_string(raw(fn.function)) +
+                               " has no function in the input");
+        }
+    }
+
+    for (const auto& entry : output.globals) {
+        bool found = false;
+        for (const auto& [symbol, type] : input.globals) {
+            if (symbol == entry.first) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            findings.push_back("module: output global " +
+                               std::to_string(raw(entry.first)) +
+                               " has no global in the input");
         }
     }
 

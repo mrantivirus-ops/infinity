@@ -1,0 +1,11 @@
+// Negative (FIX-B): explicit type arguments on a call to a NON-generic
+// function were silently ignored by semantic analysis; the recorded misuse
+// diagnostic (E3001) rejects them — real instantiations are rewritten by
+// the generics pass before semantic analysis.
+i32 foo(i32 x) {
+    return x;
+}
+
+i32 main() {
+    return foo<i32>(7);
+}

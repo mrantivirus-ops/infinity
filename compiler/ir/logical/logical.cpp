@@ -754,10 +754,14 @@ NodeId Builder::buildStmt(const AstNode* stmt) {
             return emit(std::move(out));
         }
         case AstKind::For: {
-            // Variable arity [init?][cond?][step?]body, in source order
-            // (§29.6). The init is a VarDecl or ExprStmt node so the four
-            // positions are recoverable (statement-op = init, value exprs
-            // after it are cond then step, last operand is the body).
+            // [init?][cond][step?]body, in source order (§29.6). The init is
+            // a VarDecl or ExprStmt node so the three positions are
+            // recoverable (statement-op = init, the value exprs after it are
+            // cond then step, last operand is the body). INVARIANT: the
+            // condition slot is always present (an explicit true literal
+            // when the source omits the condition), so the encoding is
+            // never ambiguous: `for (i = 0; ; i + 1)` cannot decode its step
+            // as the condition.
             const auto& node = static_cast<const frontend::For&>(*stmt);
             std::vector<NodeId> operands;
             if (node.init != nullptr) {
@@ -777,6 +781,16 @@ NodeId Builder::buildStmt(const AstNode* stmt) {
             if (node.condition != nullptr) {
                 operands.push_back(buildExpr(node.condition.get()));
                 if (failed_) return NodeId::Invalid;
+            } else {
+                // Omitted source condition: the explicit true literal the
+                // invariant above requires. Synthesized provenance is the
+                // for statement itself (§27.3.6).
+                LNode cond;
+                cond.op = LOp::LitBool;
+                cond.type = types_.prim(ir::PrimKind::Bool);
+                cond.intImm = 1;
+                cond.span = stmt->span;
+                operands.push_back(emit(std::move(cond)));
             }
             if (node.step != nullptr) {
                 operands.push_back(buildExpr(node.step.get()));
@@ -851,11 +865,8 @@ NodeId Builder::buildAssign(const frontend::Assign& assign) {
 
 NodeId Builder::buildCompoundAssign(const frontend::CompoundAssign& assign) {
     if (assign.op == frontend::AssignOp::Plain) {
-        frontend::Assign plain;
-        plain.kind = AstKind::Assign;
-        plain.span = assign.span;
-        // The AST contract owns these children; rebuild a plain view without
-        // stealing ownership by lowering the pieces directly.
+        // Plain compound assignment is exactly Assign: lower the place and
+        // the value directly (the AST contract owns the children).
         const NodeId target = buildPlace(assign.target.get());
         if (failed_) return NodeId::Invalid;
         const NodeId value = buildExpr(assign.value.get());
@@ -1250,6 +1261,8 @@ NodeId Builder::buildExpr(const AstNode* expr) {
             LNode node;
             node.op = LOp::LitInt;
             node.type = type;
+            // intImm carries the two's-complement 64-bit pattern (consumers
+            // and the dump read it through the node type).
             node.intImm = static_cast<std::int64_t>(lit.value);
             node.span = lit.span;
             return wrapConversion(emit(std::move(node)), expr);
@@ -1838,8 +1851,11 @@ void Checker::checkNode(NodeId id) {
             if (body != nullptr && body->op != LOp::Block) {
                 add(id, "for body must be a Block");
             }
-            // Recover [init?][cond?][step?] from the operands before the body
-            // (builder order, see file comment).
+            // Recover [init?][cond][step?] from the operands before the
+            // body (builder order, see the builder's For case). Invariant:
+            // the condition slot is always present (an explicit true
+            // literal when the source omits the condition), so the step can
+            // never be consumed as the condition.
             std::size_t i = 0;
             const std::size_t preBody = node.operands.size() - 1;
             if (preBody > 3) {
@@ -2514,8 +2530,10 @@ std::string dump(const LogicalModule& module, const ir::TypeTable& types) {
             continue;
         }
         if (node.op == LOp::Call && !ir::valid(node.function)) {
-            // v0.3 dump form: indirect call marker "call @<indirect>".
-            out += "call @<indirect>";
+            // v0.3 dump form: indirect call marker "Call @<indirect>"
+            // (CamelCase, matching the rest of this stage's dump
+            // vocabulary; a direct call renders "Call").
+            out += "Call @<indirect>";
         } else {
             out += opName(node.op);
         }
@@ -2536,7 +2554,19 @@ std::string dump(const LogicalModule& module, const ir::TypeTable& types) {
             out += " fn=";
             out += std::to_string(raw(node.function));
         }
-        if (node.op == LOp::LitInt || node.op == LOp::LitBool) {
+        if (node.op == LOp::LitInt) {
+            // intImm stores the two's-complement 64-bit pattern (see the
+            // IntLit lowering); an unsigned node renders that pattern back
+            // through uint64_t, so a u64 literal above INT64_MAX dumps its
+            // true value (18446744073709551615, not -1).
+            out += " imm=";
+            if (ir::valid(node.type) && types.isIntegral(node.type) &&
+                !types.isSigned(node.type)) {
+                out += std::to_string(static_cast<std::uint64_t>(node.intImm));
+            } else {
+                out += std::to_string(node.intImm);
+            }
+        } else if (node.op == LOp::LitBool) {
             out += " imm=";
             out += std::to_string(node.intImm);
         } else if (node.op == LOp::LitFloat) {

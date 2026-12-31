@@ -1,0 +1,10 @@
+// Negative (FIX-B): the recorded conversion set has no non-literal
+// f64 <-> f32 conversion, so a mixed-width float compound assignment is
+// rejected here instead of being silently accepted and failing later as a
+// defect-class mismatched binary (E4001).
+i32 main() {
+    f32 x = 1.5;
+    f64 y = 2.5;
+    x *= y;
+    return 0;
+}

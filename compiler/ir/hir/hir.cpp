@@ -24,6 +24,20 @@
 //     ops are Reads/Writes/Allocates/Frees, calls are Calls except the
 //     Malloc/Realloc builtins (Allocates) and Free (Frees); everything else
 //     is Pure.
+//   * HOpcode::Loop carries at most the two regions of the verified loop
+//     shape: regionA is the body (condition test at its top), regionB the
+//     optional for-step latch. The body's fall-through and every
+//     hir.continue flow into the latch; the latch's valueless Yield is the
+//     loop's single back edge, so the step executes exactly once per
+//     iteration on both the fall-through and every continue path, and
+//     never on break/return exits (the C family rule the interpreter
+//     pins). A while loop (or a for without a step) has no latch.
+//   * When an If's both sub-regions terminate in Return (recursively), the
+//     owning region is closed at that point: statements after the If in
+//     that region are unreachable and dropped, mirroring the post-
+//     terminator rule for blocks. The region ends in the valueless
+//     unreachable-join Yield marker (region 0 of a void function keeps its
+//     implicit Return terminator).
 //
 // LogicalIR node-shape assumptions (the encoding is not fixed by the
 // logical_ir.hpp contract; stated here for that reason):
@@ -633,13 +647,36 @@ void FunctionLowering::lowerStmt(std::size_t rIdx, const LNode& stmt) {
                     setTerm(rElse, term);
                 }
             }
+            if (allPathsReturned(rIdx)) {
+                // Both sub-regions ended in Return (recursively): every path
+                // out of this statement has already returned and the join
+                // is unreachable. Close the region so statements after this
+                // if are dropped as unreachable (lowerBlockInto's rule) —
+                // the same valueless unreachable-join Yield marker run()
+                // emits, except the function body of a void function, which
+                // keeps its documented implicit Return terminator.
+                HTerm term;
+                term.span = stmt.span;
+                term.kind = (rIdx == 0 && types_.isVoid(fn_->returnType))
+                                 ? TermKind::Return
+                                 : TermKind::Yield;
+                setTerm(rIdx, term);
+            }
             return;
         }
         case LOp::While:
         case LOp::For: {
             // While: [cond, body]. For: [init, cond, step, body], NodeId 0
             // marks an absent part. Both lower to one hir.loop whose body
-            // region tests the condition at its top (§30.4).
+            // region tests the condition at its top (§30.4). The for-step
+            // lowers into a dedicated latch region, the loop's second
+            // region (regionB): the body's fall-through and every
+            // hir.continue in the body flow into the latch, and only the
+            // latch's Yield is the back edge. The step therefore executes
+            // exactly once per iteration on both the fall-through and every
+            // continue path, and never on break/return exits — the C family
+            // rule the interpreter pins. A while loop (or a for without a
+            // step) has no latch region.
             const bool isFor = stmt.op == LOp::For;
             const LNode* initNode =
                 isFor ? getNode(module_, childAt(stmt, 0)) : nullptr;
@@ -665,11 +702,16 @@ void FunctionLowering::lowerStmt(std::size_t rIdx, const LNode& stmt) {
                 }
             }
             const std::size_t rBody = newRegion();
+            const std::size_t rLatch =
+                stepNode != nullptr ? newRegion() : std::size_t{0};
             HInstr loop;
             loop.opcode = HOpcode::Loop;
             loop.effect = Effect::Pure;
             loop.regionA =
                 ir::RegionId(static_cast<std::uint32_t>(rBody + 1));
+            loop.regionB = rLatch != 0
+                               ? ir::RegionId(static_cast<std::uint32_t>(rLatch + 1))
+                               : ir::RegionId::Invalid;
             loop.span = stmt.span;
             emit(rIdx, loop);
             if (condNode != nullptr) {
@@ -705,18 +747,30 @@ void FunctionLowering::lowerStmt(std::size_t rIdx, const LNode& stmt) {
             if (failed_) {
                 return;
             }
-            if (stepNode != nullptr && !terminated(rBody)) {
+            if (rLatch != 0) {
+                // The latch holds the step. It is lowered unconditionally:
+                // even when the body never falls through, a hir.continue
+                // path can still reach the latch (the step must run there).
                 if (stepNode->op == LOp::Assign || stepNode->op == LOp::ExprStmt ||
                     stepNode->op == LOp::VarDecl) {
-                    lowerStmt(rBody, *stepNode);
+                    lowerStmt(rLatch, *stepNode);
                 } else {
-                    lowerExpr(rBody, *stepNode);
+                    lowerExpr(rLatch, *stepNode);
                 }
                 if (failed_) {
                     return;
                 }
+                if (!terminated(rLatch)) {
+                    // The latch's valueless Yield is the loop's back edge.
+                    HTerm term;
+                    term.kind = TermKind::Yield;
+                    term.span = stepNode->span;
+                    setTerm(rLatch, term);
+                }
             }
             if (!terminated(rBody)) {
+                // The body's fall-through flows into the latch when one
+                // exists, otherwise straight to the loop's back edge.
                 HTerm term;
                 term.kind = TermKind::Yield;
                 term.span = bodyBlock->span;
@@ -1231,11 +1285,28 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
         }
         case LOp::AddrOf: {
             ir::SymbolId symbol = expr.symbol;
+            const LNode* inner = getNode(module_, childAt(expr, 0));
+            if (!ir::valid(symbol) && inner != nullptr &&
+                inner->op == LOp::SymRead) {
+                symbol = inner->symbol;
+            }
             if (!ir::valid(symbol)) {
-                const LNode* inner = getNode(module_, childAt(expr, 0));
-                if (inner != nullptr && inner->op == LOp::SymRead) {
-                    symbol = inner->symbol;
+                // &<place> whose place is not a symbol (&p[i], &s.f, &*q —
+                // all legal places, §29.5): the place's address IS the
+                // value. placeAddress already computes Deref/Index/
+                // PtrOffset/Member addresses for assignment targets, so the
+                // same machinery serves the address-of operand.
+                if (inner == nullptr) {
+                    fail(expr.span, "address-of has no operand");
+                    return ir::ValueId::Invalid;
                 }
+                ir::TypeId placeElem = ir::TypeId::Invalid;
+                const ir::ValueId addr =
+                    placeAddress(rIdx, *inner, placeElem);
+                if (failed_ || !ir::valid(addr)) {
+                    return ir::ValueId::Invalid;
+                }
+                return addr;
             }
             const auto it = env_.find(symbol);
             if (it != env_.end()) {
@@ -1283,11 +1354,76 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
             return emitLoad(rIdx, p, elem, expr.span);
         }
         case LOp::PtrOffset: {
-            const ir::ValueId v = emitBinary(rIdx, expr);
+            // Element-scaled pointer arithmetic `p + n` (§4.4/§32.9): a
+            // pointer plus an integer yields the offset pointer. Not a
+            // same-typed binary op (emitBinary would reject pointer +
+            // integer), so the op is emitted directly, mirroring the
+            // working place path in placeAddress.
+            const LNode* baseNode = getNode(module_, childAt(expr, 0));
+            const LNode* indexNode = getNode(module_, childAt(expr, 1));
+            if (baseNode == nullptr || indexNode == nullptr) {
+                fail(expr.span, "pointer offset needs a base and an index");
+                return ir::ValueId::Invalid;
+            }
+            const ir::ValueId b = lowerExpr(rIdx, *baseNode);
+            const ir::ValueId i = lowerExpr(rIdx, *indexNode);
+            if (failed_) {
+                return ir::ValueId::Invalid;
+            }
+            const ir::TypeId bt = typeOf(b);
+            if (!types_.isPointer(bt) || !types_.isIntegral(typeOf(i))) {
+                fail(expr.span, "pointer offset operands have wrong types");
+                return ir::ValueId::Invalid;
+            }
+            const ir::ValueId v = newValue();
+            HInstr op;
+            op.opcode = HOpcode::PtrOffset;
+            op.result = v;
+            op.operands = {b, i};
+            op.type = bt;
+            op.effect = Effect::Pure;
+            op.span = expr.span;
+            emit(rIdx, op);
+            defineValue(v, bt);
             return v;
         }
         case LOp::PtrDiff: {
-            return emitBinary(rIdx, expr);
+            // Element-scaled pointer difference `p - q` (§32.9): two
+            // pointers in, i64 out (docs/decisions.md). emitBinary would
+            // emit Add with a pointer result type, so the op is emitted
+            // directly with the i64 result the HIR/SoN verifiers pin.
+            const LNode* lhsNode = getNode(module_, childAt(expr, 0));
+            const LNode* rhsNode = getNode(module_, childAt(expr, 1));
+            if (lhsNode == nullptr || rhsNode == nullptr) {
+                fail(expr.span, "pointer difference is missing an operand");
+                return ir::ValueId::Invalid;
+            }
+            const ir::ValueId lhs = lowerExpr(rIdx, *lhsNode);
+            const ir::ValueId rhs = lowerExpr(rIdx, *rhsNode);
+            if (failed_) {
+                return ir::ValueId::Invalid;
+            }
+            const ir::TypeId lt = typeOf(lhs);
+            const ir::TypeId rt = typeOf(rhs);
+            if (!types_.isPointer(lt) || !types_.isPointer(rt)) {
+                fail(expr.span, "pointer difference requires pointer operands");
+                return ir::ValueId::Invalid;
+            }
+            if (lt != rt) {
+                fail(expr.span, "pointer difference operands have different types");
+                return ir::ValueId::Invalid;
+            }
+            const ir::ValueId v = newValue();
+            HInstr op;
+            op.opcode = HOpcode::PtrDiff;
+            op.result = v;
+            op.operands = {lhs, rhs};
+            op.type = types_.prim(ir::PrimKind::I64);
+            op.effect = Effect::Pure;
+            op.span = expr.span;
+            emit(rIdx, op);
+            defineValue(v, op.type);
+            return v;
         }
         case LOp::Conv:
         case LOp::CastAs: {
@@ -1338,7 +1474,13 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
             }
             const auto code = static_cast<frontend::UnaryOp>(expr.intImm);
             if (code == frontend::UnaryOp::Deref) {
-                return lowerExpr(rIdx, expr);  // defensive; Deref has its own LOp
+                // Defensive only: dereference reaches lowerExpr as its own
+                // LOp::Deref node, never as a Unary. Recursing on this
+                // same node would not terminate; fail like the default
+                // case instead of looping.
+                fail(expr.span,
+                     "dereference appears in unary position instead of its own node");
+                return ir::ValueId::Invalid;
             }
             const ir::ValueId v = lowerExpr(rIdx, *inner);
             if (failed_) {
@@ -1805,7 +1947,12 @@ void dumpOp(std::string& out, const HInstr& op, const HModule& module,
             break;
         }
         case HOpcode::Loop: {
+            // The body region, then the latch region when the loop carries
+            // one (the for-step latch; a while loop prints no second id).
             line = "hir.loop r" + std::to_string(raw(op.regionA));
+            if (ir::valid(op.regionB)) {
+                line += ", r" + std::to_string(raw(op.regionB));
+            }
             break;
         }
         case HOpcode::MemberAddr: {
@@ -1833,14 +1980,15 @@ void dumpOp(std::string& out, const HInstr& op, const HModule& module,
     }
     out += indent + line + "\n";
 
-    // Nested structured regions print inline, one step deeper.
+    // Nested structured regions print inline, one step deeper. If's second
+    // region is the else region; Loop's is the latch (for-step) region.
     if (op.opcode == HOpcode::If || op.opcode == HOpcode::Loop) {
         for (const HRegion& candidate : regions) {
             if (candidate.id == op.regionA) {
                 dumpRegion(out, &candidate, module, regions, types, depth + 1);
             }
         }
-        if (op.opcode == HOpcode::If && ir::valid(op.regionB)) {
+        if (ir::valid(op.regionB)) {
             for (const HRegion& candidate : regions) {
                 if (candidate.id == op.regionB) {
                     dumpRegion(out, &candidate, module, regions, types, depth + 1);
@@ -2616,10 +2764,6 @@ private:
                         add(owner, object,
                             "hir.loop must not produce a value in v0.1", op.span);
                     }
-                    if (ir::valid(op.regionB)) {
-                        add(owner, object, "hir.loop must not carry an else region",
-                            op.span);
-                    }
                     if (op.operands.size() > 1) {
                         add(owner, object, "hir.loop takes at most one operand",
                             op.span);
@@ -2632,6 +2776,24 @@ private:
                         break;
                     }
                     walkRegion(rBody, fn, defs, defined, nullptr, true);
+                    // The optional second region of a hir.loop is the
+                    // for-step latch: the body fall-through and every
+                    // hir.continue flow into it, its Yield is the single
+                    // back edge, so the step runs exactly once per
+                    // iteration and never on break/return exits. The
+                    // verified shape: the latch resolves and its generic
+                    // terminator rule (a value-producing loop is illegal, so
+                    // a latch Yield carries no values) holds.
+                    if (ir::valid(op.regionB)) {
+                        std::size_t rLatch = 0;
+                        if (!regionIndex(fn, raw(op.regionB), rLatch)) {
+                            add(owner, object,
+                                "loop latch region does not resolve (stale RegionId)",
+                                op.span);
+                            break;
+                        }
+                        walkRegion(rLatch, fn, defs, defined, nullptr, true);
+                    }
                     break;
                 }
             }

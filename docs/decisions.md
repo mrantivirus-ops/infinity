@@ -247,3 +247,86 @@ the owner (§46.1-2) and the pipeline still ends at verified pre-RA LIR.
   `verification/ledger.md`.
 - No performance claims are made; no benchmarks are certified
   (IC23-PX §14, §22).
+
+## v0.3 wave 3 review wave (all-code standards review)
+
+Wave 3 reviewed every compiler source file against IC23-PX Edition 5.2, the
+INFINITY Design Document v0.4, the skills, and this ledger (ten review agents
+plus the lead over target/ABI/tests/docs). This section records the fixes
+applied and the decisions they encode.
+
+### v0.3 wave 3 decision ledger
+
+| Topic | Wave 3 choice | Basis | Status |
+|---|---|---|---|
+| Float arithmetic vocabulary | MIR gains plain Add/Sub/Mul/Neg opcodes (dump names add/sub/mul/neg) for float arithmetic; the *.wrap family is integral-only and the MIR verifier now enforces the split (wrap family requires integral operands, plain family requires float) | Design §32.7 (opcodes must state exact overflow semantics; wrapping names lie for floats) | Implementation choice, recorded |
+| For-loop step on continue | HIR lowers the loop step into a dedicated latch region (the loop op's regionB); SoN lowers the latch as a Region merging the body fall-through and every continue path, and the step ops run under the latch before the back edge; break/return bypass the latch; no-continue loops keep byte-identical SoN/MIR/LIR dumps | C-family semantics pinned by the interpreter; Design §30.4/§31.2 | Defect fix, recorded |
+| For without condition | The LogicalIR For operand layout always carries an explicit condition slot (a synthesized LitBool true when the source omits the condition); [init?][cond][step?]body | Design §27.3 rule 6 (no silent encoding ambiguity) | Defect fix, recorded |
+| Negative literals | The IntLit operand of a literal-aware Neg now carries its own checked type (the Neg branch previously left it untyped and every negative literal failed LogicalIR lowering with E4002; no earlier golden exercised a negative literal) | Design §29.10 | Defect fix, recorded; regression goldens 399/402 |
+| MIR edge arguments into LIR | LIR lowering emits explicit Mov instructions at the end of each predecessor block materializing the destination block's parameter vregs (the delegated phi-lowering-at-predecessor convention); the pre-RA verifier now rejects used-but-never-defined vregs | Design §27.6/§33; IC23-PX §12.1 | Defect fix, recorded; golden 401 pins the movs |
+| Interpreter exit sentinel | runInterpreter returns a structured InterpreterResult {Completed, Trapped, Defect, status}; the driver maps only genuine trap/defect outcomes to exit 4/3; a normal return of -1/-2 produces the program's own POSIX status (255/254) | Design §38.8; POSIX status conventions | Defect fix, recorded; golden 402 |
+| Interpreter step budget | Execution budget exhaustion (100000000 steps) is a trap-class outcome (exit 4 family), not an Ice compiler defect | Recorded trap taxonomy | Reclassification, recorded |
+| Interpreter comparisons | Signed relational comparisons use the operand's (lhs) type signedness, not the comparison node's bool type | Design §16.2 signedness rules | Defect fix, recorded; golden 399 |
+| Generic instance identity | renderTypeRef renders const bindings and const pointees exactly as TypeTable::toString, so instances differing only by const no longer collide on the rendered identity | §16.4 qualifiers compose predictably | Defect fix, recorded |
+| Generic fn-ptr carriers | walkTypeRef/cloneTypeRef preserve the isFnPtr/fnParamTypes shape when substituting or rewriting (a generic instance as the return carrier of a fn-ptr type) | §16.10 | Defect fix, recorded |
+| Generic expansion budget | Cumulative 1000000-cloned-node resource bound across fixpoint rounds; exhaustion reports the E3013 non-convergence path naming the budget | IC23-PX resource bounds enforced | Implementation choice, recorded |
+| Pointer depth substitution | cloneTypeRef rejects summed pointer depths over 255 (E3003-class diagnostic at the substitution site) instead of narrowing | IC23-PX §12.1 conversions | Defect fix, recorded |
+| Shift literal adaptation | Shl/Shr adapt a literal count to the left operand's type (the same recorded adaptation rule as the other arithmetic); non-literal mismatched counts remain an error | Recorded literal adaptation rule | Defect fix, recorded; golden 390 |
+| Float compound assignment | Mixed-width float compound assignment (f32 op= f64 value) is rejected (no non-literal f64<->f32 conversion exists in the subset) | Recorded conversion rule | Defect fix, recorded; golden 391 |
+| Fn-ptr relational comparisons | <, <=, >, >= on function pointer values are rejected (E3007); ==/!= within one fn-ptr type or against null remain | Recorded fn-ptr equality rule | Defect fix, recorded; golden 392 |
+| auto restrictions | auto declarations reject aggregate initializers and postfix array dims exactly like the explicit-typed branches; auto is rejected as a fn-ptr return carrier (E3011) | Recorded v0.2 aggregate restriction; §16.3 | Defect fix, recorded; goldens 393/394/397 |
+| Distinct member completeness | Struct-field completeness unwraps distinct, so distinct-over-composite members undergo the by-value recursion check | Design §36.3 layout safety | Defect fix, recorded; golden 395 |
+| Explicit type args on non-generics | A call with explicit type arguments whose callee resolves to a non-generic function or an fn-ptr variable reports E3001 | Recorded generic misuse diagnostics | Defect fix, recorded; golden 396 |
+| u64 literal dump | The LogicalIR LitInt dump renders the unsigned 64-bit pattern for unsigned node types (storage keeps the two's-complement payload) | Deterministic dumps (§28.6) | Defect fix, recorded |
+| HIR all-paths return | Statements after an all-paths-return if/else are dropped as unreachable (the terminated-region rule) instead of falsely erroring | Recorded all-paths-return decision | Defect fix, recorded |
+| HIR PtrOffset/PtrDiff/AddrOf | PtrOffset and PtrDiff expressions lower to their dedicated HIR opcodes (PtrDiff result i64); AddrOf of a non-symbol place routes through placeAddress | Design §30.3 operand typing | Defect fix, recorded |
+| LIR verifier hardening | The pre-RA verifier now rejects terminator instructions in non-final position, explicit reserved physical-register operands, memory-operand index/scale violations, call clobber-mask divergence, pseudos without expansion, empty function block sets, non-power-of-two or oversized frame alignments, and used-but-undefined vregs | Design §33.14 | Verifier hardening, recorded |
+| MIR verifier hardening | The MIR verifier now checks condbr condition typing, load/store pointee agreement (distinct-unwrapped), unreachable cycles, stringData survival and output-only fabrication in pass transitions | Design §32.14; §28.5 | Verifier hardening, recorded |
+| Stage-verification severity | Stage verification failures report at Ice (compiler-defect class) | Design §28.5; verifier.hpp contract | Defect fix, recorded |
+| Lexer exponent clamp | The out-of-range exponent accumulator clamps symmetrically (+-1000000), removing a signed-overflow UB on 19+ digit negative exponents | IC23-PX §12.1 | Defect fix, recorded; unit regression added |
+| Diagnostics identity | Consecutive-duplicate suppression includes notes; jsonEscape escapes bytes >= 0x80 as \u00XX (machine output always valid JSON) | Recorded diagnostics contract | Defect fix, recorded |
+| Type table | defineComposite rejects divergent member/name arrays; toString(Invalid) renders <invalid>; dead PtrKey/mutable removed; comments corrected | §28.4 | Hardening, recorded |
+| Makefile | unit_tests gains header prerequisites (no stale test binary); make test keeps verify-headers strictly first under -j via an order-only prerequisite | IC23-PX §9/§16.4 | Build fix, recorded |
+| Repository hygiene | A stray 554 KiB ELF binary (core) tracked in git was removed and ignored | Repo hygiene | Fixed, recorded |
+| Exit codes text | cli usage documents E6001/E6002 under exit 4 and version reports 0.3 | DOC-001 | Doc fix, recorded |
+
+### v0.3 wave 3 verification and validation status
+
+- Gates after the wave (recorded 2026-12-31): strict build and sanitizer
+  build pass; header check 20 of 20; unit suite 952 checks, 0 failures,
+  25 tests; golden suite 104 of 104 cases (94 prior cases plus the wave 3
+  regressions 390-402) under the plain build and under the sanitizer build;
+  lexer fuzz 400 rounds, 0 failures, seed 20261222; Z3 harness 8 of 8 VCs
+  `unsat`.
+- No obligation is PROVED; the wave does not change any obligation status
+  except appending the 2026-12-31 Z3 candidate rows. The milestone remains
+  NOT release certified.
+- No performance claims are made; no benchmarks are certified (IC23-PX
+  §14, §22).
+
+### v0.3 wave 3 deferred items (recorded for later waves / owner decisions)
+
+- Per-finding source provenance in stage verify() reason strings (§28.5
+  letter) across LogicalIR/HIR/SoN/MIR/LIR — the VerifierContext entry
+  points exist; wiring spans into the driver's failure reports is open.
+- SoN verifier strength: Phi/EffectPhi input counts vs merge predecessor
+  counts, reachability from Start, cycle classification beyond the
+  creation-order proxy, per-opcode multiset conservation in pass
+  transitions.
+- ABI layer: outgoing stack-argument area rounding to the 16-byte call
+  boundary (currently unrounded, deviation documented in abi.cpp); the
+  scalar-result RetReg bank decision vs sourceType distinct-unwrapping;
+  aggregate rejection guard in classify; wiring verifyLoweredSignature/
+  verifyAgreement and TargetMachine::checkConsistency into a gate.
+- run_tests.py hardening: explicit UTF-8 decoding, timeout handling,
+  rejection of vacuous expectations, exact-match mode for dump cases.
+- Lexer: UTF-8 strictness decision (overlong/surrogate/above-range
+  acceptance), leading BOM policy, file-size bound vs uint32 span model.
+- Parser: `as` binding level (comments vs code discrepancy), mandatory
+  braces, `f(void)` idiom, Ident* statement-position pointer declarations,
+  parse-depth bound, call-position Name<...> disambiguation record.
+- Semantic: compound pointer assignment representation; extern main entry;
+  void object declarations; void* arithmetic OPEN item (wave 2 standing);
+  front-end depth budget.
+- TypeTable interning O(n) scans (Directive 001) — measured optimization
+  deferred pending benchmarks.

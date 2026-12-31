@@ -1,0 +1,7 @@
+// Negative (FIX-B): postfix array declarators are an explicit-typed form
+// (Design §4.4); `auto x[3]` names no element type, and the dimensions
+// must not be silently dropped from the inferred declaration.
+i32 main() {
+    auto x[3] = 1;
+    return 0;
+}

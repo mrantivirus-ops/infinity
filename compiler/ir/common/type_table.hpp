@@ -126,8 +126,8 @@ public:
     [[nodiscard]] bool isFunctionType(TypeId) const;
     [[nodiscard]] bool isFnPtr(TypeId) const;
     // Distinct over distinct is not constructed by v0.3 (the representation
-    // is unwrapped once at declaration); this returns the outermost
-    // non-Distinct type id.
+    // is unwrapped once at declaration); this returns the underlying
+    // (innermost) non-Distinct representation type id.
     [[nodiscard]] TypeId unwrapDistinct(TypeId) const;
     // Function-pointer signature access; both return Invalid/empty for a
     // non-function-pointer type.
@@ -144,9 +144,11 @@ public:
     [[nodiscard]] std::uint32_t scalarBits(TypeId) const;
 
 private:
-    mutable std::vector<TypeRecord> records_;
-    // Interning map for pointer types: key = (pointee, pointeeConst).
-    struct PtrKey { std::uint64_t pointee; bool pointeeConst; };
+    // Interned records in declaration order; type interning is a linear scan
+    // over this vector (pointer/array/function types scan for a structural
+    // match; nominal types append one record per declaration) — there is no
+    // secondary interning map.
+    std::vector<TypeRecord> records_;
 };
 
 }  // namespace infinity::ir

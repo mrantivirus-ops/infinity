@@ -330,7 +330,7 @@ INF_TEST(lexer_float_literals) {
         {"1.5", 1.5}, {".5", 0.5}, {"1.", 1.0}, {"1e10", 1e10},
         {".5e3", 500.0}, {"1E-4", 1e-4}, {"1.5e+3", 1500.0},
         {"2.5e-3", 0.0025}, {"1.e5", 100000.0}, {"0.25", 0.25},
-        {"1e308", 1e308},
+        {"1e308", 1e308}, {"1e-19", 1e-19},
     };
     for (const Row& row : rows) {
         Case c;
@@ -369,6 +369,29 @@ INF_TEST(lexer_float_literals) {
     INF_CHECK(isKind(c5, 1, TokenKind::IntLit));
     INF_CHECK(isKind(c5, 2, TokenKind::FloatLit));
     INF_CHECK_EQ(c5.t(1).intValue, 2u);
+}
+
+// Regression: the decimal exponent accumulator in the out-of-range
+// classification clamps symmetrically, so a 19-digit negative exponent
+// overflows nothing and still classifies as underflow to zero.
+INF_TEST(lexer_huge_negative_exponent_underflows_to_zero) {
+    // Without the symmetric clamp this literal overflowed the signed
+    // exponent accumulator (UB); the pinned behavior is the documented
+    // "decade <= 0 => underflow => 0.0" classification.
+    Case c;
+    c.lex("1e-9999999999999999999");
+    INF_CHECK(!c.out.hasErrors);
+    INF_CHECK(isKind(c, 0, TokenKind::FloatLit));
+    INF_CHECK(isKind(c, 1, TokenKind::Eof));
+    INF_CHECK(c.t(0).floatValue == 0.0);
+
+    // Ordinary negative exponents stay normal float literals.
+    Case c2;
+    c2.lex("1e-19");
+    INF_CHECK(!c2.out.hasErrors);
+    INF_CHECK(isKind(c2, 0, TokenKind::FloatLit));
+    INF_CHECK(isKind(c2, 1, TokenKind::Eof));
+    INF_CHECK(c2.t(0).floatValue == 1e-19);
 }
 
 INF_TEST(lexer_identifiers_and_keywords) {

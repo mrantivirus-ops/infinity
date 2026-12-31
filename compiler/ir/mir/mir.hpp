@@ -5,8 +5,10 @@
 // argument per parameter (§32.2). A printer may use phi-like notation but the
 // canonical data model is block arguments. Terminators per §32.5 (v0.1 uses
 // br, condbr, return, unreachable). Arithmetic opcodes carry explicit
-// overflow semantics (§32.7); the v0.1 subset uses wrapping operations,
-// spelled `add.wrap` in dumps (§32.15 style). Invariants: §32.14.
+// overflow semantics (§32.7): integral arithmetic uses wrapping
+// operations, spelled `add.wrap` in dumps (§32.15 style); float
+// arithmetic has no wraparound precondition and uses the plain forms
+// (`add`; §32.7). Invariants: §32.14.
 #pragma once
 
 #include <cstdint>
@@ -25,9 +27,18 @@ enum class MOpcode : std::uint16_t {
     Const,
     Param,          // entry block parameter origin marker (§32.3)
     GlobalRef,
+    // Scalar float arithmetic, non-wrapping (§32.7: opcodes must state
+    // exact semantics; float arithmetic has no wraparound precondition,
+    // so the wrap vocabulary never applies): dump names are add, sub,
+    // mul, neg. Integral arithmetic keeps the wrapping forms below, as
+    // pinned by the goldens. Additive contract change (Design §28.5
+    // precedent).
+    Add, Sub, Mul, Neg,
     // Scalar arithmetic, wrapping (§32.7): names render as add.wrap, etc.
     AddWrap, SubWrap, MulWrap,
-    Div, Rem,       // trapping semantics recorded; docs/decisions.md
+    Div, Rem,       // trapping semantics recorded; golden pin
+                    // 110_div_by_zero_trap + interpreter trap taxonomy
+                    // (E6001 InterpRuntimeTrap)
     BitAnd, BitOr, BitXor, ShlWrap, ShrWrap,
     NegWrap, Not, BitNot,
     Cmp,

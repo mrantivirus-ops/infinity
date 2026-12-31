@@ -1,0 +1,12 @@
+// Negative (FIX-B): `auto` as the function-pointer return carrier has no
+// initializer to infer from (E3011 family); the parser accepts the spelling
+// `auto(*)(params)`, and it used to build a void fn-ptr whose initializer
+// then failed as a confusing conversion error instead of the real misuse.
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    auto(*)(i32,i32) p = &Add;
+    return p(1, 2);
+}

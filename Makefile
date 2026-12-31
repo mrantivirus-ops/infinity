@@ -46,7 +46,11 @@ $(BIN)/infc: $(COMPILER_SRC) $(call rwildcard,compiler/,*.hpp)
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) $(COMPILER_SRC) -o $@ $(LDFLAGS)
 
-$(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC)
+# Header prerequisites for unit_tests: without them a header-only edit
+# leaves a stale test binary while infc rebuilds (build correctness).
+$(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC) \
+                $(call rwildcard,compiler/,*.hpp) \
+                $(call rwildcard,tests/unit/,*.hpp)
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) $(UNIT_SRC) -o $@ $(LDFLAGS)
 
@@ -60,7 +64,10 @@ $(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC)
 verify-headers:
 	python3 tests/check_headers.py
 
-test: verify-headers all
+# parallel make: order-only prerequisite keeps verify-headers strictly
+# first even under `make -j` (the recorded fail-closed ordering).
+test: | verify-headers
+test: all
 	$(BIN)/unit_tests
 	python3 tests/run_tests.py ./$(BIN)/infc
 	python3 tests/fuzz_lexer.py ./$(BIN)/infc

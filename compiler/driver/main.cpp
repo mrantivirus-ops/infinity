@@ -34,6 +34,13 @@ int main(int argc, char** argv) {
     }
     const std::string contents{std::istreambuf_iterator<char>(input),
                                 std::istreambuf_iterator<char>()};
+    // A read failure (I/O error, not EOF) leaves the stream bad; report it
+    // in the open-failure style and exit 2 rather than compiling truncated
+    // input as if it were the whole file.
+    if (input.bad()) {
+        std::fprintf(stderr, "infc: cannot read '%s'\n", inv.inputFile.c_str());
+        return 2;
+    }
 
     infinity::source::SourceManager sources;
     infinity::ir::TypeTable types;

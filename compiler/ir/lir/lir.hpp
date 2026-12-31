@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -20,6 +21,7 @@
 #include "compiler/ir/common/ids.hpp"
 #include "compiler/ir/common/type_table.hpp"
 #include "compiler/ir/common/verifier.hpp"
+#include "compiler/ir/logical/logical_ir.hpp"
 #include "compiler/ir/mir/mir.hpp"
 #include "compiler/source/source_manager.hpp"
 #include "compiler/target/target_model.hpp"

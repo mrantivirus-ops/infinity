@@ -16,16 +16,25 @@
 // TypeId) and §16.10 (function types: fn-ptr values and indirect calls),
 // plus the v0.3 interpreter rows of docs/decisions.md.
 //
-// Status conventions (driver.cpp depends on these exactly):
-//   -1  runtime trap of the interpreted program, reported as
-//       Severity::Error with DiagCode::InterpRuntimeTrap (E6001; the v0.3
-//       function-pointer trap InterpBadFunctionValue is E6002); the driver
-//       maps this to its exit code 4.
-//   -2  interpreter-internal defect (a guarded impossible state), reported
-//       as Severity::Ice; the driver maps this to exit code 3.
-//    0  or the program's own status otherwise: main's i32 return value
-//       truncated to the process status; main falling off the end (or a
-//       void main) yields 0.
+// Outcome conventions (driver.cpp depends on these exactly; communicated
+// STRUCTURALLY through InterpreterResult, never as a magic status value):
+//   Trapped     runtime trap of the interpreted program, reported as
+//               Severity::Error with DiagCode::InterpRuntimeTrap (E6001; the
+//               v0.3 function-pointer trap InterpBadFunctionValue is E6002)
+//               including step-budget exhaustion; the driver maps this to
+//               its exit code 4.
+//   Defect      interpreter-internal defect (a guarded impossible state),
+//               reported as Severity::Ice (same E6001 code — the machine
+//               distinction is the severity; no defect-class DiagCode exists
+//               for interpreter internals, and none is invented here); the
+//               driver maps this to exit code 3.
+//   Completed   the program ran to completion; main's i32 return value is
+//               carried in the result's status field (negative values
+//               included: a legal `return -1;` is a Completed run, not a
+//               trap; main falling off the end (or a void main) yields 0).
+//               The sentinel collision this replaces — raw i32 -1/-2
+//               statuses indistinguishable from a program's own -1/-2
+//               return — is why the outcome travels out-of-band.
 //
 // Deterministic evaluation order implemented (documented; left-to-right):
 //   binary operands      lhs, then rhs; `&&` / `||` short-circuit (§3.4):
@@ -145,7 +154,7 @@ constexpr std::uint64_t kStackSize = 8ULL << 20;     // 8 MiB of frames
 constexpr std::uint64_t kHeapSize = 16ULL << 20;      // 16 MiB bump arena
 constexpr std::uint64_t kMallocAlign = 16;
 constexpr std::size_t kMaxCallDepth = 4096;
-constexpr std::uint64_t kMaxSteps = 100000000ULL;     // step budget -> Ice
+constexpr std::uint64_t kMaxSteps = 100000000ULL;     // step budget -> trap
 constexpr std::uint64_t kI32LiteralMax = 0x7FFFFFFFULL;  // semantic default rule
 
 // Runtime value: an integral bit pattern (already truncated to the operand
@@ -191,7 +200,7 @@ public:
         : unit_(unit), analysis_(analysis), types_(types), engine_(engine),
           machine_(target::referenceTarget()) {}
 
-    [[nodiscard]] int run();
+    [[nodiscard]] InterpreterResult run();
 
 private:
     // RAII: a block scope. Pushes a name scope and recycles the frame's
@@ -332,7 +341,7 @@ private:
     std::uint64_t heapEnd_{0};
 
     bool halted_{false};
-    int haltStatus_{0};
+    InterpOutcome halt_{InterpOutcome::Completed};  // outcome that halted the run
     std::uint64_t stepsLeft_{kMaxSteps};
     Value pendingReturn_{};
 };
@@ -346,7 +355,7 @@ void TreeInterpreter::trapWithCode(source::SourceSpan span, diag::DiagCode code,
     }
     engine_.report(diag::Severity::Error, code, span, "runtime trap: " + message);
     halted_ = true;
-    haltStatus_ = -1;
+    halt_ = InterpOutcome::Trapped;
 }
 
 void TreeInterpreter::trap(source::SourceSpan span, const std::string& message) {
@@ -357,16 +366,25 @@ void TreeInterpreter::defect(source::SourceSpan span, const std::string& message
     if (halted_) {
         return;
     }
+    // Traps (Error, E6001/E6002) and defects (Ice, E6001) are distinguishable
+    // by severity — diagnostics.hpp has no defect-class code for interpreter
+    // internals (the 4xxx family is IR lowering/verification only) and none is
+    // invented; the structural InterpOutcome above is the distinction the
+    // driver consumes.
     engine_.report(diag::Severity::Ice, diag::DiagCode::InterpRuntimeTrap, span,
                    "interpreter-internal defect: " + message);
     halted_ = true;
-    haltStatus_ = -2;
+    halt_ = InterpOutcome::Defect;
 }
 
 bool TreeInterpreter::spendStep(source::SourceSpan span) {
     if (stepsLeft_ == 0) {
-        defect(span, "execution budget of 100000000 evaluation steps exhausted "
-                     "(the program did not terminate within the vehicle's budget)");
+        // A non-terminating program is a program property, not a compiler
+        // defect: exhaustion of the budget is a TRAP-class outcome (the same
+        // channel as E6001/E6002; driver exit-code 4 family), reported at
+        // Severity::Error.
+        trap(span, "execution budget of 100000000 evaluation steps exhausted "
+                   "(the program did not terminate within the vehicle's budget)");
         return false;
     }
     --stepsLeft_;
@@ -1038,6 +1056,22 @@ Value TreeInterpreter::evalBinary(const Binary& node) {
     }
 
     if (lhs.kind == VKind::Int && rhs.kind == VKind::Int) {
+        // COMPARISONS CLASSIFY BY THE OPERAND TYPE, not the Binary node's
+        // type: semantic analysis records bool for every comparison
+        // (semantic.cpp records `bool` for cmpEq/cmpRel), and bool is
+        // unsigned — evaluating `i32 a = -5; a < 3` through the node type
+        // would compare unsigned and yield false. The operand (lhs) type
+        // carries the real signedness (the semantic layer adapted both
+        // operands to one common type), so signed operands compare signed
+        // and unsigned operands stay unsigned. Eq/Ne are bit patterns and
+        // arithmetic keeps the node (= operand) result type, so those stay
+        // on the node type; only Lt/Le/Gt/Ge reroute. Comparisons return
+        // boolValue below, so the operand type supplies only width and
+        // signedness on this path.
+        if (op == BinaryOp::Lt || op == BinaryOp::Le || op == BinaryOp::Gt ||
+            op == BinaryOp::Ge) {
+            return evalIntBinary(op, lhs.type, lhs.bits, rhs.bits, node.span);
+        }
         return evalIntBinary(op, t, lhs.bits, rhs.bits, node.span);
     }
     if (lhs.kind == VKind::Float && rhs.kind == VKind::Float) {
@@ -1106,11 +1140,21 @@ Value TreeInterpreter::evalIntBinary(BinaryOp op, ir::TypeId t, std::uint64_t a,
             return intResult(a ^ b);
         case BinaryOp::Shl: {
             // Shift counts are masked to the operand width (x86_64 reference
-            // profile behavior; a documented vehicle choice).
+            // profile behavior; a documented vehicle choice). A zero width
+            // would underflow the mask (0*8 - 1 wraps), so it is routed to
+            // the defect path instead (unreachable for a well-typed operand).
+            if (width == 0) {
+                defect(span, "shift on a zero-width operand type");
+                return {};
+            }
             const std::uint64_t count = b & (width * 8 - 1ULL);
             return intResult(a << count);
         }
         case BinaryOp::Shr: {
+            if (width == 0) {
+                defect(span, "shift on a zero-width operand type");
+                return {};
+            }
             const std::uint64_t count = b & (width * 8 - 1ULL);
             if (signedType) {
                 return intResult(signExtendBits(a, width) >> count);  // arithmetic
@@ -1458,15 +1502,26 @@ Value TreeInterpreter::applyConversion(const Value& v, ir::TypeId from, ir::Type
         return Value{VKind::Int, to, truncateBits(raw, widthBytes(to)), 0.0};
     }
     if (!fromFloat && toFloat) {
+        if (toF32) {
+            // int -> f32 converts DIRECTLY (one rounding). Routing i64/u64
+            // through double first can round twice for values outside
+            // double's exact-integer range; the f64 target below keeps the
+            // double conversion (exact widening for the stored payload).
+            if (types_.isSigned(fromRepr)) {
+                return Value{
+                    VKind::Float, to, 0,
+                    static_cast<double>(static_cast<float>(static_cast<std::int64_t>(
+                        signExtendBits(v.bits, widthBytes(from)))))};
+            }
+            return Value{VKind::Float, to, 0,
+                         static_cast<double>(static_cast<float>(v.bits))};
+        }
         double d = 0.0;
         if (types_.isSigned(fromRepr)) {
             d = static_cast<double>(
                 static_cast<std::int64_t>(signExtendBits(v.bits, widthBytes(from))));
         } else {
             d = static_cast<double>(v.bits);
-        }
-        if (toF32) {
-            d = static_cast<double>(static_cast<float>(d));
         }
         return Value{VKind::Float, to, 0, d};
     }
@@ -1975,9 +2030,15 @@ Value TreeInterpreter::callExtern(const semantic::FuncInfo& fn,
             return {};
         }
         const int ch = static_cast<int>(args[0].bits & 0xFFu);
-        std::fputc(ch, stdout);
+        // C putchar contract: the written byte, or EOF (-1) on failure — the
+        // actual fputc return value propagates as the returned i32 instead of
+        // always reporting the byte.
+        const int written = std::fputc(ch, stdout);
         return Value{VKind::Int, fn.returnType,
-                     static_cast<std::uint64_t>(static_cast<unsigned char>(ch)), 0.0};
+                     truncateBits(static_cast<std::uint64_t>(
+                                      static_cast<std::int64_t>(written)),
+                                  widthBytes(fn.returnType)),
+                     0.0};
     }
     if (fn.name == "strlen") {
         if (args.size() != 1 || args[0].kind != VKind::Ptr) {
@@ -2107,34 +2168,39 @@ void TreeInterpreter::setupGlobals() {
     }
 }
 
-int TreeInterpreter::run() {
+InterpreterResult TreeInterpreter::run() {
     setupGlobals();
     if (halted_) {
-        return haltStatus_;
+        return {halt_, 0};
     }
     const semantic::FuncInfo* mainFn = analysis_.findFunction(analysis_.mainId);
     if (mainFn == nullptr || mainFn->decl == nullptr) {
         defect(unit_.span, "'main' was not resolved to a user function");
-        return haltStatus_;
+        return {halt_, 0};
     }
     // main takes no parameters in v0.1; any declared parameters would receive
     // zero-initialized cells (defensive, matches the driver contract).
     const Value status = callUser(*mainFn, {}, mainFn->span);
     if (halted_) {
-        return haltStatus_;
+        return {halt_, 0};
     }
     if (types_.isVoid(mainFn->returnType)) {
-        return 0;
+        return {InterpOutcome::Completed, 0};
     }
-    // i32 entry point (docs/decisions.md): truncate to the process status.
-    return static_cast<int>(static_cast<std::int32_t>(static_cast<std::uint32_t>(status.bits)));
+    // i32 entry point (docs/decisions.md): the program's own status — a
+    // negative value is a Completed outcome carried structurally, never a
+    // sentinel; the OS process status applies (POSIX & 0xFF: -1 -> 255).
+    return {InterpOutcome::Completed,
+            static_cast<int>(static_cast<std::int32_t>(
+                static_cast<std::uint32_t>(status.bits)))};
 }
 
 }  // namespace
 
-int runInterpreter(const frontend::TranslationUnit& unit,
-                   const semantic::AnalysisResult& analysis, ir::TypeTable& types,
-                   diag::DiagnosticEngine& diags) {
+InterpreterResult runInterpreter(const frontend::TranslationUnit& unit,
+                                 const semantic::AnalysisResult& analysis,
+                                 ir::TypeTable& types,
+                                 diag::DiagnosticEngine& diags) {
     TreeInterpreter interpreter(unit, analysis, types, diags);
     return interpreter.run();
 }

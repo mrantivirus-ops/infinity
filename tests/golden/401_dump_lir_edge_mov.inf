@@ -1,0 +1,13 @@
+// Regression (wave 3): MIR successor edge arguments are no longer dropped
+// by the LIR lowering; block-parameter values arrive as explicit mov
+// instructions at the end of each predecessor (the dump pins them).
+i32 main() {
+    u64 x = 3;
+    u64 y = 0;
+    if (x > 2) {
+        y = x + 1;
+    } else {
+        y = x + 2;
+    }
+    return (y + 1) as i32;  // 5
+}

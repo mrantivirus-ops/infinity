@@ -1,0 +1,13 @@
+// Negative (FIX-B): a Distinct wrapping a composite undergoes the same
+// by-value completeness check as a bare struct member: `struct S { D d; }`
+// where D wraps S is recursive by value through the wrapper (it previously
+// passed semantic and the target layout silently produced a zero layout).
+distinct type D = struct S;
+
+struct S {
+    D d;
+};
+
+i32 main() {
+    return 0;
+}

@@ -1,0 +1,5 @@
+// Regression (wave 3): a negative main return value is the program's own
+// status, not an interpreter trap sentinel (POSIX exit status -1 -> 255).
+i32 main() {
+    return -1;
+}

@@ -55,15 +55,18 @@ namespace {
     return diags.hasErrors() ? 1 : 0;
 }
 
+// Stage-verification reporting: a verification failure is a compiler defect
+// (verifier.hpp contract: IrVerificationFailed at Severity::Ice — Design
+// §28.5), not a user program error. exitFor maps Error and Ice with a 4xxx
+// code identically to exit 3, so the severity change is observably text-only.
 [[nodiscard]] bool verified(const logical::VerificationResult& v,
                             const std::string& stage, source::SourceSpan span,
-                            diag::DiagnosticEngine& diags,
-                            const std::string& extra) {
+                            diag::DiagnosticEngine& diags) {
     if (v.ok) {
         return true;
     }
-    diags.report(diag::Severity::Error, diag::DiagCode::IrVerificationFailed,
-                 span, stage + " verification failed" + extra + ": " + v.reason);
+    diags.report(diag::Severity::Ice, diag::DiagCode::IrVerificationFailed,
+                 span, stage + " verification failed: " + v.reason);
     return false;
 }
 
@@ -130,7 +133,6 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     // LogicalIR.
     result.logical = logical::buildLogicalIR(unit, *analysis, types, sources, diags);
     if (!result.logical) {
-        result.logical = nullptr;
         result.exitCode = exitFor(diags);
         return result;
     }
@@ -143,7 +145,7 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
                                                  static_cast<std::uint32_t>(
                                                      result.logical->root)) - 1]
                                             .span,
-                      diags, "")) {
+                      diags)) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -157,16 +159,15 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     // HIR.
     result.hir = hir::lowerToHIR(*result.logical, *analysis, types, diags);
     if (!result.hir) {
-        result.hir = nullptr;
         result.exitCode = exitFor(diags);
         return result;
     }
     if (opts.verifyAllStages) {
         if (!verified(hir::verify(*result.hir, types, *analysis), "HIR",
-                      source::SourceSpan{}, diags, "") ||
+                      source::SourceSpan{}, diags) ||
             !verified(hir::verifyPassTransition(*result.logical, *result.hir),
                       "LogicalIR->HIR transition", source::SourceSpan{},
-                      diags, "")) {
+                      diags)) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -180,16 +181,14 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     // SoN.
     result.son = son::lowerToSoN(*result.hir, *analysis, types, diags);
     if (!result.son) {
-        result.son = nullptr;
         result.exitCode = exitFor(diags);
         return result;
     }
     if (opts.verifyAllStages) {
         if (!verified(son::verify(*result.son, types, *analysis), "SoN",
-                      source::SourceSpan{}, diags, "") ||
+                      source::SourceSpan{}, diags) ||
             !verified(son::verifyPassTransition(*result.hir, *result.son),
-                      "HIR->SoN transition", source::SourceSpan{}, diags,
-                      "")) {
+                      "HIR->SoN transition", source::SourceSpan{}, diags)) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -203,16 +202,14 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     // MIR.
     result.mir = mir::lowerToMIR(*result.son, *analysis, types, diags);
     if (!result.mir) {
-        result.mir = nullptr;
         result.exitCode = exitFor(diags);
         return result;
     }
     if (opts.verifyAllStages) {
         if (!verified(mir::verify(*result.mir, types, *analysis), "MIR",
-                      source::SourceSpan{}, diags, "") ||
+                      source::SourceSpan{}, diags) ||
             !verified(mir::verifyPassTransition(*result.son, *result.mir),
-                      "SoN->MIR transition", source::SourceSpan{}, diags,
-                      "")) {
+                      "SoN->MIR transition", source::SourceSpan{}, diags)) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -233,13 +230,12 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     // Pre-RA LIR: the delegated boundary of the v0.1 pipeline.
     result.lir = lir::lowerToLIR(*result.mir, *analysis, types, machine, diags);
     if (!result.lir) {
-        result.lir = nullptr;
         result.exitCode = exitFor(diags);
         return result;
     }
     if (opts.verifyAllStages) {
         if (!verified(lir::verifyPreRA(*result.lir, machine, types),
-                      "pre-RA LIR", source::SourceSpan{}, diags, "")) {
+                      "pre-RA LIR", source::SourceSpan{}, diags)) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -266,13 +262,25 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     result.ok = !diags.hasErrors();
 
     if (interpret) {
-        const int status = runInterpreter(unit, *analysis, types, diags);
-        if (status == -1) {
-            result.exitCode = 4;  // interpreter runtime trap (E6001)
-        } else if (status == -2) {
-            result.exitCode = 3;  // interpreter-internal defect (Ice)
-        } else {
-            result.exitCode = status;  // interpreted program's own status
+        // Structural outcome (driver.hpp InterpOutcome): only genuine trap
+        // and defect outcomes map to exit 4/3. A Completed run's own status —
+        // including a legal negative `return -1;`/`return -2;` — becomes the
+        // process exit status unchanged (main's return is truncated by the
+        // OS: -1 -> 255, -2 -> 254), which is how run_tests.py checks exit
+        // codes; the raw-value sentinel collision this replaces reported a
+        // legal `return -1;` as a trap (exit 4).
+        const InterpreterResult interp =
+            runInterpreter(unit, *analysis, types, diags);
+        switch (interp.outcome) {
+            case InterpOutcome::Trapped:
+                result.exitCode = 4;  // interpreted program trapped (E6001/E6002)
+                break;
+            case InterpOutcome::Defect:
+                result.exitCode = 3;  // interpreter-internal defect (Ice)
+                break;
+            case InterpOutcome::Completed:
+                result.exitCode = interp.status;  // program's own status
+                break;
         }
         return result;
     }

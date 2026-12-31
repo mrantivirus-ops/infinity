@@ -6,11 +6,12 @@
 //
 // Include order: token.hpp declares tokenize() with a diag::DiagnosticEngine
 // parameter but does not include the diagnostics header; diagnostics.hpp is
-// included first so that the declaration parses (contract gap recorded in
-// docs/decisions.md).
+// included first because this implementation calls DiagnosticEngine members;
+// the forward declaration in token.hpp suffices for declarations.
 //
-// v0.1 implementation choices not fixed by the contract (all recorded in
-// docs/decisions.md, never silent):
+// v0.1 implementation choices not fixed by the contract (pinned by the unit
+// tests in tests/unit/lexer_test.cpp; to be recorded in the decision ledger
+// by this wave, never silent):
 //  - `//` line comments and non-nested `/* */` block comments are skipped
 //    and produce no tokens.
 //  - A backslash outside a string or char literal is LexerInvalidEscape.
@@ -39,7 +40,8 @@
 //    decision: char literals are u8 byte values). Empty or multi-byte
 //    content reports LexerMalformedCharLiteral and yields value 0.
 //  - An invalid escape inside either literal reports LexerInvalidEscape
-//    and the escaped character is taken literally (recovery).
+//    and the escaped character is taken literally (recovery), except \x
+//    with no hex digit, which is consumed and dropped.
 #include "compiler/diagnostics/diagnostics.hpp"
 
 #include "compiler/frontend/token.hpp"
@@ -668,7 +670,10 @@ class Lexer {
                 if (!isAsciiDigit(text_[i])) {
                     break;
                 }
-                if (exp10 < 1000000) {
+                // Symmetric clamp: a 19+ digit negative exponent must not
+                // overflow the signed accumulator; past the cap the decade
+                // is far from the 309 boundary either way.
+                if (exp10 > -1000000 && exp10 < 1000000) {
                     exp10 = exp10 * 10 + (negative ? -1 : 1) *
                                              (text_[i] - '0');
                 }

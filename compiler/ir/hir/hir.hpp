@@ -64,7 +64,10 @@ enum class HOpcode : std::uint16_t {
     FnAddr,
     // Structured control (§30.4)
     If,       // regions: then (regionA), else (regionB, optional)
-    Loop,     // region: body (regionA)
+    Loop,     // regions: body (regionA), latch (regionB, optional) —
+              // the for-step latch: the body fall-through and every
+              // hir.continue flow into it, and only the latch's exit is
+              // the back edge, so the step runs on both paths (§30.4).
 };
 
 enum class CmpKind : std::uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
@@ -85,7 +88,8 @@ struct HInstr {
     ir::SymbolId symbol{ir::SymbolId::Invalid};
     ir::TypeId storeType{ir::TypeId::Invalid};  // loaded/stored value type
     ir::RegionId regionA{ir::RegionId::Invalid};  // then/body region of If/Loop
-    ir::RegionId regionB{ir::RegionId::Invalid};  // else region of If
+    // else region of If; latch (for-step) region of Loop. Both optional.
+    ir::RegionId regionB{ir::RegionId::Invalid};
     source::SourceSpan span{};
 };
 

@@ -1,0 +1,13 @@
+// Negative (FIX-B): `auto s = t;` infers the struct type and must hit the
+// recorded v0.2 aggregate-initializer restriction exactly like the
+// explicit-typed `struct S s = t;` form (the auto branch used to skip the
+// rejection).
+struct S {
+    i32 x;
+};
+
+i32 main() {
+    struct S t;
+    auto s = t;
+    return 0;
+}

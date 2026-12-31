@@ -98,12 +98,12 @@ const char* usageText() {
            "  1  source program rejected (diagnostics reported)\n"
            "  2  usage error\n"
            "  3  internal compiler error (IR verification/lowering defect)\n"
-           "  4  interpreter runtime trap (E6001); with --interpret the exit status\n"
-           "     is otherwise the interpreted program's own return value\n";
+           "  4  interpreter runtime trap (E6001/E6002); with --interpret the exit\n"
+           "     status is otherwise the interpreted program's own return value\n";
 }
 
 const char* versionText() {
-    return "infc 0.1 (reference target profile x86_64-sysv-elf)\n";
+    return "infc 0.3 (reference target profile x86_64-sysv-elf)\n";
 }
 
 }  // namespace infinity::driver::cli

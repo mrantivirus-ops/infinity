@@ -30,7 +30,11 @@ std::string jsonEscape(std::string_view text) {
             case '\t': out += "\\t"; break;
             default: {
                 const auto byte = static_cast<unsigned char>(c);
-                if (byte < 0x20) {
+                if (byte < 0x20 || byte >= 0x80) {
+                    // Control bytes and every non-ASCII byte (the input may
+                    // be non-UTF-8) escape as \u00XX so machine output is
+                    // always valid JSON (a raw >=0x80 byte is not a JSON
+                    // text character even when it is not valid UTF-8).
                     out += "\\u00";
                     out += kHex[(byte >> 4) & 0xF];
                     out += kHex[byte & 0xF];
@@ -49,13 +53,30 @@ void DiagnosticEngine::report(Diagnostic diagnostic) {
     if (budgetExhausted_) {
         return;
     }
-    // Consecutive identical diagnostics are suppressed (header contract).
+    // Consecutive identical diagnostics are suppressed (header contract);
+    // identity includes the notes, so otherwise-identical diagnostics with
+    // different notes are both kept (DiagnosticNote has no operator==, so
+    // the comparison is field-wise below).
     if (!entries_.empty()) {
         const Diagnostic& last = entries_.back();
         if (last.severity == diagnostic.severity && last.code == diagnostic.code &&
             last.span == diagnostic.span && last.message == diagnostic.message) {
-            suppressedDuplicate_ = true;
-            return;
+            const auto notesEqual = [](const std::vector<DiagnosticNote>& a,
+                                        const std::vector<DiagnosticNote>& b) {
+                if (a.size() != b.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    if (!(a[i].span == b[i].span) || a[i].message != b[i].message) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (notesEqual(last.notes, diagnostic.notes)) {
+                suppressedDuplicate_ = true;
+                return;
+            }
         }
     }
     if (diagnostic.severity == Severity::Error || diagnostic.severity == Severity::Ice) {

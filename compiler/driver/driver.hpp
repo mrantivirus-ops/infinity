@@ -55,11 +55,29 @@ struct PipelineResult {
                                   const Options&, source::SourceManager&,
                                   ir::TypeTable&, diag::DiagnosticEngine&);
 
+// Outcome of one interpreter run, communicated structurally so a program's
+// own negative status can never collide with the outcome sentinels (a legal
+// `i32 main() { return -1; }` is a Completed run carrying status -1, not a
+// trap). The driver maps Trapped to exit 4 and Defect to exit 3; a Completed
+// run's status becomes the process exit status as-is (POSIX truncates -1/-2
+// to 255/254).
+enum class InterpOutcome : std::uint8_t {
+    Completed,  // main returned its own status or fell off the end (status 0)
+    Trapped,    // interpreted program trapped (E6001/E6002, Severity::Error)
+    Defect,     // interpreter-internal defect (Severity::Ice)
+};
+
+struct InterpreterResult {
+    InterpOutcome outcome{InterpOutcome::Completed};
+    int status{0};  // main's i32 return value; meaningful only when Completed
+};
+
 // Executes the analyzed program on the AST-level interpreter (validation
 // vehicle only; not a production execution path and not an INFINITY
 // execution-model decision — see docs/decisions.md).
-[[nodiscard]] int runInterpreter(const frontend::TranslationUnit&,
-                                  const semantic::AnalysisResult&,
-                                  ir::TypeTable&, diag::DiagnosticEngine&);
+[[nodiscard]] InterpreterResult runInterpreter(const frontend::TranslationUnit&,
+                                                const semantic::AnalysisResult&,
+                                                ir::TypeTable&,
+                                                diag::DiagnosticEngine&);
 
 }  // namespace infinity::driver

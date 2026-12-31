@@ -55,6 +55,8 @@
 #include <utility>
 #include <vector>
 
+#include "compiler/frontend/token.hpp"
+
 namespace infinity::ir::lir {
 namespace {
 
@@ -292,18 +294,25 @@ public:
             const mir::MBlock& block = mf_.blocks[b];
             out.blocks.emplace_back();
             block_ = &out.blocks.back();
+            blockIndex_ = b;
             block_->id = block.id;
             if (entry_) {
                 emitEntryPrelude(block);
             }
+            // Side table for emitEdgeMoves: this block's param vregs, in
+            // parameter order — the destination vregs the predecessor edges
+            // write.
+            std::vector<ir::VRegId>& blockParams = blockParams_[raw(block.id)];
+            blockParams.clear();
             for (const std::pair<ir::ValueId, ir::TypeId>& param : block.params) {
-                (void)defineValue(param.first, param.second, fnSpan_);
+                blockParams.push_back(defineValue(param.first, param.second, fnSpan_));
             }
             for (const mir::MInstr& instr : block.instrs) {
                 lowerInstr(instr);
             }
             lowerTerm(block.term);
         }
+        emitEdgeMoves();
         return !failed_;
     }
 
@@ -363,6 +372,10 @@ private:
 
     std::uint32_t vregWidth(ir::VRegId id) const {
         return out_->vregs[static_cast<std::size_t>(raw(id)) - 1].widthBits;
+    }
+
+    RegClass vregClass(ir::VRegId id) const {
+        return out_->vregs[static_cast<std::size_t>(raw(id)) - 1].regClass;
     }
 
     // --- emission ----------------------------------------------------------
@@ -449,6 +462,13 @@ private:
             case mir::MOpcode::Param: emitParam(instr); break;
             case mir::MOpcode::GlobalRef: emitGlobalRef(instr); break;
             case mir::MOpcode::AddWrap: emitBinary(instr, LOp::Add, LOp::FAdd); break;
+            // Float arithmetic (§32.7): the plain Add/Sub/Mul/Neg family is
+            // the float-opcode set; the *.wrap family is integral-only and
+            // the MIR verifier enforces the split.
+            case mir::MOpcode::Add: emitBinary(instr, LOp::FAdd); break;
+            case mir::MOpcode::Sub: emitBinary(instr, LOp::FSub); break;
+            case mir::MOpcode::Mul: emitBinary(instr, LOp::FMul); break;
+            case mir::MOpcode::Neg: emitNeg(instr); break;
             case mir::MOpcode::SubWrap: emitBinary(instr, LOp::Sub, LOp::FSub); break;
             case mir::MOpcode::MulWrap: emitBinary(instr, LOp::Mul, LOp::FMul); break;
             case mir::MOpcode::Div: emitDiv(instr); break;
@@ -1058,9 +1078,7 @@ private:
                     break;
                 }
                 for (const auto& entry : term.targets) {
-                    for (const ir::ValueId arg : entry.second) {
-                        (void)vregOf(arg, term.span);
-                    }
+                    recordEdge(entry.first, entry.second, term.span);
                 }
                 LInstr& li = emit(LOp::Br, term.span);
                 li.operands.push_back(LOperand{term.targets[0].first});
@@ -1069,9 +1087,7 @@ private:
             case mir::TermKind::CondBr: {
                 const ir::VRegId cond = vregOf(term.cond, term.span);
                 for (const auto& entry : term.targets) {
-                    for (const ir::ValueId arg : entry.second) {
-                        (void)vregOf(arg, term.span);
-                    }
+                    recordEdge(entry.first, entry.second, term.span);
                 }
                 LInstr& li = emit(LOp::BrCond, term.span);
                 li.operands.push_back(LOperand{cond});
@@ -1104,6 +1120,32 @@ private:
         }
     }
 
+    // A branch edge deferred to emitEdgeMoves: the emitting block index, the
+    // destination block, and the interned edge-argument vregs. The
+    // destination's param vregs are created when their own block is lowered
+    // (blocks are lowered in order), so the edge Movs cannot be emitted
+    // while the predecessor is still the current block.
+    struct PendingEdge {
+        std::size_t predIndex{0};                  // index into out_->blocks
+        ir::BlockId target{ir::BlockId::Invalid};  // branch destination
+        std::vector<ir::VRegId> args;              // interned edge-argument vregs
+        source::SourceSpan span{};                 // terminator provenance
+    };
+
+    // Interns a branch edge's argument values (first-encounter order, as
+    // the operand walk did before) and records the edge for emitEdgeMoves.
+    void recordEdge(ir::BlockId target, const std::vector<ir::ValueId>& args,
+                    source::SourceSpan span) {
+        PendingEdge edge;
+        edge.predIndex = blockIndex_;
+        edge.target = target;
+        edge.span = span;
+        for (const ir::ValueId arg : args) {
+            edge.args.push_back(vregOf(arg, span));
+        }
+        pendingEdges_.push_back(std::move(edge));
+    }
+
     // §33.9 result location: the return value is moved into the designated
     // result register (rax / xmm0 of the reference profile). The pin vreg
     // carries the fixed-register constraint (§33.6) — the representable
@@ -1124,6 +1166,70 @@ private:
         li.operands.push_back(LOperand{pin});
     }
 
+    // Phi-lowering-at-predecessor (Design §27.6/§33 — the delegated
+    // boundary): MIR block parameters (§32.2) lower to pre-defined
+    // destination vregs, and every predecessor edge materializes its
+    // argument into the corresponding destination vreg with an explicit Mov
+    // emitted into the predecessor's instruction list immediately BEFORE the
+    // terminator — the standard machine-IR lowering of block-parameter SSA.
+    // Without these Movs a merged/loop-carried value would be a
+    // used-but-never-defined vreg and the machine function would not compute
+    // the source program. This is mechanical copy placement on the delegated
+    // boundary, not instruction selection (§27.2, §46.1-2). A destination
+    // block with zero parameters receives nothing.
+    void emitEdgeMoves() {
+        for (const PendingEdge& edge : pendingEdges_) {
+            const std::vector<ir::VRegId>* params = nullptr;
+            const auto it = blockParams_.find(raw(edge.target));
+            if (it != blockParams_.end()) {
+                params = &it->second;
+            }
+            std::size_t paramCount = 0;
+            if (params != nullptr) {
+                paramCount = params->size();
+            }
+            if (paramCount != edge.args.size()) {
+                fail(edge.span,
+                     "branch edge argument count does not match the target block's parameter "
+                     "count");
+                continue;
+            }
+            if (paramCount == 0u) {
+                continue;  // zero destination params: nothing to move
+            }
+            LBlock& pred = out_->blocks[edge.predIndex];
+            if (pred.instrs.empty()) {
+                continue;  // terminator emission already failed and reported
+            }
+            // The Movs precede the terminator: pop it, emit the edge copies,
+            // then restore it as the block's last instruction.
+            LInstr term = std::move(pred.instrs.back());
+            pred.instrs.pop_back();
+            block_ = &pred;
+            for (std::size_t i = 0; i < paramCount; ++i) {
+                finishSimple(LOp::Mov, edge.args[i], (*params)[i], vregClass((*params)[i]),
+                             edge.span);
+            }
+            pred.instrs.push_back(std::move(term));
+        }
+        renumberInstrs();
+    }
+
+    // Edge Movs are emitted into earlier blocks after those blocks'
+    // terminators were numbered, so instruction ids are re-assigned
+    // sequentially in the final block-then-instruction layout (the §33.14
+    // sequential-id invariant). The dump renders no instruction ids
+    // (§32.15), so the renumbering changes no dump output.
+    void renumberInstrs() {
+        nextInstr_ = 1;
+        for (LBlock& block : out_->blocks) {
+            for (LInstr& instr : block.instrs) {
+                instr.id = ir::InstructionId(nextInstr_);
+                nextInstr_ += 1u;
+            }
+        }
+    }
+
     // --- state -------------------------------------------------------------
 
     const mir::MFunction& mf_;
@@ -1134,6 +1240,7 @@ private:
     std::uint64_t clobberMask_{0};
     LFunction* out_{nullptr};
     LBlock* block_{nullptr};
+    std::size_t blockIndex_{0};
     bool entry_{false};
     bool failed_{false};
     std::uint32_t paramCounter_{0};
@@ -1145,6 +1252,9 @@ private:
     std::unordered_map<std::uint32_t, ir::VRegId> valueVReg_;
     std::unordered_map<std::uint32_t, ir::TypeId> valueTypes_;
     std::unordered_map<std::uint32_t, std::int64_t> valueConst_;
+    // Phi-lowering-at-predecessor bookkeeping (emitEdgeMoves).
+    std::unordered_map<std::uint32_t, std::vector<ir::VRegId>> blockParams_;
+    std::vector<PendingEdge> pendingEdges_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1366,7 +1476,11 @@ public:
                  "function has no ABI signature record (entry 0 must be its own signature)",
                  fn_.span);
         }
+        if (fn_.blocks.empty()) {
+            fail("function", "function has no blocks (no entry block)", fn_.span);
+        }
         checkVRegs();
+        checkVRegDefUse();
         checkFrame();
         checkBlocks();
     }
@@ -1453,6 +1567,59 @@ private:
         }
     }
 
+    // §33.14 def-use: every virtual register USED as an operand — plain
+    // register operands, call arguments, return values, and the base/index
+    // registers of memory operands — must be DEFINED in the function. A
+    // definition is an instruction result; the entry prelude's
+    // ABI-materialized parameter Movs/loads and the predecessor edge Movs
+    // into block-parameter destinations are instruction results like any
+    // other, so a used vreg with no defining instruction result is a
+    // used-but-undefined defect.
+    void checkVRegDefUse() {
+        std::unordered_set<std::uint32_t> defined;
+        for (const LBlock& block : fn_.blocks) {
+            for (const LInstr& instr : block.instrs) {
+                if (ir::valid(instr.result)) {
+                    defined.insert(raw(instr.result));
+                }
+            }
+        }
+        std::unordered_set<std::uint32_t> reported;
+        for (const LBlock& block : fn_.blocks) {
+            for (const LInstr& instr : block.instrs) {
+                for (const LOperand& operand : instr.operands) {
+                    if (const auto* vreg = std::get_if<ir::VRegId>(&operand)) {
+                        reportUndefinedUse(*vreg, instr, defined, reported);
+                        continue;
+                    }
+                    if (const auto* mem = std::get_if<MemOperand>(&operand)) {
+                        reportUndefinedUse(mem->base, instr, defined, reported);
+                        if (ir::valid(mem->index)) {
+                            reportUndefinedUse(mem->index, instr, defined, reported);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // One finding per used-but-undefined vreg (deduplicated; the span is the
+    // vreg's own provenance when it is registered).
+    void reportUndefinedUse(ir::VRegId id, const LInstr& instr,
+                            const std::unordered_set<std::uint32_t>& defined,
+                            std::unordered_set<std::uint32_t>& reported) {
+        if (!ir::valid(id) || defined.count(raw(id)) != 0) {
+            return;
+        }
+        if (!reported.insert(raw(id)).second) {
+            return;
+        }
+        const VRegInfo* info = vregInfo(id);
+        fail("vreg v" + std::to_string(raw(id)),
+             "virtual register is used as an operand but never defined",
+             info != nullptr ? info->span : instr.span);
+    }
+
     // §33.11/§33.14: frame objects are registered, sized, and aligned.
     void checkFrame() {
         std::unordered_set<std::int32_t> seen;
@@ -1470,6 +1637,16 @@ private:
             }
             if (object.alignment == 0u) {
                 fail(text, "frame object has zero alignment", object.span);
+            }
+            // §33.11 ABI constraints: alignment is a power of two and never
+            // exceeds the machine's stack alignment.
+            if (object.alignment != 0u &&
+                (object.alignment & (object.alignment - 1u)) != 0u) {
+                fail(text, "frame object alignment is not a power of two", object.span);
+            }
+            if (object.alignment > machine_.stackAlignment) {
+                fail(text, "frame object alignment exceeds the machine stack alignment",
+                     object.span);
             }
         }
     }
@@ -1503,13 +1680,13 @@ private:
                 fail(object, "block does not end in a terminator (br/brcond/ret/unreachable)",
                      last.span);
             }
-            for (const LInstr& instr : block.instrs) {
-                checkInstr(instr, counter);
+            for (std::size_t i = 0; i < block.instrs.size(); ++i) {
+                checkInstr(block.instrs[i], counter, i + 1u == block.instrs.size());
             }
         }
     }
 
-    void checkInstr(const LInstr& instr, std::uint32_t& counter) {
+    void checkInstr(const LInstr& instr, std::uint32_t& counter, bool isLast) {
         const std::string object =
             "#" + std::to_string(raw(instr.id)) + " " + std::string(mnemonic(instr.op));
         if (!ir::valid(instr.id)) {
@@ -1538,6 +1715,23 @@ private:
             if (signature != nullptr) {
                 checkCallAgreement(instr, *signature, object);
             }
+            // §33.9: the clobber-mask operand carries the machine's computed
+            // caller-clobbered set (the same computeClobberMask the lowering
+            // uses). The mask is a descriptor slot, so its absence or
+            // misplacement is a checkOperands finding; the content check runs
+            // only when the operand is present.
+            for (const LOperand& operand : instr.operands) {
+                const auto* mask = std::get_if<RegMaskOperand>(&operand);
+                if (mask == nullptr) {
+                    continue;
+                }
+                if (mask->clobbered != computeClobberMask(machine_)) {
+                    fail(object,
+                         "call clobber mask does not match the target's caller-clobbered set",
+                         instr.span);
+                }
+                break;
+            }
         }
         // v0.3 §16.10: FnAddr — the callee must resolve to a declared
         // function and the result is a GPR64 address value (descriptor
@@ -1562,6 +1756,15 @@ private:
         if (desc == nullptr) {
             fail(object, "opcode has no target instruction descriptor", instr.span);
             return;
+        }
+        // §33.14: a terminator sits only in a block's final position.
+        if (desc->isTerminator && !isLast) {
+            fail(object, "terminator instruction is not the block's last instruction",
+                 instr.span);
+        }
+        // §33.12: every pseudo records the stage it expands at.
+        if (desc->isPseudo && desc->expansion == target::ExpansionStage::None) {
+            fail(object, "pseudo instruction records no expansion stage", instr.span);
         }
         checkResult(instr, *desc, object);
         checkOperands(instr, *desc, object);
@@ -1651,6 +1854,9 @@ private:
             fail(object, nth + "physical register does not resolve in the target model",
                  instr.span);
             return;
+        }
+        if (info->isReserved) {
+            fail(object, nth + "physical register is reserved", instr.span);
         }
         if (bank != RegBank::Any && info->bank != bank) {
             fail(object, nth + "physical register bank does not match the descriptor slot bank",
@@ -1778,6 +1984,24 @@ private:
             }
             if (mem->accessAlign == 0u) {
                 fail(object, nth + "memory operand records no access alignment", instr.span);
+            }
+            if (ir::valid(mem->index)) {
+                // §33.10: the index register is a registered GPR-class value
+                // and the scale is one of 1/2/4/8.
+                const VRegInfo* indexInfo = vregInfo(mem->index);
+                if (indexInfo == nullptr) {
+                    fail(object,
+                         nth + "memory operand index is not a registered virtual register",
+                         instr.span);
+                } else if (classBank(indexInfo->regClass) != RegBank::GPR) {
+                    fail(object, nth + "memory operand index is not a GPR-class register",
+                         instr.span);
+                }
+                if (mem->scale != 1u && mem->scale != 2u && mem->scale != 4u &&
+                    mem->scale != 8u) {
+                    fail(object, nth + "memory operand scale is not one of 1/2/4/8",
+                         instr.span);
+                }
             }
             return;
         }

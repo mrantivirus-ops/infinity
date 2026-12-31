@@ -105,6 +105,16 @@ void TypeTable::defineComposite(TypeId id, std::vector<TypeId> members,
     if (record.kind != TypeKind::Struct && record.kind != TypeKind::Union) {
         return;
     }
+    // The two vectors are read in parallel by layout (members) and lookup
+    // (memberNames), so storing a divergent pair would desynchronize lookup
+    // from layout, and an empty definition would record a bodyless composite.
+    // The table has no diagnostics channel (the semantic layer validates
+    // field declarations before defining, so these calls are unreachable in
+    // a sound pipeline); do not invent an error channel — reject the call by
+    // not storing the broken record (debug-assert in spirit).
+    if (members.size() != memberNames.size() || members.empty()) {
+        return;
+    }
     record.members = std::move(members);
     record.memberNames = std::move(memberNames);
 }
@@ -162,6 +172,13 @@ TypeId TypeTable::functionType(TypeId fnReturn, const std::vector<TypeId>& param
 }
 
 const TypeRecord& TypeTable::info(TypeId id) const noexcept {
+    // ALIASING HAZARD (documented, deliberately kept): an invalid id (0 or
+    // above the table) resolves to the void record, so isVoid(Invalid) is
+    // true and every classifier matches void's shape. Pipeline callers
+    // cannot all be proven to guard valid(id) first (several isVoid call
+    // sites in semantic/lir/hir/mir take unguarded ids), so the void aliasing
+    // stays as the total-query contract; toString renders invalid ids
+    // distinctly below so the hazard is at least observable.
     const std::size_t index = static_cast<std::size_t>(id);
     if (index == 0 || index > records_.size()) {
         static const TypeRecord kVoid = primRecord(PrimKind::Void);
@@ -171,6 +188,13 @@ const TypeRecord& TypeTable::info(TypeId id) const noexcept {
 }
 
 std::string TypeTable::toString(TypeId id) const {
+    if (!valid(id)) {
+        // Invalid ids resolve to the void record in info() (the documented
+        // aliasing hazard above); rendering them as "void" would launder a
+        // broken id through diagnostics and dumps, so they render
+        // distinctly instead.
+        return "<invalid>";
+    }
     const TypeRecord& record = info(id);
     switch (record.kind) {
         case TypeKind::Prim: {

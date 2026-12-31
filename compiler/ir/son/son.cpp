@@ -37,6 +37,15 @@
 //   * Cycles exist only through LoopStart/Phi/EffectPhi merge inputs, which
 //     may reference later- or self-created nodes (loop backedges); every
 //     other edge references an earlier-created node.
+//   * A hir.loop whose HIR carries a second region (the for-step latch)
+//     lowers to: latch Region merge over [body fall-through, continue
+//     controls] (reused directly when a single input reaches it, the
+//     statement-join convention), the step ops under that control, and the
+//     latch exit as the loop's single backedge (LoopStart merge input and
+//     EffectPhi backedge token). The step therefore runs exactly once per
+//     iteration on both the fall-through and every continue path, and never
+//     on break/return exits. A while loop keeps the direct backedges
+//     (continue points plus the natural body fall-through).
 //   * Reconciliation note (tracked contract, recorded for the ledger): the
 //     conventions list Phi among the "pure data nodes with control Invalid",
 //     while the value-producing-if rule states "Phi: control = the join
@@ -998,26 +1007,31 @@ void GraphLowering::lowerLoop(const HInstr& op) {
         fail(op.span, "hir.loop produces a value outside the v0.1 subset");
         return;
     }
-    if (ir::valid(op.regionB)) {
-        fail(op.span, "hir.loop carries an else region");
-        return;
-    }
     std::size_t bodyIndex = 0;
     if (!regionIndexOf(op.regionA, bodyIndex)) {
         fail(op.span, "hir.loop body region does not resolve");
+        return;
+    }
+    // The optional second region of a hir.loop is the for-step latch
+    // (hir.hpp contract): the body fall-through and every hir.continue flow
+    // into it, and only its exit is the back edge.
+    std::size_t latchIndex = 0;
+    if (ir::valid(op.regionB) && !regionIndexOf(op.regionB, latchIndex)) {
+        fail(op.span, "hir.loop latch region does not resolve");
         return;
     }
 
     const ir::NodeId entryControl = control_;
     const TokenState entryTokens = tokens_;
 
-    // LoopStart: entry control now; backedge controls (continue points and
-    // the natural backedge at the body end) are appended after the walk.
+    // LoopStart: entry control now; the backedge control is appended after
+    // the walk (the latch exit when a latch exists, otherwise the continue
+    // points and the natural backedge at the body end).
     const ir::NodeId loopStartId = addNode(SOp::LoopStart, op.span);
     node(loopStartId).mergeInputs = {entryControl};
 
     // Loop-carried EffectPhi per in-use domain (§31.6): mergeInputs[0] is the
-    // token before the loop; backedge tokens are appended after the walk.
+    // token before the loop; the backedge token is appended after the walk.
     // While walking the body these are the current tokens.
     TokenState bodyTokens;
     LoopCtx ctx;
@@ -1042,25 +1056,80 @@ void GraphLowering::lowerLoop(const HInstr& op) {
         return;
     }
 
-    // Backedges: continue points in encounter order, then the natural
-    // backedge when the body falls through to its Yield.
-    {
-        SNode& loopStart = node(loopStartId);
+    if (ir::valid(op.regionB)) {
+        // Latch backedge (for-step semantics, the interpreter-pinned rule):
+        // the continue points and the body fall-through merge into the latch,
+        // the step ops run under the latch's control and merged tokens, and
+        // the latch's exit is the single back edge. The step therefore
+        // executes exactly once per iteration on every non-exit path and
+        // never on break/return exits (those contribute nothing here).
+        std::vector<EdgeState> latchInputs;
+        latchInputs.reserve(done.continues.size() + 1);
         for (const EdgeState& edge : done.continues) {
-            loopStart.mergeInputs.push_back(edge.control);
+            latchInputs.push_back(edge);
         }
         if (bodyExit.falls) {
-            loopStart.mergeInputs.push_back(bodyExit.control);
+            latchInputs.push_back(
+                EdgeState{bodyExit.control, bodyExit.tokens});
         }
-    }
-    for (const EffectDomain domain : kInUseDomains) {
-        const std::size_t k = ix(domain);
-        SNode& phi = node(done.effectPhis.token[k]);
-        for (const EdgeState& edge : done.continues) {
-            phi.mergeInputs.push_back(edge.tokens.token[k]);
+        if (!latchInputs.empty()) {
+            if (latchInputs.size() >= 2) {
+                std::vector<ir::NodeId> controls;
+                std::vector<TokenState> tokenStates;
+                controls.reserve(latchInputs.size());
+                tokenStates.reserve(latchInputs.size());
+                for (const EdgeState& edge : latchInputs) {
+                    controls.push_back(edge.control);
+                    tokenStates.push_back(edge.tokens);
+                }
+                const ir::NodeId latchJoin = addNode(SOp::Region, op.span);
+                node(latchJoin).mergeInputs = std::move(controls);
+                control_ = latchJoin;
+                mergeTokens(latchJoin, tokenStates, op.span);
+            } else {
+                control_ = latchInputs[0].control;
+                tokens_ = latchInputs[0].tokens;
+            }
+            // The HIR lowering guarantees the latch ends in a valueless
+            // Yield; a terminator that binds to this loop cannot be
+            // produced there, so the walk runs outside the loop context.
+            const RegionExit latchExit =
+                walkRegion(latchIndex, control_, tokens_);
+            if (failed_) {
+                return;
+            }
+            if (latchExit.falls) {
+                SNode& loopStart = node(loopStartId);
+                loopStart.mergeInputs.push_back(latchExit.control);
+                for (const EffectDomain domain : kInUseDomains) {
+                    const std::size_t k = ix(domain);
+                    SNode& phi = node(done.effectPhis.token[k]);
+                    phi.mergeInputs.push_back(latchExit.tokens.token[k]);
+                }
+            }
         }
-        if (bodyExit.falls) {
-            phi.mergeInputs.push_back(bodyExit.tokens.token[k]);
+    } else {
+        // Backedges without a latch: continue points in encounter order,
+        // then the natural backedge when the body falls through to its
+        // Yield.
+        {
+            SNode& loopStart = node(loopStartId);
+            for (const EdgeState& edge : done.continues) {
+                loopStart.mergeInputs.push_back(edge.control);
+            }
+            if (bodyExit.falls) {
+                loopStart.mergeInputs.push_back(bodyExit.control);
+            }
+        }
+        for (const EffectDomain domain : kInUseDomains) {
+            const std::size_t k = ix(domain);
+            SNode& phi = node(done.effectPhis.token[k]);
+            for (const EdgeState& edge : done.continues) {
+                phi.mergeInputs.push_back(edge.tokens.token[k]);
+            }
+            if (bodyExit.falls) {
+                phi.mergeInputs.push_back(bodyExit.tokens.token[k]);
+            }
         }
     }
 

@@ -252,6 +252,16 @@ private:
     // level added here); fnParamTypes resolve recursively — parameters may
     // themselves be named or function-pointer references.
     ir::TypeId resolveFnPtrRef(const AstTypeRef& ref, source::SourceSpan span) {
+        // `auto` as the fn-ptr return carrier (E3011 family, the same rule
+        // as a function's return type): the parser accepts the spelling
+        // `auto(*)(params)`, and without this check the ref's default prim
+        // (void) would silently build a void fn-ptr.
+        if (ref.isAuto) {
+            errorAt(diag::DiagCode::SemanticAutoNeedsInit, span,
+                    "'auto' is not a valid function-pointer return type: a "
+                    "return type has no initializer to infer from");
+            return ir::TypeId::Invalid;
+        }
         // `const` on a function-pointer type is a recorded v0.3 diagnostic
         // (the ast.hpp contract; the parser also rejects it — belt and
         // braces).
@@ -979,8 +989,14 @@ void Analyzer::defineComposites() {
             }
             // By-value members must be complete: a composite member type
             // must already be fully defined here (no recursion by value).
+            // v0.3 §16.8: a Distinct wrapping a composite unwraps to it for
+            // the membership test — the target layout unwraps the wrapper
+            // too, so a distinct-over-composite member undergoes the same
+            // completeness check instead of smuggling a recursive field
+            // past it (a zero layout would otherwise follow).
             if (field.type.pointerDepth == 0) {
-                const ir::TypeRecord& fr = types_.info(ft);
+                const ir::TypeId ftBase = types_.unwrapDistinct(ft);
+                const ir::TypeRecord& fr = types_.info(ftBase);
                 const bool memberComposite =
                     fr.kind == ir::TypeKind::Struct || fr.kind == ir::TypeKind::Union;
                 if (memberComposite && !definedComposites_.count(fr.name)) {
@@ -1173,6 +1189,23 @@ void Analyzer::registerFunction(const FunctionDecl& fn) {
 void Analyzer::registerGlobal(const GlobalVarDecl& g) {
     ir::TypeId type = ir::TypeId::Invalid;
     if (g.type.isAuto) {
+        if (g.type.isFnPtr) {
+            // `auto` as the fn-ptr return carrier (E3011 family, the same
+            // rejection as resolveFnPtrRef): the global's auto branch would
+            // otherwise ignore the spelling and infer from the initializer.
+            errorAt(diag::DiagCode::SemanticAutoNeedsInit, g.nameSpan,
+                    "'auto' is not a valid function-pointer return type: a "
+                    "return type has no initializer to infer from");
+        }
+        if (!g.arrayDims.empty()) {
+            // Array declarators belong to the explicit-typed form (§4.4);
+            // dimensions on an inferred global have no element type to size
+            // and would otherwise be silently dropped.
+            errorAt(diag::DiagCode::SemanticBadArraySize, g.nameSpan,
+                    "'auto' global '" + g.name +
+                        "' cannot take array dimensions; declare an explicit "
+                        "array type");
+        }
         if (g.init == nullptr) {
             errorAt(diag::DiagCode::SemanticAutoNeedsInit, g.nameSpan,
                     "'auto' global '" + g.name + "' requires an initializer");
@@ -1218,6 +1251,14 @@ void Analyzer::checkGlobalInit(const GlobalVarDecl& g) {
             errorAt(diag::DiagCode::SemanticTypeMismatch, g.nameSpan,
                     "'auto' global '" + g.name + "' cannot infer a type from 'void'");
             return;
+        }
+        if (isAggregateRepr(vt)) {
+            // Same recorded v0.2 restriction as the explicit-typed
+            // registration path: an inferred aggregate is still an aggregate
+            // global with an initializer, which the subset does not have.
+            errorAt(diag::DiagCode::SemanticTypeMismatch, g.nameSpan,
+                    "aggregate global '" + g.name +
+                        "' cannot have an initializer in the v0.2 subset");
         }
         symbolMut(declIt->second.id).type = vt;
         declIt->second.type = vt;
@@ -1280,6 +1321,24 @@ void Analyzer::declareLocal(const VarDecl& decl) {
     ir::TypeId type = ir::TypeId::Invalid;
     const bool hasInit = decl.init != nullptr;
     if (decl.type.isAuto) {
+        if (decl.type.isFnPtr) {
+            // `auto` as the fn-ptr return carrier (E3011 family, the same
+            // rejection as resolveFnPtrRef): the auto branch otherwise never
+            // resolves the declared ref and silently infers from the
+            // initializer instead, accepting `auto(*)(params) p = ...`.
+            errorAt(diag::DiagCode::SemanticAutoNeedsInit, decl.nameSpan,
+                    "'auto' is not a valid function-pointer return type: a "
+                    "return type has no initializer to infer from");
+        }
+        if (!decl.arrayDims.empty()) {
+            // Array declarators belong to the explicit-typed form (§4.4);
+            // dimensions on an inferred declaration have no element type to
+            // size and would otherwise be silently dropped.
+            errorAt(diag::DiagCode::SemanticBadArraySize, decl.nameSpan,
+                    "'auto' declaration of '" + decl.name +
+                        "' cannot take array dimensions; declare an explicit "
+                        "array type");
+        }
         if (!hasInit) {
             errorAt(diag::DiagCode::SemanticAutoNeedsInit, decl.nameSpan,
                     "'auto' declaration of '" + decl.name +
@@ -1292,6 +1351,15 @@ void Analyzer::declareLocal(const VarDecl& decl) {
                             "' cannot infer a type from 'void'");
             } else if (vt != ir::TypeId::Invalid) {
                 type = vt;  // one concrete static type (Design §16.3)
+                if (isAggregateRepr(vt)) {
+                    // Same recorded v0.2 restriction as the explicit-typed
+                    // branch below: an inferred aggregate is still an
+                    // aggregate with an initializer, which the subset
+                    // does not have.
+                    errorAt(diag::DiagCode::SemanticTypeMismatch, decl.nameSpan,
+                            "aggregate '" + decl.name +
+                                "' cannot have an initializer in the v0.2 subset");
+                }
             }
         }
     } else {
@@ -1624,6 +1692,13 @@ ir::TypeId Analyzer::analyzeUnary(const Unary& node) {
                 errorAt(diag::DiagCode::SemanticBadOperandType, node.span,
                         "integer literal out of range");
             }
+            // The operand literal must also carry a checked type: the
+            // LogicalIR builder lowers the operand as its own node (§29.10
+            // every typed expression has a valid type), and without this
+            // entry every negative literal failed lowering with "expression
+            // has no checked semantic type" (found by the wave-3 golden
+            // 399/402 regressions; no earlier golden used a negative literal).
+            setNode(operand, t, ValueCategory::Value);
             setNode(&node, t, ValueCategory::Value);
             return t;
         }
@@ -1835,6 +1910,14 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
     }
     // Pointer comparisons: identical pointer types, or one side void* (null).
     if ((cmpEq || cmpRel) && (types_.isPointer(lt) || types_.isPointer(rt))) {
+        // v0.3 §16.10 (recorded): fn-pointer comparisons accept ==/!= within
+        // one fn-ptr type or against null ONLY; relational ordering is the
+        // same rejection class as fn-ptr pointer arithmetic above (an
+        // object address the rule never grants).
+        if (cmpRel && (types_.isFnPtr(lt) || types_.isFnPtr(rt))) {
+            return bad("pointer ordering requires an object pointer, got '" +
+                       typeName(types_.isFnPtr(lt) ? lt : rt) + "'");
+        }
         const bool bothPtr = types_.isPointer(lt) && types_.isPointer(rt);
         if (bothPtr && lt == rt) {
             const ir::TypeId b = types_.prim(ir::PrimKind::Bool);
@@ -1864,11 +1947,23 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
         }
         return bad("pointer comparison requires identical pointer types");
     }
-    // Shifts: any integral shift count; result is the left type.
+    // Shifts: any integral shift count; result is the left type. A literal
+    // count adapts to the left type (the recorded literal-adaptation rule
+    // the other arithmetic operators use) so `v << 3` checks with both
+    // operands at the left type instead of lowering a mismatched binary no
+    // conversion record explains (defect-class E4001).
     if (node.op == BinaryOp::Shl || node.op == BinaryOp::Shr) {
         if (!types_.isIntegral(lt) || !types_.isIntegral(rt)) {
             return bad("shift requires integral operands, got '" + typeName(lt) +
                        "' and '" + typeName(rt) + "'");
+        }
+        if (rt != lt && literalOf(rhsNode) != std::nullopt &&
+            adaptLiteralTo(rhsNode, rt, lt)) {
+            rt = lt;
+        }
+        if (rt != lt) {
+            return bad("operands have different types '" + typeName(lt) + "' and '" +
+                       typeName(rt) + "'; use an explicit 'as' cast");
         }
         setNode(&node, lt, ValueCategory::Value);
         return lt;
@@ -2091,13 +2186,13 @@ ir::TypeId Analyzer::analyzeCompoundAssign(const CompoundAssign& node) {
             opError("operand must be '" + typeName(targetType) + "', got '" +
                     typeName(valueTy) + "'");
         }
-    } else if (valueTy != targetType) {  // arithmetic and Eq-style value use
-        const bool targetFloat = types_.isFloat(targetType);
-        const bool valueFloat = types_.isFloat(valueTy);
-        if (!(targetFloat && valueFloat)) {
-            opError("operand must be '" + typeName(targetType) + "', got '" +
-                    typeName(valueTy) + "'");
-        }
+    } else if (valueTy != targetType) {  // arithmetic value use
+        // v0.3 recorded rule: no non-literal f64 <-> f32 conversion exists
+        // (checkConversion's set), so a mixed-width float compound assign
+        // must reject here instead of lowering a silently converted binary
+        // that no conversion record explains (defect-class E4001).
+        opError("operand must be '" + typeName(targetType) + "', got '" +
+                typeName(valueTy) + "'");
     }
     markAssigned(target);
     setNode(&node, targetType, ValueCategory::Value);
@@ -2400,6 +2495,20 @@ ir::TypeId Analyzer::analyzeCall(const Call& node) {
         // position is an indirect call `p(args)`.
         const VarInfo& var = symbol(found.symbol);
         if (var.type != ir::TypeId::Invalid && types_.isFnPtr(var.type)) {
+            if (!node.explicitTypeArgs.empty()) {
+                // v0.3 §16.9 (recorded misuse): explicit type arguments on a
+                // non-generic callee never reached a generics rewrite — a
+                // fn-ptr variable is a legal callee, so without this check
+                // the argument list would be silently dropped (E3001).
+                errorAt(diag::DiagCode::SemanticUnknownName, callee->span,
+                        "'" + calleeIdent->name + "' is not a generic function; "
+                        "real instantiations are rewritten by the generics pass");
+                for (const auto& arg : node.args) {
+                    analyzeExpr(arg.get());
+                }
+                setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+                return ir::TypeId::Invalid;
+            }
             // Analyzing the callee records its symbol, type, and value
             // category (a read of the fn-ptr cell, §29.5).
             const ir::TypeId calleeType = analyzeExpr(callee);
@@ -2431,6 +2540,21 @@ ir::TypeId Analyzer::analyzeCall(const Call& node) {
     }
     // Direct call. A single candidate keeps the v0.2 checking path
     // byte-for-byte; an overload set resolves per the v0.3 rules.
+    // v0.3 §16.9 (recorded misuse): explicit type arguments reaching this
+    // point name a non-generic callee — the generics pass rewrites real
+    // instantiations and clears their argument lists, so anything left
+    // here was never rewritten and must not be silently dropped (E3001).
+    if (!node.explicitTypeArgs.empty()) {
+        errorAt(diag::DiagCode::SemanticUnknownName, callee->span,
+                "'" + calleeIdent->name + "' is not a generic function; real "
+                "instantiations are rewritten by the generics pass");
+        // Still check arguments for further diagnostics.
+        for (const auto& arg : node.args) {
+            analyzeExpr(arg.get());
+        }
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
     const std::vector<ir::FunctionId>& candidates = *found.overloads;
     if (candidates.size() == 1) {
         const FuncInfo& fn = functionById(found.function);

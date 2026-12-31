@@ -14,6 +14,7 @@
 // specialization, associated types, runtime dictionaries.
 #include "compiler/semantic/generics.hpp"
 
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -29,6 +30,14 @@ namespace {
 // itself at a deeper pointer type). Documented §16.9 compile-time resource
 // limit; recorded in docs/decisions.md.
 constexpr int kMaxInstantiationDepth = 64;
+
+// Cumulative cloned-AstNode budget for one expansion run: bounds the TOTAL
+// work, not just the round count. A self-nesting generic whose instances
+// (and names) double every round grows exponentially and would exhaust
+// memory long before round 64 of the depth budget; exceeding this budget
+// stops the fixpoint and reports the §16.9 compile-time resource limit
+// (the E3013 non-convergence path in Expander::run).
+constexpr std::size_t kMaxClonedNodes = 1000000;
 
 // Primitive spelling table for the purely syntactic instance-name renderer.
 // Must stay consistent with TypeTable::toString's primitive rendering.
@@ -79,6 +88,18 @@ constexpr int kMaxInstantiationDepth = 64;
     } else {
         out = std::string(primName(ref.prim));
     }
+    // Const qualifiers participate in the instance identity, rendered
+    // exactly as TypeTable::toString renders them (Design §3.2 spellings):
+    // a const pointee leads ("const u8*", toString's `const` + pointee +
+    // `*` form) and a const binding leads on pointer-free bases
+    // ("const i32") while trailing the stars otherwise ("u8* const").
+    // Without this, `Box<const i32*>` and `Box<i32*>` would render the
+    // same instance name and dedup to one instance. Const never decorates
+    // a fn-ptr form (the parser rejects it; recorded), so the decorations
+    // apply only to the plain pointer forms.
+    if (ref.isConstPointer && !ref.isFnPtr) {
+        out = "const " + out;
+    }
     for (std::uint8_t d = 0; d < ref.pointerDepth; ++d) out += '*';
     if (ref.isFnPtr) {
         // Function-pointer form: the base+stars above are the return type.
@@ -88,6 +109,12 @@ constexpr int kMaxInstantiationDepth = 64;
             out += renderTypeRef(ref.fnParamTypes[i]);
         }
         out += ')';
+        return out;  // const never applies to fn-ptr forms (rejected)
+    }
+    if (ref.isConst && ref.pointerDepth > 0) {
+        out += " const";  // trailing binding const: "u8* const"
+    } else if (ref.isConst) {
+        out = "const " + out;  // scalar binding const: "const i32"
     }
     return out;
 }
@@ -98,6 +125,16 @@ constexpr int kMaxInstantiationDepth = 64;
 using Substitution =
     std::unordered_map<std::string, const frontend::AstTypeRef*>;
 
+// Clone-time context threaded through the deep cloner: the diagnostics
+// sink for malformed substitution results (pointer-depth overflow) and
+// the count of AstNodes cloned under the current instantiation. The
+// Expander accumulates the counts into the expansion's cumulative
+// resource budget (kMaxClonedNodes).
+struct CloneContext {
+    diag::DiagnosticEngine& diags;
+    std::size_t nodes = 0;
+};
+
 // Clones one type reference, substituting bare parameter references.
 // `T`, `T*`, `T**`... become the argument (plus the spelled depth);
 // substitution also descends into type arguments and fn-ptr parameter
@@ -105,24 +142,53 @@ using Substitution =
 // next expansion round to instantiate. Spans are preserved from the
 // ORIGINAL reference (provenance: the declaration the user wrote).
 [[nodiscard]] frontend::AstTypeRef cloneTypeRef(const frontend::AstTypeRef& ref,
-                                                const Substitution& subst) {
+                                                const Substitution& subst,
+                                                CloneContext& ctx) {
     frontend::AstTypeRef out = ref;
     if (ref.isNamed && ref.typeArgs.empty()) {
         if (auto it = subst.find(ref.namedName); it != subst.end()) {
             out = *it->second;  // concrete argument, copied verbatim
-            out.pointerDepth = static_cast<std::uint8_t>(
-                static_cast<int>(ref.pointerDepth) +
-                static_cast<int>(it->second->pointerDepth));
+            const int depthSum = static_cast<int>(ref.pointerDepth) +
+                                 static_cast<int>(it->second->pointerDepth);
+            const int maxDepth =
+                static_cast<int>(std::numeric_limits<std::uint8_t>::max());
+            if (depthSum > maxDepth) {
+                // The summed depth no longer fits the pointerDepth field:
+                // diagnose the overflow at the substitution site (the
+                // module's type-reference error path) and clamp, so the
+                // clone stays a valid AST while the error fails the run.
+                ctx.diags.report(diag::Severity::Error,
+                                 diag::DiagCode::SemanticTypeMismatch, ref.span,
+                                 "substituted pointer depth " +
+                                     std::to_string(depthSum) +
+                                     " exceeds the representable maximum of 255");
+                out.pointerDepth = static_cast<std::uint8_t>(maxDepth);
+            } else {
+                out.pointerDepth = static_cast<std::uint8_t>(depthSum);
+            }
+            // A substituted site that is the RETURN CARRIER of an fn-ptr
+            // type (`T(*)(u32)` as a Wrapper<T> field) keeps its shape:
+            // the argument replaces only the return part; the fn-ptr flag
+            // is re-attached and the parameter refs are substituted
+            // through the same map (a verbatim argument copy drops both).
+            if (ref.isFnPtr) {
+                out.isFnPtr = true;
+                out.fnParamTypes.clear();
+                for (const frontend::AstTypeRef& param : ref.fnParamTypes) {
+                    out.fnParamTypes.push_back(
+                        cloneTypeRef(param, subst, ctx));
+                }
+            }
             out.span = ref.span;  // substitution-site provenance
             return out;
         }
         return out;  // an alias or distinct name: left for semantic analysis
     }
     for (frontend::AstTypeRef& arg : out.typeArgs) {
-        arg = cloneTypeRef(arg, subst);
+        arg = cloneTypeRef(arg, subst, ctx);
     }
     for (frontend::AstTypeRef& param : out.fnParamTypes) {
-        param = cloneTypeRef(param, subst);
+        param = cloneTypeRef(param, subst, ctx);
     }
     return out;
 }
@@ -131,15 +197,17 @@ using Substitution =
 // break instantiation at runtime, so new node kinds must extend both this
 // cloner and the walker below in the same change (recorded invariant).
 [[nodiscard]] std::unique_ptr<frontend::AstNode> cloneNode(const frontend::AstNode& node,
-                                                           const Substitution& subst) {
+                                                           const Substitution& subst,
+                                                           CloneContext& ctx) {
     namespace fe = infinity::frontend;
     using namespace infinity::frontend;
     std::unique_ptr<frontend::AstNode> out;
+    ++ctx.nodes;  // counts toward the expansion resource budget
     switch (node.kind) {
     case AstKind::TranslationUnit: {
         auto n = std::make_unique<TranslationUnit>();
         for (const auto& decl : static_cast<const TranslationUnit&>(node).decls) {
-            n->decls.push_back(cloneNode(*decl, subst));
+            n->decls.push_back(cloneNode(*decl, subst, ctx));
         }
         out = std::move(n);
         break;
@@ -147,18 +215,18 @@ using Substitution =
     case AstKind::FunctionDecl: {
         const auto& src = static_cast<const FunctionDecl&>(node);
         auto n = std::make_unique<FunctionDecl>();
-        n->returnType = cloneTypeRef(src.returnType, subst);
+        n->returnType = cloneTypeRef(src.returnType, subst, ctx);
         n->name = src.name;
         n->nameSpan = src.nameSpan;
         for (const ParamDecl& p : src.params) {
             ParamDecl cp;
             cp.kind = p.kind; cp.span = p.span;
-            cp.type = cloneTypeRef(p.type, subst);
+            cp.type = cloneTypeRef(p.type, subst, ctx);
             cp.name = p.name; cp.nameSpan = p.nameSpan;
             cp.arrayDims = p.arrayDims;
             n->params.push_back(std::move(cp));
         }
-        n->body = src.body ? cloneNode(*src.body, subst) : nullptr;
+        n->body = src.body ? cloneNode(*src.body, subst, ctx) : nullptr;
         n->genericParams = src.genericParams;
         out = std::move(n);
         break;
@@ -166,10 +234,10 @@ using Substitution =
     case AstKind::GlobalVarDecl: {
         const auto& src = static_cast<const GlobalVarDecl&>(node);
         auto n = std::make_unique<GlobalVarDecl>();
-        n->type = cloneTypeRef(src.type, subst);
+        n->type = cloneTypeRef(src.type, subst, ctx);
         n->name = src.name; n->nameSpan = src.nameSpan;
         n->arrayDims = src.arrayDims;
-        n->init = src.init ? cloneNode(*src.init, subst) : nullptr;
+        n->init = src.init ? cloneNode(*src.init, subst, ctx) : nullptr;
         out = std::move(n);
         break;
     }
@@ -179,7 +247,7 @@ using Substitution =
         // above); the full clone exists for cloner completeness.
         const auto& src = static_cast<const ParamDecl&>(node);
         auto n = std::make_unique<ParamDecl>();
-        n->type = cloneTypeRef(src.type, subst);
+        n->type = cloneTypeRef(src.type, subst, ctx);
         n->name = src.name; n->nameSpan = src.nameSpan;
         n->arrayDims = src.arrayDims;
         out = std::move(n);
@@ -188,7 +256,7 @@ using Substitution =
     case AstKind::Block: {
         auto n = std::make_unique<Block>();
         for (const auto& stmt : static_cast<const Block&>(node).statements) {
-            n->statements.push_back(cloneNode(*stmt, subst));
+            n->statements.push_back(cloneNode(*stmt, subst, ctx));
         }
         out = std::move(n);
         break;
@@ -196,44 +264,44 @@ using Substitution =
     case AstKind::VarDecl: {
         const auto& src = static_cast<const VarDecl&>(node);
         auto n = std::make_unique<VarDecl>();
-        n->type = cloneTypeRef(src.type, subst);
+        n->type = cloneTypeRef(src.type, subst, ctx);
         n->name = src.name; n->nameSpan = src.nameSpan;
         n->arrayDims = src.arrayDims;
-        n->init = src.init ? cloneNode(*src.init, subst) : nullptr;
+        n->init = src.init ? cloneNode(*src.init, subst, ctx) : nullptr;
         out = std::move(n);
         break;
     }
     case AstKind::If: {
         const auto& src = static_cast<const If&>(node);
         auto n = std::make_unique<If>();
-        n->condition = cloneNode(*src.condition, subst);
-        n->thenBranch = cloneNode(*src.thenBranch, subst);
-        n->elseBranch = src.elseBranch ? cloneNode(*src.elseBranch, subst) : nullptr;
+        n->condition = cloneNode(*src.condition, subst, ctx);
+        n->thenBranch = cloneNode(*src.thenBranch, subst, ctx);
+        n->elseBranch = src.elseBranch ? cloneNode(*src.elseBranch, subst, ctx) : nullptr;
         out = std::move(n);
         break;
     }
     case AstKind::While: {
         const auto& src = static_cast<const While&>(node);
         auto n = std::make_unique<While>();
-        n->condition = cloneNode(*src.condition, subst);
-        n->body = cloneNode(*src.body, subst);
+        n->condition = cloneNode(*src.condition, subst, ctx);
+        n->body = cloneNode(*src.body, subst, ctx);
         out = std::move(n);
         break;
     }
     case AstKind::For: {
         const auto& src = static_cast<const For&>(node);
         auto n = std::make_unique<For>();
-        n->init = src.init ? cloneNode(*src.init, subst) : nullptr;
-        n->condition = src.condition ? cloneNode(*src.condition, subst) : nullptr;
-        n->step = src.step ? cloneNode(*src.step, subst) : nullptr;
-        n->body = cloneNode(*src.body, subst);
+        n->init = src.init ? cloneNode(*src.init, subst, ctx) : nullptr;
+        n->condition = src.condition ? cloneNode(*src.condition, subst, ctx) : nullptr;
+        n->step = src.step ? cloneNode(*src.step, subst, ctx) : nullptr;
+        n->body = cloneNode(*src.body, subst, ctx);
         out = std::move(n);
         break;
     }
     case AstKind::Return: {
         const auto& src = static_cast<const Return&>(node);
         auto n = std::make_unique<Return>();
-        n->value = src.value ? cloneNode(*src.value, subst) : nullptr;
+        n->value = src.value ? cloneNode(*src.value, subst, ctx) : nullptr;
         out = std::move(n);
         break;
     }
@@ -242,7 +310,7 @@ using Substitution =
     case AstKind::ExprStmt: {
         const auto& src = static_cast<const ExprStmt&>(node);
         auto n = std::make_unique<ExprStmt>();
-        n->expr = cloneNode(*src.expr, subst);
+        n->expr = cloneNode(*src.expr, subst, ctx);
         out = std::move(n);
         break;
     }
@@ -278,7 +346,7 @@ using Substitution =
         const auto& src = static_cast<const Unary&>(node);
         auto n = std::make_unique<Unary>();
         n->op = src.op;
-        n->operand = cloneNode(*src.operand, subst);
+        n->operand = cloneNode(*src.operand, subst, ctx);
         out = std::move(n);
         break;
     }
@@ -286,16 +354,16 @@ using Substitution =
         const auto& src = static_cast<const Binary&>(node);
         auto n = std::make_unique<Binary>();
         n->op = src.op;
-        n->lhs = cloneNode(*src.lhs, subst);
-        n->rhs = cloneNode(*src.rhs, subst);
+        n->lhs = cloneNode(*src.lhs, subst, ctx);
+        n->rhs = cloneNode(*src.rhs, subst, ctx);
         out = std::move(n);
         break;
     }
     case AstKind::Assign: {
         const auto& src = static_cast<const Assign&>(node);
         auto n = std::make_unique<Assign>();
-        n->target = cloneNode(*src.target, subst);
-        n->value = cloneNode(*src.value, subst);
+        n->target = cloneNode(*src.target, subst, ctx);
+        n->value = cloneNode(*src.value, subst, ctx);
         out = std::move(n);
         break;
     }
@@ -303,20 +371,20 @@ using Substitution =
         const auto& src = static_cast<const CompoundAssign&>(node);
         auto n = std::make_unique<CompoundAssign>();
         n->op = src.op;
-        n->target = cloneNode(*src.target, subst);
-        n->value = cloneNode(*src.value, subst);
+        n->target = cloneNode(*src.target, subst, ctx);
+        n->value = cloneNode(*src.value, subst, ctx);
         out = std::move(n);
         break;
     }
     case AstKind::Call: {
         const auto& src = static_cast<const Call&>(node);
         auto n = std::make_unique<Call>();
-        n->callee = cloneNode(*src.callee, subst);
+        n->callee = cloneNode(*src.callee, subst, ctx);
         for (const auto& arg : src.args) {
-            n->args.push_back(cloneNode(*arg, subst));
+            n->args.push_back(cloneNode(*arg, subst, ctx));
         }
         for (const auto& ta : src.explicitTypeArgs) {
-            n->explicitTypeArgs.push_back(cloneTypeRef(ta, subst));
+            n->explicitTypeArgs.push_back(cloneTypeRef(ta, subst, ctx));
         }
         out = std::move(n);
         break;
@@ -324,23 +392,23 @@ using Substitution =
     case AstKind::Index: {
         const auto& src = static_cast<const Index&>(node);
         auto n = std::make_unique<Index>();
-        n->base = cloneNode(*src.base, subst);
-        n->index = cloneNode(*src.index, subst);
+        n->base = cloneNode(*src.base, subst, ctx);
+        n->index = cloneNode(*src.index, subst, ctx);
         out = std::move(n);
         break;
     }
     case AstKind::CastAs: {
         const auto& src = static_cast<const CastAs&>(node);
         auto n = std::make_unique<CastAs>();
-        n->operand = cloneNode(*src.operand, subst);
-        n->targetType = cloneTypeRef(src.targetType, subst);
+        n->operand = cloneNode(*src.operand, subst, ctx);
+        n->targetType = cloneTypeRef(src.targetType, subst, ctx);
         out = std::move(n);
         break;
     }
     case AstKind::Paren: {
         const auto& src = static_cast<const Paren&>(node);
         auto n = std::make_unique<Paren>();
-        n->inner = cloneNode(*src.inner, subst);
+        n->inner = cloneNode(*src.inner, subst, ctx);
         out = std::move(n);
         break;
     }
@@ -350,7 +418,7 @@ using Substitution =
         n->name = src.name; n->nameSpan = src.nameSpan;
         for (const frontend::FieldDecl& f : src.fields) {
             frontend::FieldDecl cf;
-            cf.type = cloneTypeRef(f.type, subst);
+            cf.type = cloneTypeRef(f.type, subst, ctx);
             cf.name = f.name; cf.nameSpan = f.nameSpan;
             cf.arrayDims = f.arrayDims; cf.span = f.span;
             n->fields.push_back(std::move(cf));
@@ -365,7 +433,7 @@ using Substitution =
         n->name = src.name; n->nameSpan = src.nameSpan;
         for (const frontend::FieldDecl& f : src.fields) {
             frontend::FieldDecl cf;
-            cf.type = cloneTypeRef(f.type, subst);
+            cf.type = cloneTypeRef(f.type, subst, ctx);
             cf.name = f.name; cf.nameSpan = f.nameSpan;
             cf.arrayDims = f.arrayDims; cf.span = f.span;
             n->fields.push_back(std::move(cf));
@@ -385,12 +453,12 @@ using Substitution =
         const auto& src = static_cast<const ExternFnDecl&>(node);
         auto n = std::make_unique<ExternFnDecl>();
         n->convention = src.convention;
-        n->returnType = cloneTypeRef(src.returnType, subst);
+        n->returnType = cloneTypeRef(src.returnType, subst, ctx);
         n->name = src.name; n->nameSpan = src.nameSpan;
         for (const ParamDecl& p : src.params) {
             ParamDecl cp;
             cp.kind = p.kind; cp.span = p.span;
-            cp.type = cloneTypeRef(p.type, subst);
+            cp.type = cloneTypeRef(p.type, subst, ctx);
             cp.name = p.name; cp.nameSpan = p.nameSpan;
             cp.arrayDims = p.arrayDims;
             n->params.push_back(std::move(cp));
@@ -401,7 +469,7 @@ using Substitution =
     case AstKind::Member: {
         const auto& src = static_cast<const Member&>(node);
         auto n = std::make_unique<Member>();
-        n->base = cloneNode(*src.base, subst);
+        n->base = cloneNode(*src.base, subst, ctx);
         n->member = src.member; n->memberSpan = src.memberSpan;
         out = std::move(n);
         break;
@@ -424,7 +492,7 @@ using Substitution =
         const auto& src = static_cast<const TypeAliasDecl&>(node);
         auto n = std::make_unique<TypeAliasDecl>();
         n->name = src.name; n->nameSpan = src.nameSpan;
-        n->target = cloneTypeRef(src.target, subst);
+        n->target = cloneTypeRef(src.target, subst, ctx);
         out = std::move(n);
         break;
     }
@@ -432,7 +500,7 @@ using Substitution =
         const auto& src = static_cast<const DistinctTypeDecl&>(node);
         auto n = std::make_unique<DistinctTypeDecl>();
         n->name = src.name; n->nameSpan = src.nameSpan;
-        n->target = cloneTypeRef(src.target, subst);
+        n->target = cloneTypeRef(src.target, subst, ctx);
         out = std::move(n);
         break;
     }
@@ -485,17 +553,34 @@ private:
     std::unordered_map<std::string, bool> instantiatedAny_;  // usage tracking
     Instances instances_;
     // Newest-created instantiation: the reference that requested it and the
-    // generic that produced it. Read only when the round budget is exhausted
-    // without reaching the fixpoint, which implies a creation happened in the
-    // final round (otherwise the loop breaks earlier with the flag set).
+    // generic that produced it. Read only when the round or resource budget
+    // is exhausted without reaching the fixpoint, which implies a creation
+    // happened in the final round (otherwise the loop breaks earlier with
+    // the flag set).
     source::SourceSpan growthSpan_{};
     std::string growthName_;
+    // Cumulative count of cloned AstNodes across the whole fixpoint: the
+    // expansion resource budget's counter (kMaxClonedNodes). The depth
+    // budget bounds rounds; this bounds total work.
+    std::size_t clonedNodes_{0};
 };
 
 frontend::FunctionDecl* Expander::instantiateFunction(
         const frontend::FunctionDecl& generic,
         const std::vector<frontend::AstTypeRef>& args,
         source::SourceSpan requestSpan) {
+    if (args.size() != generic.genericParams.size()) {
+        // Internal arity guard: the walker validates arity at every use
+        // site before calling; reaching this point means a caller bypassed
+        // that check, and the substitution loop below would index args[i]
+        // out of bounds. Reported the way the module reports internal
+        // problems (E3006 class) at the requesting reference.
+        errorAt(requestSpan, diag::DiagCode::SemanticArgCount,
+                "internal: generic '" + generic.name + "' expects " +
+                    std::to_string(generic.genericParams.size()) +
+                    " type argument(s), got " + std::to_string(args.size()));
+        return nullptr;
+    }
     std::string rendered = generic.name + '<';
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (i != 0) rendered += ',';
@@ -510,7 +595,9 @@ frontend::FunctionDecl* Expander::instantiateFunction(
     for (std::size_t i = 0; i < generic.genericParams.size(); ++i) {
         subst[generic.genericParams[i]] = &args[i];
     }
-    auto clone = cloneNode(generic, subst);
+    CloneContext ctx{diags_};
+    auto clone = cloneNode(generic, subst, ctx);
+    clonedNodes_ += ctx.nodes;  // cumulative expansion resource budget
     auto* fn = static_cast<frontend::FunctionDecl*>(clone.get());
     fn->name = rendered;
     fn->genericParams.clear();
@@ -525,6 +612,16 @@ frontend::StructDecl* Expander::instantiateStruct(
         const frontend::StructDecl& generic,
         const std::vector<frontend::AstTypeRef>& args,
         source::SourceSpan requestSpan) {
+    if (args.size() != generic.genericParams.size()) {
+        // Internal arity guard: same contract as instantiateFunction's —
+        // the substitution loop below indexes args[i] against the
+        // parameters, so a mismatched call must never reach it.
+        errorAt(requestSpan, diag::DiagCode::SemanticArgCount,
+                "internal: generic '" + generic.name + "' expects " +
+                    std::to_string(generic.genericParams.size()) +
+                    " type argument(s), got " + std::to_string(args.size()));
+        return nullptr;
+    }
     std::string rendered = generic.name + '<';
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (i != 0) rendered += ',';
@@ -539,7 +636,9 @@ frontend::StructDecl* Expander::instantiateStruct(
     for (std::size_t i = 0; i < generic.genericParams.size(); ++i) {
         subst[generic.genericParams[i]] = &args[i];
     }
-    auto clone = cloneNode(generic, subst);
+    CloneContext ctx{diags_};
+    auto clone = cloneNode(generic, subst, ctx);
+    clonedNodes_ += ctx.nodes;  // cumulative expansion resource budget
     auto* st = static_cast<frontend::StructDecl*>(clone.get());
     st->name = rendered;
     st->genericParams.clear();
@@ -569,17 +668,31 @@ void Expander::walkTypeRef(frontend::AstTypeRef* ref) {
                 return;
             }
             // Instantiate the arguments' own nested generics first so the
-            // rendered outer name references existing instance names.
+            // rendered outer name references existing instance names. The
+            // parameter list of an fn-ptr whose return carrier is this
+            // generic instance (`Box<i32>(*)(u32) fn;`) is walked too, so
+            // nested generic uses inside it instantiate as well.
             for (auto& arg : ref->typeArgs) walkTypeRef(&arg);
+            for (auto& param : ref->fnParamTypes) walkTypeRef(&param);
             frontend::StructDecl* inst =
                 instantiateStruct(*g->second, ref->typeArgs, ref->span);
+            if (inst == nullptr) return;  // arity guard already reported
             instantiatedAny_[g->second->name] = true;
             // Rewrite into an elaborated composite reference of the rendered
-            // instance name: semantic analysis sees an ordinary struct.
+            // instance name: semantic analysis sees an ordinary struct. The
+            // reference may itself be the RETURN CARRIER of an fn-ptr type:
+            // its fn-ptr flag and (walked) parameter list are preserved,
+            // because resetting the whole ref would flatten the fn-ptr
+            // shape into a plain struct reference.
             const std::string rendered = inst->name;
             const std::uint8_t depth = ref->pointerDepth;
             const bool isConst = ref->isConst;
             const bool isConstPointer = ref->isConstPointer;
+            const bool isFnPtr = ref->isFnPtr;
+            std::vector<frontend::AstTypeRef> fnParamTypes;
+            if (isFnPtr) {
+                fnParamTypes = std::move(ref->fnParamTypes);
+            }
             const source::SourceSpan span = ref->span;
             *ref = frontend::AstTypeRef{};
             ref->span = span;
@@ -589,6 +702,8 @@ void Expander::walkTypeRef(frontend::AstTypeRef* ref) {
             ref->pointerDepth = depth;
             ref->isConst = isConst;
             ref->isConstPointer = isConstPointer;
+            ref->isFnPtr = isFnPtr;
+            ref->fnParamTypes = std::move(fnParamTypes);
             return;
         }
         errorAt(ref->span, diag::DiagCode::SemanticUnknownName,
@@ -637,6 +752,7 @@ void Expander::walkExpr(frontend::AstNode* expr) {
                 }
                 frontend::FunctionDecl* inst = instantiateFunction(
                     *g->second, call->explicitTypeArgs, ident->span);
+                if (inst == nullptr) return;  // arity guard already reported
                 instantiatedAny_[g->second->name] = true;
                 ident->name = inst->name;  // ordinary call from here on
                 call->explicitTypeArgs.clear();
@@ -824,15 +940,26 @@ bool Expander::run(frontend::TranslationUnit& unit) {
     }
 
     // Fixpoint: instantiate until no new declarations appear, bounded by
-    // the documented depth budget. Instances created during a round live in
+    // the documented depth budget AND the cumulative cloned-node budget
+    // (kMaxClonedNodes). Instances created during a round live in
     // instances_.storage and are spliced into the unit only after that
     // round's walk has finished, so no push_back runs under the active
     // `unit.decls` range loop (an append there could reallocate the vector
     // and invalidate the iterators). One round therefore advances the
-    // instantiation nesting by one level; that nesting is what the budget
-    // caps.
+    // instantiation nesting by one level; that nesting is what the depth
+    // budget caps, while the node budget caps the total work (a
+    // self-nesting generic grows exponentially per round and would
+    // otherwise exhaust memory before round 64).
     bool fixpointReached = false;
+    bool resourceExhausted = false;
     for (int round = 0; round < kMaxInstantiationDepth; ++round) {
+        if (clonedNodes_ > kMaxClonedNodes) {
+            // Cumulative resource budget exceeded between rounds: stop
+            // instead of walking another round (the walk would only clone
+            // more). The error below reports the non-convergence.
+            resourceExhausted = true;
+            break;
+        }
         for (const auto& decl : unit.decls) {
             walkDecl(decl.get());
         }
@@ -870,20 +997,25 @@ bool Expander::run(frontend::TranslationUnit& unit) {
         }
     }
     if (!fixpointReached) {
-        // The round budget ran out while instantiations were still
-        // appearing: the newest instance's body was never walked and the
-        // chain would keep growing (e.g. a body that instantiates itself at
-        // an ever-deeper type). Report the §16.9 compile-time resource
-        // limit instead of silently handing semantic analysis an unexpanded
-        // body. E3013 is the nearest existing code (no dedicated
-        // resource-limit code exists): the instantiation never completed.
-        // The span is the deepest requesting reference, whose clone keeps
-        // the original body's provenance (§27.3.6).
+        // The round or resource budget ran out while instantiations were
+        // still appearing: the newest instance's body was never walked and
+        // the chain would keep growing (e.g. a body that instantiates
+        // itself at an ever-deeper type, or a self-nesting generic whose
+        // instances and names double every round). Report the §16.9
+        // compile-time resource limit instead of silently handing semantic
+        // analysis an unexpanded body. E3013 is the nearest existing code
+        // (no dedicated resource-limit code exists): the instantiation
+        // never completed. The span is the deepest requesting reference,
+        // whose clone keeps the original body's provenance (§27.3.6).
+        const std::string limit =
+            resourceExhausted
+                ? "expansion resource budget of " +
+                      std::to_string(kMaxClonedNodes) + " cloned nodes"
+                : "instantiation depth limit of " +
+                      std::to_string(kMaxInstantiationDepth);
         errorAt(growthSpan_, diag::DiagCode::SemanticIncompleteType,
-                "generic instantiation depth limit of " +
-                    std::to_string(kMaxInstantiationDepth) +
-                    " exceeded while expanding '" + growthName_ +
-                    "'; the expansion does not converge");
+                "generic " + limit + " exceeded while expanding '" +
+                    growthName_ + "'; the expansion does not converge");
     }
 
     // Remove the generic declarations; note the uninstantiated ones.

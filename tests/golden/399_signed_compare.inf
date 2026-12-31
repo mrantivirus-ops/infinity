@@ -1,0 +1,14 @@
+// Regression (wave 3): signed relational comparisons must use the operand's
+// signedness. Before the fix the interpreter compared the raw bit patterns
+// unsigned, so -5 < 3 evaluated false.
+i32 main() {
+    i32 a = -5;
+    if (a < 3) {
+        return 1;
+    }
+    u64 b = 5;
+    if (b < 3) {
+        return 2;
+    }
+    return 0;
+}
