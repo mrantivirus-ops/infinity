@@ -13,7 +13,7 @@ Keep AI work consistent with the actual project decisions. This skill is mandato
 
 1. Determine whether the task concerns the INFINITY language/specification, the C++23 compiler implementation governed by IC23-PX, or both.
 2. Treat the supplied source documents as the authority. Do not replace them with generic C++, compiler, or language-design conventions.
-3. For INFINITY, revision 0.4 supplements revisions 0.2 and 0.3. The revision 0.3 compiler architecture supersedes earlier provisional architecture where stated. Sections 49–56 of revision 0.4 are authoritative for their expanded scope. Preserve each feature's `LOCKED`, `PROPOSED`, `OPEN`, or `LATER` label.
+3. For INFINITY, revision 0.5 is the current document; it supersedes the deleted revision 0.4 file without renumbering sections 1-56. Revision 0.4 supplements revisions 0.2 and 0.3; the revision 0.3 compiler architecture supersedes earlier provisional architecture where stated. Sections 49-56 of revision 0.4 are authoritative for their expanded scope. Sections 57-62 of revision 0.5 are PROPOSED additions (verification layer, real-time execution, observability, advanced types, extended targets); the revision 0.5 preamble supersedes the revision 0.4 performance-inspection exclusion for those proposals only. Preserve each feature's `LOCKED`, `PROPOSED`, `OPEN`, or `LATER` label.
 4. For C++ production components, apply IC23-PX Edition 5.2 and its own rule categories. Do not apply IC23 language-memory decisions as if they overruled the C++ engineering standard.
 5. If the documents appear to conflict, identify the exact passages and explain the conflict. Do not invent a reconciliation. Ask for the project owner's decision when it affects correctness, scope, architecture, or release status.
 
@@ -64,4 +64,4 @@ For any substantial task, report:
 
 ## Source basis
 
-INFINITY Design Document v0.4 §§0–1, 6, 11–12, 27.2–27.3, and 49.1–49.3. IC23-PX §§0.2–0.3 and Part IV (§4.3).
+INFINITY Design Document v0.5 §§0–1, 6, 11–12, 27.2–27.3, and 49.1–49.3. IC23-PX §§0.2–0.3 and Part IV (§4.3).

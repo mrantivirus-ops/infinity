@@ -96,4 +96,4 @@ Tests, fuzzing, sanitizers, and static analysis are validation evidence. They ar
 
 ## Source basis
 
-INFINITY Design Document v0.4 §§11–12 and 27.3. IC23-PX §§9.8, 12.3, 16, 20, and 32.
+INFINITY Design Document v0.5 §§11–12 and 27.3. IC23-PX §§9.8, 12.3, 16, 20, and 32.

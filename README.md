@@ -123,7 +123,7 @@ make clean
 
 ## Governing Documents
 
-- `INFINITY_Design_Document_v0.4.md` (language design and compiler architecture)
+- `INFINITY_Design_Document_v0.5.md` (language design and compiler architecture; revision 0.5 adds proposed sections 57-62 on the verification layer, real-time execution, observability, advanced types, and extended targets)
 - `cpp standard.md` (IC23-PX Edition 5.2; the C++23 engineering standard for the compiler implementation)
 - `doc standard.md` (DOC-001; the documentation standard)
 - `skills/` (operating guides for AI contributions; entry point `AGENTS.md`)

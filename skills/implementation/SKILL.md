@@ -58,4 +58,4 @@ Do not claim full compliance or release readiness unless all applicable gates ha
 
 ## Source basis
 
-INFINITY Design Document v0.4 §§0–1, 6, 27, and 49–56. IC23-PX §§0–1, 4, 9, 12, 16–17, 20, and 32.
+INFINITY Design Document v0.5 §§0–1, 6, 27, and 49–56. IC23-PX §§0–1, 4, 9, 12, 16–17, 20, and 32.

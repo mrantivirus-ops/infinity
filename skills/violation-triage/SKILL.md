@@ -80,4 +80,4 @@ Do not call raw pointers, pointer arithmetic, aliases, null pointers, or program
 
 ## Source basis
 
-INFINITY Design Document v0.4 §§0, 1, 6, 27, and 49. IC23-PX §§0.3, 12, 16–17, 20.7, 32, and 35.
+INFINITY Design Document v0.5 §§0, 1, 6, 27, and 49. IC23-PX §§0.3, 12, 16–17, 20.7, 32, and 35.

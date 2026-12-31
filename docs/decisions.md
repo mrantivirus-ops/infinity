@@ -10,7 +10,7 @@ proposals, not ratified rules.
 
 Governing documents, in order of authority for their respective scopes:
 
-1. `INFINITY_Design_Document_v0.4.md` (language design and compiler
+1. `INFINITY_Design_Document_v0.5.md` (language design and compiler
    architecture; revision 0.3 §§27-48 architecture supersedes earlier
    provisional descriptions, supplemented by revision 0.4 §§49-56).
 2. `cpp standard.md` (IC23-PX Edition 5.2; C++23 engineering standard for
@@ -251,7 +251,7 @@ the owner (§46.1-2) and the pipeline still ends at verified pre-RA LIR.
 ## v0.3 wave 3 review wave (all-code standards review)
 
 Wave 3 reviewed every compiler source file against IC23-PX Edition 5.2, the
-INFINITY Design Document v0.4, the skills, and this ledger (ten review agents
+INFINITY Design Document v0.5, the skills, and this ledger (ten review agents
 plus the lead over target/ABI/tests/docs). This section records the fixes
 applied and the decisions they encode.
 
@@ -330,3 +330,17 @@ applied and the decisions they encode.
   front-end depth budget.
 - TypeTable interning O(n) scans (Directive 001) — measured optimization
   deferred pending benchmarks.
+
+### Owner revision 0.5 event (recorded during wave 3 integration)
+
+The project owner uploaded `INFINITY_Design_Document_v0.5.md` and deleted
+the v0.4 file on the remote during wave 3 integration. The revision is
+additive: sections 1-56 are unchanged and sections 57-62 add PROPOSED
+facilities (optional formal-verification layer, real-time profile,
+compiler observability, advanced type extensions, extended targets) plus
+the section 62 OPEN decision list. No locked decision changed; the
+five-stage IR pipeline, manual memory model, AOT-first execution
+choices, and owner-reserved backend algorithms are untouched. The lead
+read the complete revision-0.5 delta at integration; reference updates
+(README, skills, this ledger) are recorded above. The v0.3 milestone
+scope is unaffected; sections 57-62 remain unimplemented proposals.

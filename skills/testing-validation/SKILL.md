@@ -99,4 +99,4 @@ A successful finite test suite is not a substitute for IC23-PX's required unboun
 
 ## Source basis
 
-INFINITY Design Document v0.4 §§12 and 24. IC23-PX §§12.3–12.5, 16, and Part XX.
+INFINITY Design Document v0.5 §§12 and 24. IC23-PX §§12.3–12.5, 16, and Part XX.
