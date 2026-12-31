@@ -4950,4 +4950,164 @@ INFINITY's expanded design direction is:
 
 ---
 
-**End of INFINITY Design Document 0.4**
+**End of INFINITY Design Document 0.4 baseline**
+
+
+## Revision 0.5 — Additive capability expansion
+
+**Status:** PROPOSED. Sections 57–61 are additions, not ratified decisions. They do not replace the locked decisions, five-stage IR pipeline, manual memory model, AOT-first execution choices, or owner-controlled backend algorithms. The numbering below is contiguous; it corresponds to the selected proposals for formal verification, real-time execution, observability, advanced types, and targets. The other suggested subsystems are not adopted.
+
+Where section 49.3 or revision 0.4 scope exclusions conflict with these additions, this revision supersedes them only for the capabilities explicitly described below. In particular, performance inspection is now in scope. No GPU, FPGA, distributed runtime, or new heterogeneous execution model is introduced. Target expansion is a separate, proposed workstream. All example syntax is illustrative, not locked.
+
+## 57. Formal verification and proof system
+
+### 57.1 Objective
+
+**PROPOSED:** Provide an optional verification layer for expressing and proving properties of ordinary INFINITY programs. Verification is not a prerequisite for compilation unless explicitly required by the selected build profile. It must not introduce mandatory ownership, lifetime tracking, bounds checks, or runtime metadata.
+
+### 57.2 Contracts
+
+Support preconditions, postconditions, loop invariants, assertions, and explicit proof obligations. A contract may be checked at compile time, checked at runtime, or assumed by the optimizer only when its mode is explicitly selected. A proved fact and a programmer promise must remain distinct.
+
+```infinity
+// Illustrative only; syntax remains OPEN.
+@verify
+ i32 Increment(i32 x)
+    requires(x < 2147483647)
+    ensures(result == x + 1)
+{
+    return x + 1;
+}
+```
+
+The verifier must use the selected integer and floating-point semantics, including overflow and rounding rules. It must not silently interpret machine arithmetic as unbounded mathematical arithmetic. Unproved obligations are reported as unproved, not as false or proven.
+
+### 57.3 Proof infrastructure
+
+**PROPOSED / LATER:** Generate verification conditions for a documented subset of the language. Provide optional SMT solver integration and a versioned interface for external proof assistants such as Lean. Support proof certificates or independently checked proof terms where available. Solver success alone must not be described as independently checked proof.
+
+The verifier must state its trusted computing base, supported theories, resource limits, and treatment of timeouts. Unknown, timeout, unsupported, and counterexample results must be distinguishable. A build requiring proof must fail when a required obligation remains unresolved.
+
+### 57.4 Memory and concurrency
+
+**PROPOSED / LATER:** Support optional reasoning about raw memory, pointer validity, allocation, aliasing, and synchronization. Separation-logic-style assertions may describe disjoint regions without imposing a mandatory ownership discipline. State the model and assumptions for each proof; external calls, inline assembly, and concurrency require explicit contracts or remain opaque.
+
+### 57.5 Compiler transformation validation
+
+Provide an optional translation-validation interface for selected IR transformations. Validate semantic refinement under the applicable IR contracts, including effects, undefined behavior, and target constraints. Record unsupported transformations as unverified. This does not require replacing the existing optimizer or selecting backend algorithms.
+
+### 57.6 Acceptance criteria
+
+Demonstrate contract checking, a loop invariant, a failed proof with a counterexample where available, and a proof-required build rejecting an unresolved obligation. A normal no-runtime build must not link a solver or proof runtime.
+
+## 58. Deterministic and real-time execution
+
+### 58.1 Profile
+
+**PROPOSED:** Add an opt-in real-time profile layered on existing target and execution profiles. Specify which features are permitted, restricted, or require explicit certification. Ordinary programs retain their existing semantics.
+
+### 58.2 Resource contracts
+
+Allow declarations of stack budgets, allocation policy, bounded loops, blocking behavior, and timing requirements. Distinguish statically proven bounds, target-specific estimates, and measured observations. A timing estimate is not a guaranteed worst-case execution time.
+
+### 58.3 Scheduling and memory
+
+Provide optional fixed-priority and deadline-based scheduling interfaces, explicit task priorities, bounded queues, and caller-provided storage. Scheduling policies and synchronization must be selected explicitly. A static-allocation profile must reject or report disallowed dynamic allocation and unresolved external effects.
+
+### 58.4 Analysis
+
+Support target-specific analysis of worst-case execution time, interrupt latency, stack use, and schedulability where sufficient hardware and workload models exist. State assumptions about caches, interrupts, preemption, and shared resources. Unsupported targets must report unknown rather than claim a bound.
+
+### 58.5 Acceptance criteria
+
+Demonstrate a freestanding task with a declared stack budget and no dynamic allocation, a schedulability report with explicit assumptions, and rejection or diagnosis of an unbounded operation under a strict profile.
+
+## 59. Compiler observability and performance analysis
+
+### 59.1 Inspection
+
+**PROPOSED:** Provide opt-in inspection of all five existing IR stages, source-to-IR provenance, optimization pass reports, machine-code disassembly, layout reports, and register-allocation diagnostics. Inspection must not change program semantics or require a runtime dependency in the produced binary.
+
+### 59.2 Optimization explanations
+
+Report why an optimization was applied or rejected, including relevant aliasing, target, cost-model, and semantic constraints. Distinguish a legality failure from a profitability decision. Suggestions must not claim that an unverified programmer promise is true.
+
+### 59.3 Profiling
+
+Provide optional integration with sampling profilers, hardware performance counters, and target-specific tracing. Support AOT/JIT comparison where hybrid execution is enabled. Report measurement conditions, sampling limitations, and overhead. Instrumentation must be explicitly enabled.
+
+### 59.4 Machine-readable output
+
+Expose versioned structured reports for build systems, IDEs, and regression tests. Include build identity, target profile, source locations, and relevant pass identifiers. Keep report formats separate from language semantics.
+
+### 59.5 Acceptance criteria
+
+Demonstrate a rejected vectorization report, source-to-machine-code mapping, and a reproducible optimization report. Normal builds must not require profiling infrastructure.
+
+## 60. Advanced type-system extensions
+
+### 60.1 Scope
+
+**PROPOSED / LATER:** Extend the existing generic, refinement, and effect facilities rather than replacing them. All additions must preserve representation independence and explicit runtime costs.
+
+### 60.2 Effect polymorphism
+
+Allow generic functions to abstract over the effects of their arguments. Define effect inference, subtyping or inclusion, composition, and interaction with foreign calls. Distinguish verified effects from declared promises. No runtime effect metadata is required unless requested.
+
+### 60.3 Protocol and session types
+
+Provide optional state-indexed types for legal protocol transitions and communication sequences. Define how transitions compose, how aliases affect state, and how raw-pointer or foreign operations invalidate knowledge. These facilities must not impose a global ownership model.
+
+### 60.4 Units of measure
+
+Support compile-time dimensional analysis, unit conversion, and unit algebra. Define representation, conversion factors, numeric overflow, and the treatment of affine units. Units may be erased when their semantics permit it; explicit conversions must preserve numeric semantics.
+
+### 60.5 Algebraic effects
+
+**PROPOSED / LATER:** Investigate composable effect handlers with explicit control-flow and storage contracts. Specify resumptions, handler scope, reentrancy, allocation, and interaction with exceptions and coroutines before adoption. Effect handlers must not silently introduce a scheduler or heap allocation.
+
+### 60.6 Type-level proofs
+
+Integrate bounded proof obligations with existing value-indexed types and section 57. Define normalization, termination limits, equality, and diagnostics. Preserve an escape to ordinary unrefined types without claiming properties that have not been established.
+
+### 60.7 Acceptance criteria
+
+Demonstrate effect-polymorphic composition, rejection of incompatible units, a legal and illegal protocol transition, and a type-level property discharged at compile time. Verify that erased distinctions add no mandatory runtime metadata.
+
+## 61. Extended target ecosystem
+
+### 61.1 Target policy
+
+**PROPOSED:** Expand target coverage through the existing target-profile, ABI, data-layout, and backend interfaces. Do not replace the five-stage pipeline or mandate any particular instruction-selection or register-allocation algorithm.
+
+### 61.2 Candidate targets
+
+Prioritize RISC-V, WebAssembly, and additional embedded ARM profiles, subject to implementation capacity. Each target must specify supported ISA features, ABI, object format, data layout, memory model, startup, linking, and unsupported operations. A target name alone does not imply full feature support.
+
+### 61.3 WebAssembly
+
+Define a WebAssembly execution profile, host imports and exports, linear memory, pointer representation, and feature detection. Document differences from native pointers and platform services. Do not imply that native assembly, interrupts, or arbitrary address spaces are portable to this target.
+
+### 61.4 Embedded targets
+
+Provide target-specific entry and interrupt ABIs, linker integration, memory maps, and freestanding support where applicable. Expose platform support routines explicitly. Test startup and layout on supported hardware or documented emulators.
+
+### 61.5 Conformance
+
+Each target profile must have ABI and layout tests, code-generation tests, interoperability tests where applicable, and a published feature matrix. Unsupported features must be diagnosed rather than silently emulated with undocumented semantics.
+
+### 61.6 Acceptance criteria
+
+Compile and execute representative programs on each claimed target, validate ABI boundaries against independent toolchains where possible, and demonstrate a no-runtime build on a suitable freestanding target.
+
+## 62. Revision 0.5 implementation and decisions
+
+**OPEN:** Contract syntax and proof semantics; trusted solver interfaces; timing models and supported real-time targets; report schemas; effect and protocol semantics; target priorities and conformance criteria.
+
+Implement in dependency order: stabilize core semantics and target contracts; add observability and conformance tests; introduce bounded contract verification; extend type-level reasoning; then implement target-specific real-time analysis. External proof tools and advanced effect handlers remain optional.
+
+No feature in this revision changes the locked manual-memory model or makes a runtime subsystem mandatory. Each proposal requires explicit ratification before it becomes a stable language guarantee.
+
+---
+
+**End of INFINITY Design Document 0.5 (proposed additive revision)**
