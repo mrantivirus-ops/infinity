@@ -7,10 +7,10 @@
 // Include order: token.hpp declares tokenize() with a diag::DiagnosticEngine
 // parameter but does not include the diagnostics header; diagnostics.hpp is
 // included first so that the declaration parses (contract gap recorded in
-// docs/reports/wave1-lexer.md).
+// docs/decisions.md).
 //
 // v0.1 implementation choices not fixed by the contract (all recorded in
-// docs/reports/wave1-lexer.md, never silent):
+// docs/decisions.md, never silent):
 //  - `//` line comments and non-nested `/* */` block comments are skipped
 //    and produce no tokens.
 //  - A backslash outside a string or char literal is LexerInvalidEscape.
@@ -113,6 +113,7 @@ constexpr KeywordEntry kKeywords[] = {
     {"as", TokenKind::KwAs},
     {"struct", TokenKind::KwStruct}, {"union", TokenKind::KwUnion},
     {"enum", TokenKind::KwEnum},     {"extern", TokenKind::KwExtern},
+    {"type", TokenKind::KwType},     {"distinct", TokenKind::KwDistinct},
 };
 
 // Required UTF-8 continuation count for a lead byte; 0 means the byte
@@ -856,6 +857,8 @@ constexpr std::string_view kindName(TokenKind kind) noexcept {
         case TokenKind::KwStruct: return "KwStruct";
         case TokenKind::KwUnion: return "KwUnion";
         case TokenKind::KwEnum: return "KwEnum";
+        case TokenKind::KwType: return "KwType";
+        case TokenKind::KwDistinct: return "KwDistinct";
         case TokenKind::KwIf: return "KwIf";
         case TokenKind::KwElse: return "KwElse";
         case TokenKind::KwWhile: return "KwWhile";

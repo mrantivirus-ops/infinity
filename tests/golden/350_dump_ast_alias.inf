@@ -1,0 +1,7 @@
+// v0.3 dump: the alias declaration is a TypeAliasDecl AST node.
+type UserID = u64;
+
+i32 main() {
+    UserID a = 7;
+    return a as i32;
+}

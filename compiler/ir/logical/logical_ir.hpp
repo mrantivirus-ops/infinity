@@ -28,6 +28,10 @@ enum class LOp : std::uint16_t {
     // lives in the TypeTable; these nodes carry provenance and type identity.
     StructDecl, UnionDecl, EnumDecl,
     ExternFn,     // extern "C" declaration: signature in FuncInfo, no body
+    DistinctDecl, // v0.3 distinct type declaration (§16.8): type field is
+                  // the nominal Distinct TypeId over its representation.
+                  // Type aliases need no node: they are transparent and
+                  // fully resolved by semantic analysis (recorded decision).
     // Statements
     VarDecl, GlobalDecl, Assign, ExprStmt, If, While, For,
     Block, Return, Break, Continue,
@@ -42,11 +46,15 @@ enum class LOp : std::uint16_t {
     Unary,         // Neg/Not/BitNot on values
     Binary,        // arithmetic/bitwise/comparison on values
     LogicalAnd, LogicalOr,  // short-circuit preserved (§3.4)
-    Call,          // resolved call (callee FunctionId)
+    Call,          // resolved call; function field set = direct call,
+                  // Invalid + operands[0] = callee value = indirect call
+                  // through a function-pointer value (v0.3, §16.10)
     CastAs,         // source-level `as` conversion
     Index,          // language-level indexing (lowered later)
     Member,         // v0.2 `base.field` (§4.3); intImm = member index,
                     // operand[0] = struct/union place
+    FnAddr,         // v0.3 address of a named function as a value (§16.10);
+                    // function field set, type = the function-pointer type
 };
 
 enum class LValueCategory : std::uint8_t { Value, WritablePlace, ReadOnlyPlace };
@@ -76,6 +84,8 @@ struct LogicalModule {
 
 // Builds LogicalIR from an analyzed translation unit. Reports IrLoweringError
 // diagnostics for unresolvable input and returns nullptr in that case.
+// v0.3: the input must already be generic-expanded (no generic
+// declarations remain; see compiler/semantic/generics.hpp).
 [[nodiscard]] std::unique_ptr<LogicalModule> buildLogicalIR(
     const frontend::TranslationUnit&, const semantic::AnalysisResult&,
     ir::TypeTable&, const source::SourceManager&, diag::DiagnosticEngine&);

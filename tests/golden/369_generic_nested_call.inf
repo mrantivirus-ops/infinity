@@ -1,0 +1,21 @@
+// v0.3 nested generic call inside a generic instance body (Design §16.9,
+// ledger row "Generic functions": AST-level monomorphization runs to a
+// fixpoint). `Wide<i32>`'s cloned body calls Max<T>, which re-substitutes to
+// Max<i32> and is instantiated by a later expansion round — the nested call
+// must resolve inside the monomorphized instance, not the generic template.
+T Max<T>(T a, T b) {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+i64 Wide<T>(T a, T b) {
+    T m = Max<T>(a, b);
+    return m as i64;
+}
+
+i32 main() {
+    i64 r = Wide<i32>(5, 9);
+    return r as i32;
+}

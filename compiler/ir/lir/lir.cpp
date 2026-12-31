@@ -20,6 +20,18 @@
 // register-allocation algorithm; those are owner-reserved and exposed only
 // as interfaces in compiler/codegen/backend.hpp.
 //
+// v0.3 (Design §16.8/§16.10, PROPOSED; recorded in docs/decisions.md): the
+// delegated subset additionally covers MIR FnAddr (a function's code
+// address as a GPR64 value; the relocation belongs to final encoding),
+// indirect calls (callee Invalid, the target vreg in operands[0], and an
+// ABISignature record built from the fn-ptr type — the same one-record
+// mechanism direct calls use, §33.9/§35.6), and distinct-typed values,
+// whose vreg class/width, frame-object size/alignment, and cast decisions
+// come from the UNWRAPPED representation (§16.8: layout = repr's layout;
+// size/alignment queries delegate to the target layout service, which
+// unwraps). A distinct <-> repr cast is a representation-preserving
+// reinterpretation: equal representation widths lower to Mov.
+//
 // Value mapping (§33.6): every MIR ValueId of a function maps to one
 // VRegId, allocated deterministically in first-encounter order over the
 // block/parameter/instruction walk. Register classes come from the semantic
@@ -115,6 +127,7 @@ std::string_view mnemonic(LOp op) noexcept {
         case LOp::FrameLoad: return "frameload";
         case LOp::FrameStore: return "framestore";
         case LOp::GlobalAddr: return "globaladdr";
+        case LOp::FnAddr: return "fnaddr";
         case LOp::AdrAdd: return "adradd";
         case LOp::CallFrameSetup: return "callframesetup";
         case LOp::Unreachable: return "unreachable";
@@ -382,25 +395,35 @@ private:
 
     // --- type facts (target data-layout service, §34.3) --------------------
 
+    // v0.3 §16.8: a distinct-typed value carries its representation's
+    // machine facts — class, width, bank, and signedness all derive from the
+    // unwrapped repr (layout size/alignment flow through the target layout
+    // service, which unwraps Distinct by delegation).
+    ir::TypeId effectiveType(ir::TypeId type) const {
+        return types_.isDistinct(type) ? types_.unwrapDistinct(type) : type;
+    }
+
     RegClass classFor(ir::TypeId type) const {
-        if (types_.isFloat(type)) {
-            return types_.info(type).prim == ir::PrimKind::F32 ? RegClass::FPR32
-                                                               : RegClass::FPR64;
+        const ir::TypeId effective = effectiveType(type);
+        if (types_.isFloat(effective)) {
+            return types_.info(effective).prim == ir::PrimKind::F32 ? RegClass::FPR32
+                                                                   : RegClass::FPR64;
         }
-        if (types_.isPointer(type)) {
+        if (types_.isPointer(effective)) {
             return RegClass::GPR64;
         }
-        const std::uint32_t size = machine_.sizeOfScalar(types_.info(type).prim);
+        const std::uint32_t size = machine_.sizeOfScalar(types_.info(effective).prim);
         return size >= 8u ? RegClass::GPR64 : RegClass::GPR32;
     }
 
     std::uint32_t widthFor(ir::TypeId type) const {
-        if (types_.isPointer(type)) {
+        const ir::TypeId effective = effectiveType(type);
+        if (types_.isPointer(effective)) {
             return 64u;  // LP64 address model (§34.3)
         }
         // Storage width: bool occupies 8 storage bits; the logical width of
         // 1 is a type-system fact, not a machine-operand width.
-        return machine_.sizeOfScalar(types_.info(type).prim) * 8u;
+        return machine_.sizeOfScalar(types_.info(effective).prim) * 8u;
     }
 
     std::uint32_t sizeOfType(ir::TypeId type) const {
@@ -444,6 +467,7 @@ private:
             case mir::MOpcode::PtrDiff: emitBinary(instr, LOp::Sub); break;
             case mir::MOpcode::PtrToInt: emitCast(instr, ptrFromType(instr)); break;
             case mir::MOpcode::IntToPtr: emitCast(instr, intFromType(instr)); break;
+            case mir::MOpcode::FnAddr: emitFnAddr(instr); break;
             case mir::MOpcode::Alloca: emitAlloca(instr); break;
             case mir::MOpcode::Load: emitLoad(instr); break;
             case mir::MOpcode::Store: emitStore(instr); break;
@@ -494,7 +518,9 @@ private:
     void emitConst(const mir::MInstr& instr) {
         const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
         LInstr& li = emit(LOp::MovImm, instr.span);
-        if (types_.isFloat(instr.type)) {
+        // v0.3 §16.8: the immediate form follows the unwrapped repr — a
+        // distinct-over-f64 constant materializes as a floating immediate.
+        if (types_.isFloat(effectiveType(instr.type))) {
             li.operands.push_back(LOperand{instr.floatImm});
         } else {
             li.operands.push_back(LOperand{instr.intImm});
@@ -702,16 +728,20 @@ private:
         const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
         // Float-typed arithmetic takes the documented float vocabulary form
         // (§33.8: FAdd/FSub/FMul/FDiv); the mechanical mapping is still 1:1.
-        const LOp op = types_.isFloat(instr.type) ? floatOp : intOp;
+        // The bank test runs on the unwrapped repr (§16.8), so a distinct
+        // over f32/f64 arithmetic also takes the float form.
+        const LOp op = types_.isFloat(effectiveType(instr.type)) ? floatOp : intOp;
         finishBinary(op, lhs, rhs, result, classFor(instr.type), instr.span);
     }
 
     void emitDiv(const mir::MInstr& instr) {
-        emitBinary(instr, types_.isSigned(instr.type) ? LOp::DivS : LOp::DivU, LOp::FDiv);
+        emitBinary(instr,
+                   types_.isSigned(effectiveType(instr.type)) ? LOp::DivS : LOp::DivU,
+                   LOp::FDiv);
     }
 
     void emitShr(const mir::MInstr& instr) {
-        emitBinary(instr, types_.isSigned(instr.type) ? LOp::ShrS : LOp::ShrU);
+        emitBinary(instr, types_.isSigned(effectiveType(instr.type)) ? LOp::ShrS : LOp::ShrU);
     }
 
     void emitRem(const mir::MInstr& instr) {
@@ -719,7 +749,7 @@ private:
             fail(instr.span, "remainder needs two operands");
             return;
         }
-        if (types_.isFloat(instr.type)) {
+        if (types_.isFloat(effectiveType(instr.type))) {
             // Semantic analysis rejects float remainder (§32.7 integral-only
             // rule); a float-typed Rem is a stage-legality defect.
             fail(instr.span, "float remainder has no v0.1 machine-op legalization");
@@ -732,7 +762,8 @@ private:
         const ir::VRegId rhs = vregOf(instr.operands[1], instr.span);
         const RegClass resultClass = classFor(instr.type);
         const std::uint32_t width = widthFor(instr.type);
-        const LOp divOp = types_.isSigned(instr.type) ? LOp::DivS : LOp::DivU;
+        const LOp divOp =
+            types_.isSigned(effectiveType(instr.type)) ? LOp::DivS : LOp::DivU;
         const ir::VRegId quotient = newVReg(resultClass, width, instr.span);
         finishBinary(divOp, lhs, rhs, quotient, resultClass, instr.span);
         const ir::VRegId product = newVReg(resultClass, width, instr.span);
@@ -746,7 +777,7 @@ private:
             fail(instr.span, "negation needs an operand");
             return;
         }
-        if (types_.isFloat(instr.type)) {
+        if (types_.isFloat(effectiveType(instr.type))) {
             // The vocabulary has no float negation op; -x legalizes
             // mechanically as 0.0 - x (same algebraic-expansion class as the
             // remainder).
@@ -796,6 +827,12 @@ private:
     // conversions (VoidPtrToObjPtr, Qualification) are same-bank moves,
     // Identity/LiteralAdapt reduce to the width/bank rules, and ExplicitAs
     // is exactly these rules.
+    //
+    // v0.3 §16.8: distinct <-> representation casts are decided on the
+    // UNWRAPPED types, so an equal-representation-width pair lowers to Mov
+    // — the conversion is a representation-preserving reinterpretation, no
+    // bit change. A cast between fn-ptr types with identical signatures is a
+    // pointer-to-pointer pair on this path and also lowers to Mov.
     void emitCast(const mir::MInstr& instr, ir::TypeId from) {
         if (instr.operands.empty()) {
             fail(instr.span, "cast needs an operand");
@@ -805,17 +842,19 @@ private:
         const ir::VRegId source = vregOf(instr.operands[0], instr.span);
         const ir::VRegId result = defineValue(instr.result, to, instr.span);
         const RegClass toClass = classFor(to);
-        const bool fromPointer = types_.isPointer(from);
-        const bool toPointer = types_.isPointer(to);
-        const bool fromFloat = types_.isFloat(from);
-        const bool toFloat = types_.isFloat(to);
+        const ir::TypeId fromRepr = effectiveType(from);
+        const ir::TypeId toRepr = effectiveType(to);
+        const bool fromPointer = types_.isPointer(fromRepr);
+        const bool toPointer = types_.isPointer(toRepr);
+        const bool fromFloat = types_.isFloat(fromRepr);
+        const bool toFloat = types_.isFloat(toRepr);
         if (fromPointer && toPointer) {
             finishSimple(LOp::Mov, source, result, toClass, instr.span);
             return;
         }
         if (fromPointer && !toFloat) {
             // ptr.to_int: LP64 identity or narrowing.
-            if (widthFor(to) == 64u) {
+            if (widthFor(toRepr) == 64u) {
                 finishSimple(LOp::Mov, source, result, toClass, instr.span);
             } else {
                 finishSimple(LOp::Trunc, source, result, toClass, instr.span);
@@ -829,19 +868,19 @@ private:
         if (!fromFloat && toPointer) {
             // int.to_ptr: identity after widening narrow integers to the
             // pointer width.
-            if (widthFor(from) == 64u) {
+            if (widthFor(fromRepr) == 64u) {
                 finishSimple(LOp::Mov, source, result, RegClass::GPR64, instr.span);
                 return;
             }
-            const LOp widen = types_.isSigned(from) ? LOp::Sext : LOp::Zext;
+            const LOp widen = types_.isSigned(fromRepr) ? LOp::Sext : LOp::Zext;
             const ir::VRegId wide = newVReg(RegClass::GPR64, 64u, instr.span);
             finishSimple(widen, source, wide, RegClass::GPR64, instr.span);
             finishSimple(LOp::Mov, wide, result, RegClass::GPR64, instr.span);
             return;
         }
         if (fromFloat && toFloat) {
-            const std::uint32_t fromWidth = widthFor(from);
-            const std::uint32_t toWidth = widthFor(to);
+            const std::uint32_t fromWidth = widthFor(fromRepr);
+            const std::uint32_t toWidth = widthFor(toRepr);
             if (toWidth > fromWidth) {
                 finishSimple(LOp::FpExt, source, result, toClass, instr.span);
             } else if (toWidth < fromWidth) {
@@ -860,12 +899,12 @@ private:
             return;
         }
         // integer -> integer
-        const std::uint32_t fromWidth = widthFor(from);
-        const std::uint32_t toWidth = widthFor(to);
+        const std::uint32_t fromWidth = widthFor(fromRepr);
+        const std::uint32_t toWidth = widthFor(toRepr);
         if (fromWidth == toWidth) {
             finishSimple(LOp::Mov, source, result, toClass, instr.span);
         } else if (fromWidth < toWidth) {
-            finishSimple(types_.isSigned(from) ? LOp::Sext : LOp::Zext, source, result,
+            finishSimple(types_.isSigned(fromRepr) ? LOp::Sext : LOp::Zext, source, result,
                          toClass, instr.span);
         } else {
             finishSimple(LOp::Trunc, source, result, toClass, instr.span);
@@ -897,7 +936,8 @@ private:
             if (vregWidth(offset) < 64u) {
                 const ir::TypeId offsetType = typeOfValue(instr.operands[1]);
                 const bool signedOffset =
-                    ir::valid(offsetType) && types_.isSigned(offsetType);
+                    ir::valid(offsetType) &&
+                    types_.isSigned(effectiveType(offsetType));
                 const ir::VRegId wide = newVReg(RegClass::GPR64, 64u, instr.span);
                 finishSimple(signedOffset ? LOp::Sext : LOp::Zext, offset, wide,
                              RegClass::GPR64, instr.span);
@@ -915,9 +955,35 @@ private:
         li.resultClass = RegClass::GPR64;
     }
 
+    // v0.3 §16.10: MIR FnAddr -> LIR FnAddr. The function's code address is
+    // a GPR64 value (an address: width 64 on the reference profile, §34.3);
+    // the function identity lives in the callee field and the relocation
+    // belongs to final encoding — no operands, span preserved.
+    void emitFnAddr(const mir::MInstr& instr) {
+        if (!ir::valid(instr.callee)) {
+            fail(instr.span, "function address has no callee");
+            return;
+        }
+        if (analysis_.findFunction(instr.callee) == nullptr) {
+            fail(instr.span, "function address callee has no semantic signature record");
+            return;
+        }
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        LInstr& li = emit(LOp::FnAddr, instr.span);
+        li.callee = instr.callee;
+        li.result = result;
+        li.resultClass = RegClass::GPR64;
+    }
+
     // §33.9/§35.6: the call site appends its ABISignature to the function's
     // table and carries the caller-clobber mask.
     void emitCall(const mir::MInstr& instr) {
+        if (!ir::valid(instr.callee)) {
+            // v0.3 §16.10: callee Invalid + operands[0] = target value is the
+            // indirect call form (a call through a function pointer).
+            emitIndirectCall(instr);
+            return;
+        }
         const semantic::FuncInfo* callee = analysis_.findFunction(instr.callee);
         if (callee == nullptr) {
             fail(instr.span, "call callee has no semantic signature record");
@@ -933,6 +999,46 @@ private:
         li.abiSignature = signatureIndex;
         for (const ir::ValueId arg : instr.operands) {
             li.operands.push_back(LOperand{vregOf(arg, instr.span)});
+        }
+        li.operands.push_back(LOperand{RegMaskOperand{clobberMask_}});
+        if (!types_.isVoid(instr.type)) {
+            const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+            li.result = result;
+            li.resultClass = classFor(instr.type);
+        }
+    }
+
+    // v0.3 §16.10/§33.9: the indirect call through a function-pointer value.
+    // The signature record comes from the POINTER TYPE (fnPtrReturn/
+    // fnPtrParams) and is appended to the same signature table direct calls
+    // use (§35.6 one-record mechanism); the call lowers with callee Invalid
+    // and the target vreg in operands[0], followed by the argument vregs.
+    // A distinct target value unwraps to its fn-ptr representation first.
+    void emitIndirectCall(const mir::MInstr& instr) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "indirect call has no target operand");
+            return;
+        }
+        const ir::TypeId targetType = effectiveType(typeOfValue(instr.operands[0]));
+        if (!types_.isFnPtr(targetType)) {
+            fail(instr.span, "indirect call target is not a function-pointer value");
+            return;
+        }
+        const ir::TypeId fnReturn = types_.fnPtrReturn(targetType);
+        const std::vector<ir::TypeId> fnParams = types_.fnPtrParams(targetType);
+        // No source FunctionId exists for a pointer call; the signature's
+        // function field stays Invalid (§35.6: the record is typed by the
+        // fn-ptr signature, not by a named function).
+        out_->abiSignatures.push_back(
+            abi::classify(ir::FunctionId::Invalid, "", fnParams, fnReturn, types_, machine_));
+        const std::uint32_t signatureIndex =
+            static_cast<std::uint32_t>(out_->abiSignatures.size() - 1);
+        LInstr& li = emit(LOp::Call, instr.span);
+        li.callee = ir::FunctionId::Invalid;
+        li.abiSignature = signatureIndex;
+        li.operands.push_back(LOperand{vregOf(instr.operands[0], instr.span)});  // target
+        for (std::size_t i = 1; i < instr.operands.size(); ++i) {
+            li.operands.push_back(LOperand{vregOf(instr.operands[i], instr.span)});
         }
         li.operands.push_back(LOperand{RegMaskOperand{clobberMask_}});
         if (!types_.isVoid(instr.type)) {
@@ -1002,10 +1108,11 @@ private:
     // result register (rax / xmm0 of the reference profile). The pin vreg
     // carries the fixed-register constraint (§33.6) — the representable
     // form of "Mov result-vreg -> physical result register" in the LIR
-    // operand model.
+    // operand model. The result bank follows the unwrapped repr (§16.8): a
+    // distinct-over-f64 return goes to xmm0 with an FPR64 pin.
     void emitReturn(ir::ValueId value, source::SourceSpan span) {
         const ir::VRegId val = vregOf(value, span);
-        const bool floatResult = types_.isFloat(returnType_);
+        const bool floatResult = types_.isFloat(effectiveType(returnType_));
         const ir::RegisterId phys =
             floatResult ? machine_.fpResultRegisterId() : machine_.intResultRegisterId();
         const RegClass resultClass = classFor(returnType_);
@@ -1141,14 +1248,31 @@ void dumpInstr(std::string& out, const LInstr& instr,
     } else {
         out += mnemonic(instr.op);
     }
-    if (instr.op == LOp::Call) {
-        // Direct call: callee, parenthesized argument registers, then the
-        // trailing clobber-mask operand.
+    if (instr.op == LOp::FnAddr) {
+        // v0.3 §16.10: the function identity lives in the callee field; the
+        // address value itself has no operands.
         out += ' ';
         out += calleeText(instr.callee, names);
+        return;
+    }
+    if (instr.op == LOp::Call) {
+        // Direct call: callee, parenthesized argument registers, then the
+        // trailing clobber-mask operand. Indirect call (v0.3 §33.9): callee
+        // is Invalid and operands[0] is the target vreg, rendered after '*'
+        // ahead of the argument list.
+        out += ' ';
+        std::size_t firstArg = 0;
+        if (ir::valid(instr.callee)) {
+            out += calleeText(instr.callee, names);
+        } else if (!instr.operands.empty()) {
+            out += '*';
+            out += operandText(instr.operands[0]);
+            firstArg = 1;
+        }
         out += '(';
         bool first = true;
-        for (const LOperand& operand : instr.operands) {
+        for (std::size_t i = firstArg; i < instr.operands.size(); ++i) {
+            const LOperand& operand = instr.operands[i];
             if (!std::holds_alternative<ir::VRegId>(operand) &&
                 !std::holds_alternative<ir::RegisterId>(operand)) {
                 break;  // arguments are the leading register prefix
@@ -1214,8 +1338,14 @@ std::string ownerOf(const LFunction& fn) {
 
 class PreRAChecker {
 public:
-    PreRAChecker(const LFunction& fn, const target::TargetMachine& machine)
-        : fn_(fn), machine_(machine), owner_(ownerOf(fn)) {
+    // `declaredFunctions` (module scope) is the set of function ids the
+    // LModule lowers; the function-scope entry point passes nullptr and
+    // checks only callee validity (§28.5: report what the input admits).
+    PreRAChecker(const LFunction& fn, const target::TargetMachine& machine,
+                 const ir::TypeTable& types,
+                 const std::unordered_set<std::uint32_t>* declaredFunctions)
+        : fn_(fn), machine_(machine), types_(types),
+          declaredFunctions_(declaredFunctions), owner_(ownerOf(fn)) {
         for (const VRegInfo& vreg : fn.vregs) {
             vregMap_.emplace(raw(vreg.id), &vreg);
         }
@@ -1252,6 +1382,16 @@ private:
     const VRegInfo* vregInfo(ir::VRegId id) const {
         const auto it = vregMap_.find(raw(id));
         return it == vregMap_.end() ? nullptr : it->second;
+    }
+
+    // Register bank implied by a source type: distinct types classify by
+    // their UNWRAPPED representation (§16.8/§35.5) — the same rule the
+    // lowering's classFor applies, so a distinct-typed call value must carry
+    // its representation's register bank and width.
+    RegBank bankOfType(ir::TypeId type) const {
+        const ir::TypeId repr =
+            types_.isDistinct(type) ? types_.unwrapDistinct(type) : type;
+        return types_.isFloat(repr) ? RegBank::FPR : RegBank::GPR;
     }
 
     // §33.14: every virtual register has a valid register class, and the
@@ -1386,11 +1526,36 @@ private:
         // §33.9/§33.14: calls carry complete ABI information via the
         // signature table.
         if (instr.op == LOp::Call) {
+            const abi::ABISignature* signature = nullptr;
             if (instr.abiSignature == LInstr::kNoAbiSignature) {
                 fail(object, "call carries no ABI signature reference", instr.span);
             } else if (static_cast<std::size_t>(instr.abiSignature) >=
                        fn_.abiSignatures.size()) {
                 fail(object, "call ABI signature index is out of range", instr.span);
+            } else {
+                signature = &fn_.abiSignatures[instr.abiSignature];
+            }
+            if (signature != nullptr) {
+                checkCallAgreement(instr, *signature, object);
+            }
+        }
+        // v0.3 §16.10: FnAddr — the callee must resolve to a declared
+        // function and the result is a GPR64 address value (descriptor
+        // existence and the descriptor's result bank/width are checked
+        // generically below).
+        if (instr.op == LOp::FnAddr) {
+            if (!ir::valid(instr.callee)) {
+                fail(object, "fnaddr records no callee function", instr.span);
+            } else if (declaredFunctions_ != nullptr &&
+                       declaredFunctions_->count(raw(instr.callee)) == 0) {
+                fail(object, "fnaddr callee does not resolve to a declared function",
+                     instr.span);
+            }
+            if (ir::valid(instr.result)) {
+                const VRegInfo* info = vregInfo(instr.result);
+                if (info != nullptr && info->regClass != RegClass::GPR64) {
+                    fail(object, "fnaddr result is not a GPR64 value", instr.span);
+                }
             }
         }
         const InstrDesc* desc = machine_.tryInstrDesc(static_cast<std::uint16_t>(instr.op));
@@ -1619,8 +1784,120 @@ private:
         // RegMaskOp / MetadataOp: no further structural checks in v0.1.
     }
 
+    // §33.9/§33.14 call-shape agreement with the ABISignature record:
+    // the indirect form carries its target vreg in operands[0] (callee
+    // Invalid); the argument count, every argument's register class, and the
+    // result vreg's bank agree with the signature's source types — distinct
+    // types by their unwrapped representation, the same classFor rule the
+    // lowering applies (this is the observable check that distinct-typed
+    // call values carry the representation's class).
+    void checkCallAgreement(const LInstr& instr, const abi::ABISignature& signature,
+                            const std::string& object) {
+        std::size_t argBase = 0;
+        if (!ir::valid(instr.callee)) {
+            if (instr.operands.empty()) {
+                fail(object, "indirect call has no target operand", instr.span);
+                return;
+            }
+            const auto* target = std::get_if<ir::VRegId>(&instr.operands[0]);
+            if (target == nullptr) {
+                fail(object, "indirect call target is not a virtual register operand",
+                     instr.span);
+            } else {
+                const VRegInfo* info = vregInfo(*target);
+                if (info == nullptr) {
+                    fail(object, "indirect call target is not registered in the function",
+                         instr.span);
+                } else if (classBank(info->regClass) != RegBank::GPR) {
+                    fail(object, "indirect call target is not a GPR-class value", instr.span);
+                }
+            }
+            argBase = 1;
+        }
+        // Arguments: the leading register operands after the (indirect)
+        // target; the trailing clobber-mask operand is not an argument.
+        std::size_t argCount = 0;
+        while (argBase + argCount < instr.operands.size() &&
+               (std::holds_alternative<ir::VRegId>(instr.operands[argBase + argCount]) ||
+                std::holds_alternative<ir::RegisterId>(instr.operands[argBase + argCount]))) {
+            ++argCount;
+        }
+        if (argCount != signature.params.size()) {
+            fail(object,
+                 "call carries " + std::to_string(argCount) + " arguments but its ABI " +
+                     "signature records " + std::to_string(signature.params.size()),
+                 instr.span);
+            return;
+        }
+        for (std::size_t i = 0; i < argCount; ++i) {
+            const abi::ABIPiece& piece = signature.params[i];
+            // The value's register bank comes from its source type — distinct
+            // types by their UNWRAPPED representation (§16.8/§35.5), which is
+            // the lowering's classFor rule. The location must agree with the
+            // bank (GPReg pieces hold GPR-class values, FPReg pieces
+            // FPR-class values); a stack slot legitimately holds either
+            // bank's value (§35.5 stack fallback), so the operand check is
+            // against the source-type bank, not the location.
+            const RegBank valueBank = bankOfType(piece.sourceType);
+            const bool locationMatchesBank =
+                piece.kind == abi::PieceLocationKind::GPReg
+                    ? valueBank == RegBank::GPR
+                    : piece.kind == abi::PieceLocationKind::FPReg
+                          ? valueBank == RegBank::FPR
+                          : true;
+            if (!locationMatchesBank) {
+                fail(object, "argument " + std::to_string(i + 1) +
+                                 " ABI piece location does not match its source-type bank",
+                     instr.span);
+            }
+            const std::string nth = "argument " + std::to_string(i + 1) + " ";
+            const LOperand& operand = instr.operands[argBase + i];
+            if (const auto* vreg = std::get_if<ir::VRegId>(&operand)) {
+                const VRegInfo* info = vregInfo(*vreg);
+                if (info == nullptr) {
+                    fail(object, nth + "virtual register is not registered in the function",
+                         instr.span);
+                    continue;
+                }
+                if (classBank(info->regClass) != valueBank) {
+                    fail(object,
+                         nth + "register class does not match its ABI source type's bank",
+                         instr.span);
+                }
+            } else if (const auto* phys = std::get_if<ir::RegisterId>(&operand)) {
+                const target::PhysReg* info = machine_.tryRegInfo(*phys);
+                if (info != nullptr && info->bank != valueBank) {
+                    fail(object,
+                         nth + "physical register bank does not match its ABI source type's bank",
+                         instr.span);
+                }
+            }
+        }
+        // Result: a signature with no result must not carry one, and the
+        // result vreg's bank must agree with the result piece's source type
+        // (distinct results by their unwrapped representation).
+        if (signature.hasResult) {
+            if (!ir::valid(instr.result)) {
+                fail(object, "ABI signature records a result but the call defines none",
+                     instr.span);
+                return;
+            }
+            const VRegInfo* info = vregInfo(instr.result);
+            if (info != nullptr &&
+                classBank(info->regClass) != bankOfType(signature.result.sourceType)) {
+                fail(object, "call result register bank does not match its ABI result piece",
+                     instr.span);
+            }
+        } else if (ir::valid(instr.result)) {
+            fail(object, "ABI signature records no result but the call defines one",
+                 instr.span);
+        }
+    }
+
     const LFunction& fn_;
     const target::TargetMachine& machine_;
+    const ir::TypeTable& types_;
+    const std::unordered_set<std::uint32_t>* declaredFunctions_{nullptr};
     std::string owner_;
     std::unordered_map<std::uint32_t, const VRegInfo*> vregMap_;
     std::unordered_set<std::int32_t> frameIndices_;
@@ -1628,7 +1905,8 @@ private:
     std::vector<Finding> findings_;
 };
 
-void collectModuleFindings(const LModule& module, std::vector<Finding>& findings) {
+void collectModuleFindings(const LModule& module, std::vector<Finding>& findings,
+                           std::unordered_set<std::uint32_t>& declaredFunctions) {
     std::unordered_set<std::uint32_t> ids;
     for (const LFunction& fn : module.functions) {
         const std::string owner = ownerOf(fn);
@@ -1641,6 +1919,15 @@ void collectModuleFindings(const LModule& module, std::vector<Finding>& findings
             findings.push_back(
                 Finding{owner, "function", "function id is not unique in the module", fn.span});
         }
+        declaredFunctions.insert(raw(fn.function));
+    }
+    // v0.3: extern identities are declared functions for FnAddr
+    // resolution (§16.10, §21.1); they have no body and never collide with
+    // lowered LFunction ids (semantic assigns unique FunctionIds).
+    for (const ir::FunctionId id : module.externFns) {
+        if (ir::valid(id)) {
+            declaredFunctions.insert(raw(id));
+        }
     }
     if (module.isPostRA) {
         findings.push_back(Finding{"module", "module",
@@ -1651,8 +1938,10 @@ void collectModuleFindings(const LModule& module, std::vector<Finding>& findings
 }
 
 void collectFunctionFindings(const LFunction& fn, const target::TargetMachine& machine,
+                             const ir::TypeTable& types,
+                             const std::unordered_set<std::uint32_t>* declaredFunctions,
                              std::vector<Finding>& findings) {
-    PreRAChecker checker(fn, machine);
+    PreRAChecker checker(fn, machine, types, declaredFunctions);
     checker.run();
     for (Finding& finding : checker.take()) {
         findings.push_back(std::move(finding));
@@ -1692,6 +1981,14 @@ std::unique_ptr<LModule> lowerToLIR(const mir::MModule& module,
     out->globals = module.globals;
     out->stringData = module.stringData;  // v0.2 string-literal data
     out->isPostRA = false;  // v0.1 milestone state (§33.2, §46.1-2)
+    // v0.3: extern declarations become addressable identities in function-
+    // table order (deterministic) so `&extern` (LOp FnAddr) resolves in the
+    // pre-RA verifier (§16.10, §21.1).
+    for (const semantic::FuncInfo& info : analysis.functions) {
+        if (info.isExtern) {
+            out->externFns.push_back(info.id);
+        }
+    }
     bool failed = false;
     for (const mir::MFunction& mf : module.functions) {
         LFunction fn;
@@ -1762,15 +2059,17 @@ std::string dump(const LModule& module, const ir::TypeTable&) {
 
 logical::VerificationResult verifyPreRA(const LModule& module,
                                        const target::TargetMachine& machine,
-                                       const ir::TypeTable&) {
+                                       const ir::TypeTable& types) {
     // Same finding set the VerifierContext verifiers report; the boolean
     // entry point has no diagnostics engine, so findings join into the
-    // reason string (§28.5 model; logical.cpp precedent). The type table is
-    // not consulted by the structural pre-RA checks.
+    // reason string (§28.5 model; logical.cpp precedent). The type table
+    // backs the call-agreement checks (argument/result banks of ABI pieces
+    // and distinct-typed values by their unwrapped representation).
     std::vector<Finding> findings;
-    collectModuleFindings(module, findings);
+    std::unordered_set<std::uint32_t> declaredFunctions;
+    collectModuleFindings(module, findings, declaredFunctions);
     for (const LFunction& fn : module.functions) {
-        collectFunctionFindings(fn, machine, findings);
+        collectFunctionFindings(fn, machine, types, &declaredFunctions, findings);
     }
     if (findings.empty()) {
         return logical::VerificationResult{true, ""};
@@ -1795,23 +2094,27 @@ logical::VerificationResult verifyPostRA(const LModule& module,
 }
 
 void verifyModulePreRA(const LModule& module, const target::TargetMachine& machine,
-                       const ir::TypeTable&, const ir::VerifierContext& ctx) {
-    // The type table is not consulted by the structural pre-RA checks.
+                       const ir::TypeTable& types, const ir::VerifierContext& ctx) {
+    // The type table backs the call-agreement checks; module scope also
+    // supplies the declared-function set for the FnAddr callee check.
     std::vector<Finding> findings;
-    collectModuleFindings(module, findings);
+    std::unordered_set<std::uint32_t> declaredFunctions;
+    collectModuleFindings(module, findings, declaredFunctions);
     reportFindings(findings, ctx);
     for (const LFunction& fn : module.functions) {
         std::vector<Finding> functionFindings;
-        collectFunctionFindings(fn, machine, functionFindings);
+        collectFunctionFindings(fn, machine, types, &declaredFunctions, functionFindings);
         reportFindings(functionFindings, ctx);
     }
 }
 
 void verifyFunctionPreRA(const LFunction& fn, const target::TargetMachine& machine,
-                         const ir::TypeTable&, const ir::VerifierContext& ctx) {
-    // The type table is not consulted by the structural pre-RA checks.
+                         const ir::TypeTable& types, const ir::VerifierContext& ctx) {
+    // Function scope: no module, so no declared-function set — the FnAddr
+    // callee check falls back to callee validity only (§28.5: report what
+    // the input admits).
     std::vector<Finding> findings;
-    collectFunctionFindings(fn, machine, findings);
+    collectFunctionFindings(fn, machine, types, nullptr, findings);
     reportFindings(findings, ctx);
 }
 

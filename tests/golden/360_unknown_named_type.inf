@@ -1,0 +1,6 @@
+// Negative: a named type reference that names no alias, distinct type, or
+// generic instance is an unknown name (v0.3 named-ref resolution order).
+i32 main() {
+    UserID id = 5;
+    return id;
+}

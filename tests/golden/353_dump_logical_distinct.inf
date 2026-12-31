@@ -1,0 +1,9 @@
+// v0.3 dump: the distinct type declaration appears as a DistinctDecl
+// LogicalIR node (§16.8).
+distinct type AccountID = u64;
+
+i32 main() {
+    AccountID a = 41 as u64 as AccountID;
+    u64 raw = a as u64;
+    return raw as i32;
+}

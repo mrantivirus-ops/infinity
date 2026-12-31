@@ -1,0 +1,10 @@
+// Negative: an indirect call must pass exactly the function pointer's
+// parameter count.
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    i32(*)(i32,i32) op = &Add;
+    return op(2);
+}

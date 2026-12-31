@@ -1,0 +1,10 @@
+// v0.3 `&f` on an EXTERN declaration (Design §16.10, ledger row "Function
+// values": `&f` works on a function or extern declaration; the address has
+// the extern's signature). The indirect call reaches the interpreter's
+// emulated extern surface, so the program prints and returns 0.
+extern "C" i32 puts(u8* text);
+
+i32 main() {
+    i32(*)(u8*) p = &puts;
+    return p("fnptr extern");
+}

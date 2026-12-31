@@ -4,7 +4,7 @@
 // types are LOCKED, return-type-first functions §3.3 PROPOSED, C-family
 // control flow §3.4 PROPOSED) and §10.3 (parser: grammar and syntax
 // construction). The implemented subset and its grammar decisions are recorded
-// in docs/decisions.md (binding ledger rows) and docs/reports/wave1-parser.md.
+// in docs/decisions.md (binding ledger rows).
 //
 // The parser consumes the token stream produced against token.hpp (whether by
 // the lexer or by tests constructing Token vectors directly) and reports

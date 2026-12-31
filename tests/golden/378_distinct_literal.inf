@@ -1,0 +1,9 @@
+// Negative: distinct strictness for literals (Design §16.8, ledger row
+// "Distinct types": no implicit conversions in or out, "not even literal
+// adaptation" — an integer literal does not initialize a distinct type).
+distinct type AccountID = u64;
+
+i32 main() {
+    AccountID a = 41;
+    return 0;
+}

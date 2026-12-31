@@ -1,0 +1,14 @@
+// Negative: overload duplicate signature rejection (Design §25 Phase 3,
+// ledger row "Function overloading": overloads need distinct parameter
+// lists; an identical signature is rejected as a duplicate declaration).
+i32 Dup(i32 a) {
+    return 1;
+}
+
+i32 Dup(i32 a) {
+    return 2;
+}
+
+i32 main() {
+    return 0;
+}

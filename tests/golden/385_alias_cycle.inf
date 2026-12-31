@@ -1,0 +1,11 @@
+// Negative: alias cycle (Design §16.8, ledger row "Type aliases": "cycles
+// are rejected as unknown name"). Alias targets resolve eagerly in
+// declaration order, so a forward target — the only shape a cycle can
+// take — names no known type yet.
+type A = B;
+
+type B = A;
+
+i32 main() {
+    return 0;
+}

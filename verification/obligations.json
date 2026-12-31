@@ -253,6 +253,23 @@
         "verification/z3/results.json"
       ],
       "outstanding": "Z3 unsat is candidate evidence only (34.6); Lean reconstruction still required for PROVED"
+    },
+    {
+      "id": "OB-DIST-001",
+      "requirement": "Distinct type layout rule (Design v0.4 16.8)",
+      "component": "compiler/target, compiler/ir/common",
+      "claim": "The layout of a distinct type equals the layout of its representation: for every distinct-over-scalar pair in the pinned reference-profile scalar table (x86_64-sysv-elf), the distinct size equals the representation size and the distinct alignment equals the representation alignment; every scalar is naturally aligned to its size on this profile.",
+      "method": "Z3 VC over the documented rule (QF_LIA, finite ground domain) + golden distinct-layout tests pinning the C++ behavior",
+      "tools": [
+        "z3",
+        "lean4"
+      ],
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/z3/vcs/vc-0008-distinct-layout.smt2",
+        "verification/z3/results.json"
+      ],
+      "outstanding": "Z3 unsat on vc-0008 is candidate evidence only (34.6); Lean kernel-checked reconstruction of the representation-generic rule (distinct over composite and pointer representations) still required for PROVED"
     }
   ]
 }

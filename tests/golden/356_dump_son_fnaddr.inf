@@ -1,0 +1,10 @@
+// v0.3 dump: the function address is a fnaddr Sea-of-Nodes op (§16.10;
+// SoN dump op names render lowercase per the stage's convention).
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    i32(*)(i32,i32) op = &Add;
+    return op(7, 8);
+}

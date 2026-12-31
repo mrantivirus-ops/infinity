@@ -773,3 +773,71 @@ INF_TEST(lexer_string_and_char_literals) {
     INF_CHECK(kindsAre(c6, {TokenKind::KwStruct, TokenKind::KwUnion,
                            TokenKind::KwEnum, TokenKind::KwExtern}));
 }
+
+// v0.3 advanced type system keywords (Design §16.8: `type N = T;` alias and
+// `distinct type N = T;` distinct-type proposals; token.hpp KwType/KwDistinct).
+INF_TEST(lexer_v03_type_and_distinct_keywords) {
+    // Both keywords tokenize as their own kinds.
+    Case c1;
+    c1.lex("type distinct");
+    INF_CHECK(!c1.out.hasErrors);
+    INF_CHECK(kindsAre(c1, {TokenKind::KwType, TokenKind::KwDistinct}));
+    INF_CHECK(c1.t(0).text == "type");
+    INF_CHECK(c1.t(1).text == "distinct");
+
+    // §16.8 declaration forms: transparent alias; `distinct type` is two
+    // separate keyword tokens.
+    Case c2;
+    c2.lex("type UserID = u64;");
+    INF_CHECK(!c2.out.hasErrors);
+    INF_CHECK(kindsAre(c2, {TokenKind::KwType, TokenKind::Identifier,
+                           TokenKind::Assign, TokenKind::KwU64,
+                           TokenKind::Semicolon}));
+
+    Case c3;
+    c3.lex("distinct type AccountID = u64;");
+    INF_CHECK(!c3.out.hasErrors);
+    INF_CHECK(kindsAre(c3, {TokenKind::KwDistinct, TokenKind::KwType,
+                           TokenKind::Identifier, TokenKind::Assign,
+                           TokenKind::KwU64, TokenKind::Semicolon}));
+
+    // Keyword matching is whole-word and case-sensitive: longer,
+    // concatenated, and differently-cased spellings stay identifiers.
+    Case c4;
+    c4.lex("types distincts Type Distinct distincttype");
+    INF_CHECK(!c4.out.hasErrors);
+    INF_CHECK(kindsAre(c4, {TokenKind::Identifier, TokenKind::Identifier,
+                           TokenKind::Identifier, TokenKind::Identifier,
+                           TokenKind::Identifier}));
+    INF_CHECK(c4.t(0).text == "types");
+    INF_CHECK(c4.t(1).text == "distincts");
+    INF_CHECK(c4.t(4).text == "distincttype");
+
+    // Keyword text inside literals is content, never a keyword token.
+    Case c5;
+    c5.lex("\"type distinct\" 't' 'd'");
+    INF_CHECK(!c5.out.hasErrors);
+    INF_CHECK(c5.t(0).is(TokenKind::StrLit));
+    INF_CHECK(c5.t(0).strValue == std::string("type distinct"));
+    INF_CHECK(c5.t(1).is(TokenKind::CharLit));
+    INF_CHECK_EQ(c5.t(1).intValue, 116u);   // 't'
+    INF_CHECK(c5.t(2).is(TokenKind::CharLit));
+    INF_CHECK_EQ(c5.t(2).intValue, 100u);   // 'd'
+    INF_CHECK(kindsAre(c5, {TokenKind::StrLit, TokenKind::CharLit,
+                           TokenKind::CharLit}));
+
+    // `type` as the final word of the file: the identifier scan ends at
+    // end of input and the whole word still keyword-matches.
+    Case c6;
+    c6.lex("type");
+    INF_CHECK(!c6.out.hasErrors);
+    INF_CHECK(kindsAre(c6, {TokenKind::KwType}));
+    INF_CHECK(c6.t(0).text == "type");
+
+    // Deterministic debug rendering for golden dumps.
+    Token token;
+    token.kind = TokenKind::KwType;
+    INF_CHECK(frontend::tokenDebugText(token) == "KwType");
+    token.kind = TokenKind::KwDistinct;
+    INF_CHECK(frontend::tokenDebugText(token) == "KwDistinct");
+}

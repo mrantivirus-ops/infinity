@@ -1,0 +1,12 @@
+// v0.3 dump: MIR functions keep the rendered generic instance name.
+T Maximum<T>(T a, T b) {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+i32 main() {
+    i32 m = Maximum<i32>(3, 9);
+    return m;
+}

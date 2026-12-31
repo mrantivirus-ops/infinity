@@ -1,0 +1,9 @@
+// Negative: a distinct value has its own identity; assigning it to the
+// representation type requires an explicit `as`, not an implicit copy.
+distinct type AccountID = u64;
+
+i32 main() {
+    AccountID a = 41 as AccountID;
+    u64 raw = a;
+    return raw;
+}

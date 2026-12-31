@@ -1,4 +1,4 @@
-# INFINITY compiler build (v0.2 systems-foundation milestone).
+# INFINITY compiler build (v0.3 advanced-type-system milestone).
 # Toolchain: g++ 14.2, GNU Make. C++23 per the locked implementation-language
 # decision (INFINITY Design Document v0.4 §1.2) under IC23-PX §0.
 #
@@ -6,6 +6,8 @@
 #   make                development build (strict diagnostics, -Werror)
 #   make SAN=1           validation build with ASan+UBSan (IC23-PX §12.3)
 #   make test            unit tests + golden/integration + lexer fuzz
+#                        (header check first, then build, then unit tests)
+#   make verify-headers  standalone compile of every compiler/ header
 #   make clean
 #
 # Build-record note (IC23-PX §9.9): release builds require a recorded
@@ -36,7 +38,7 @@ CXXFLAGS := $(BASE) $(OPT) $(WARNINGS) -I.
 
 BIN := bin
 
-.PHONY: all test clean
+.PHONY: all test verify-headers clean
 
 all: $(BIN)/infc $(BIN)/unit_tests
 
@@ -48,7 +50,17 @@ $(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC)
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) $(UNIT_SRC) -o $@ $(LDFLAGS)
 
-test: all
+# Header self-containment check (v0.3 wave requirement; IC23-PX §15.3
+# "headers and modules MUST minimize unnecessary dependencies"): every
+# compiler/ header must compile standalone under the strict warning set —
+# a header that only compiles inside a translation unit that happens to
+# include its dependencies first is a latent build defect. Runs FIRST in
+# `make test`, before the build and the unit tests (fail-closed, IC23-PX
+# §16.4), and is independently runnable.
+verify-headers:
+	python3 tests/check_headers.py
+
+test: verify-headers all
 	$(BIN)/unit_tests
 	python3 tests/run_tests.py ./$(BIN)/infc
 	python3 tests/fuzz_lexer.py ./$(BIN)/infc

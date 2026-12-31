@@ -1,6 +1,6 @@
 {
   "harness": "verification/z3/run_vcs.py",
-  "run_date": "2026-12-22",
+  "run_date": "2026-12-31",
   "z3_version": "Z3 version 5.5.0 - 64 bit",
   "records": [
     {
@@ -159,6 +159,29 @@
       ],
       "timeout_seconds": 60,
       "assumptions": "the stride is a positive integer (element allocation size),",
+      "expected_result_class": "unsat",
+      "actual_result": "unsat",
+      "evidence_class": "candidate",
+      "registry_status_after_run": "IN_PROGRESS (unsat candidate; awaiting Lean/HOL4 reconstruction)"
+    },
+    {
+      "obligation": "OB-DIST-001",
+      "file": "verification/z3/vcs/vc-0008-distinct-layout.smt2",
+      "query_sha256": "de1b9d9ff8583f8d790cb73c8ef1d3c21a1858ab8c42e7fd69ddcbc13f21849b",
+      "description": "Distinct type layout rule (Design v0.4 \u00a716.8, recorded v0.3 decision) - the layout of a distinct type equals the layout of its representation: for every distinct-over-scalar pair in the pinned reference-profile scalar table (x86_64-sysv-elf, LP64 System V), distinct.size == repr.size and distinct.align == repr.align, where every scalar is naturally aligned to its size on this profile.",
+      "source": "compiler/ir/common/type_table.hpp (TypeKind::Distinct, TypeRecord.repr, unwrapDistinct; layout = repr layout) and compiler/target/target_model.cpp (sizeOfScalar/alignOfScalar pinned scalar table; layoutOfType unwraps Distinct to its representation)",
+      "logic": "QF_LIA",
+      "solver": {
+        "path": "/home/z/.venv/bin/z3",
+        "version": "Z3 version 5.5.0 - 64 bit",
+        "binary_sha256": "da6ff4e0768c4deb4fff02b9feb77d7f0a300fcef85dccb96dff896330e874fa"
+      },
+      "options": [
+        "-smt2",
+        "-T:60"
+      ],
+      "timeout_seconds": 60,
+      "assumptions": "the PrimKind domain is exactly the 14 constructors enumerated below with the pinned reference-profile sizes in bytes (alignment = size for every scalar on this profile; Void carries the degenerate zero layout and is included for table completeness); the property verified is the layout-equality of the pinned assignment, not the C++ control flow (golden distinct-layout tests pin the implemented behavior); the representation-generic argument (distinct over composite and pointer representations) is Lean work, still outstanding.",
       "expected_result_class": "unsat",
       "actual_result": "unsat",
       "evidence_class": "candidate",

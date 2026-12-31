@@ -1,0 +1,16 @@
+// v0.3 transparent type alias (Design §16.8): UserID is just another name
+// for u64 — no new identity; declarations and arithmetic through the alias
+// use u64's type identity directly.
+type UserID = u64;
+
+UserID uid;
+
+i32 main() {
+    UserID a = 7;
+    UserID b = 5;
+    uid = a * b + 1;
+    if (uid == 36) {
+        return 6;
+    }
+    return 1;
+}

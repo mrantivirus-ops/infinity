@@ -1,10 +1,10 @@
 // Driver-internal command-line parsing. Not part of the tracked contract
 // driver.hpp; it exists so the CLI surface is unit-testable without linking
-// the whole pipeline (see docs/reports/wave1-driver.md).
+// the whole pipeline (see docs/decisions.md).
 // Contract basis: INFINITY Design Document v0.4 §10.3 (driver subsystem),
 // §27.3.2 (verification default: every stage verified), §24.1 (stable
 // machine-readable diagnostics). Exit-code conventions are defined by this
-// driver and recorded in docs/reports/wave1-driver.md.
+// driver and recorded in docs/decisions.md.
 #pragma once
 
 #include <string>

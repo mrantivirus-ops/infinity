@@ -1,0 +1,19 @@
+// v0.3 function pointers (Design §16.10): `&Add` produces a fn-ptr value
+// of type i32(*)(i32,i32); calling it directly `op(...)`, through an
+// explicit dereference `(*op)(...)`, and passing it to a higher-order
+// function are all indirect calls.
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 Apply(i32(*)(i32,i32) op, i32 x, i32 y) {
+    return op(x, y);
+}
+
+i32 main() {
+    i32(*)(i32,i32) op = &Add;
+    i32 r1 = op(2, 3);
+    i32 r2 = (*op)(4, 5);
+    i32 r3 = Apply(op, 10, 20);
+    return r1 + r2 + r3 - 40;
+}

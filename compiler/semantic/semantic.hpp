@@ -56,6 +56,10 @@ struct FuncInfo {
     // v0.2: `extern "C"` declaration (Design §21.1). Externs have a
     // signature but no body and no parameter symbols.
     bool isExtern{false};
+    // v0.3: monomorphized instance of a generic function (Design §16.9).
+    // Instances carry the rendered instance name ("Maximum<i32>") for
+    // diagnostics and dumps; `decl` is the instantiated clone.
+    bool isInstantiation{false};
 };
 
 struct VarInfo {
@@ -105,11 +109,25 @@ struct AnalysisResult {
     std::unordered_map<std::string, EnumConstInfo> enumConstants;
     // String-literal data as synthesized const global symbols: order of
     // first use, deterministic. Bytes are the decoded literal content
-    // WITHOUT the terminating NUL (the u8[count+1] type adds it).
+    // WITHOUT the terminating NUL (the u8[len+1] type adds it).
     std::vector<std::pair<ir::SymbolId, std::string>> stringData;
     // StrLit node -> its synthesized const-global symbol (the expression
     // is a decay of that global, conversions carry ArrayToPointer).
     std::unordered_map<const frontend::AstNode*, ir::SymbolId> stringSymbols;
+
+    // ---- v0.3 advanced type system (additive; docs/decisions.md) ----
+    // Transparent type aliases by ordinary name (Design §16.8): name ->
+    // the aliased TypeId (no new identity).
+    std::unordered_map<std::string, ir::TypeId> typeAliases;
+    // Distinct types by ordinary name (Design §16.8): name -> the nominal
+    // Distinct TypeId declared over its representation.
+    std::unordered_map<std::string, ir::TypeId> distinctTypes;
+    // Ident expression used as a FUNCTION VALUE (`&f`, an overload-set
+    // reference, or a fn-ptr call target): node -> referenced function.
+    // Address-of on such a node produces a function-pointer value typed
+    // with the function's signature; a bare Ident of function type in call
+    // position resolves to the sole overload candidate.
+    std::unordered_map<const frontend::AstNode*, ir::FunctionId> functionValues;
 
     [[nodiscard]] const FuncInfo* findFunction(ir::FunctionId) const;
     [[nodiscard]] const FuncInfo* findBuiltin(const std::string&) const;

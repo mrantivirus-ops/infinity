@@ -1,0 +1,13 @@
+// Negative: type-argument count mismatch on a generic call (Design §16.9,
+// ledger row "Generic functions": explicit type arguments are required and
+// must match the declared parameter count exactly).
+T Max<T>(T a, T b) {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+i32 main() {
+    return Max<i32,u64>(3, 9);
+}

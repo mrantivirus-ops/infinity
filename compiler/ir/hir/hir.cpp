@@ -10,8 +10,8 @@
 // slots (Alloca/Load/Store) and loop-carried SSA sets are empty in v0.1.
 // IC23-PX Edition 5.2 §8/§12/§15 apply (see file header of hir.hpp).
 //
-// Representation conventions implemented here (tracked contract hir.hpp
-// leaves them implicit; recorded in docs/reports/wave1-hir.md):
+// Representation conventions implemented here (the tracked hir.hpp
+// contract leaves them implicit):
 //   * RegionId values are 1-based: HFunction::regions[i].id == i+1, and
 //     region index 0 is the function body region. RegionId 0 is invalid.
 //   * HOpcode::Param instructions appear only as the leading operations of
@@ -25,8 +25,8 @@
 //     Malloc/Realloc builtins (Allocates) and Free (Frees); everything else
 //     is Pure.
 //
-// LogicalIR node-shape assumptions (encoding not fixed by logical_ir.hpp;
-// see docs/reports/wave1-hir.md for the open items):
+// LogicalIR node-shape assumptions (the encoding is not fixed by the
+// logical_ir.hpp contract; stated here for that reason):
 //   * Module operands are top-level Function/GlobalDecl nodes. Function
 //     operands are Param nodes followed by one body Block node; a Function
 //     without a Block operand is a declaration and is skipped.
@@ -44,10 +44,28 @@
 //     frontend::BinaryOp (the only integer field the tracked contract
 //     offers). Conv/CastAs carry convKind. Call: function field is the
 //     callee, operands are the arguments.
+//
+// v0.3 additions (Design §16.8/§16.10, PROPOSED; recorded decisions):
+//   * LOp::DistinctDecl (like StructDecl/UnionDecl/EnumDecl/ExternFn and
+//     every other declaration node) has no HIR counterpart: HModule holds
+//     only functions and globals, so the node is dropped here and the
+//     function/global correspondence is unaffected (distinct decls are
+//     neither). The distinct TypeId itself keeps flowing through results,
+//     storeType, params, and returns — HIR never unwraps it (layout is
+//     §30.9 a downstream concern; no byte sizes exist here).
+//   * LOp::FnAddr lowers to HOpcode::FnAddr (callee = the FunctionId,
+//     result type = the fn-ptr type, effect Pure: code identity, no
+//     memory access).
+//   * Indirect LOp::Call (function == Invalid, operands[0] = callee value)
+//     lowers to a HIR Call with callee Invalid and the target value as
+//     operands[0], arguments after it; the signature is taken from the
+//     fn-ptr type of operands[0]; the effect summary is Calls, the same
+//     conservative rule as a direct call (§30.7).
 #include "compiler/ir/hir/hir.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -254,6 +272,7 @@ private:
     ir::ValueId lowerShortCircuit(std::size_t rIdx, const LNode& n, bool isAnd);
     ir::ValueId emitBinary(std::size_t rIdx, const LNode& n);
     ir::ValueId emitCall(std::size_t rIdx, const LNode& n);
+    ir::ValueId emitIndirectCall(std::size_t rIdx, const LNode& n);
     ir::ValueId placeAddress(std::size_t rIdx, const LNode& place,
                              ir::TypeId& elemType);
 
@@ -869,6 +888,10 @@ ir::ValueId FunctionLowering::placeAddress(std::size_t rIdx, const LNode& place,
 }
 
 ir::ValueId FunctionLowering::emitCall(std::size_t rIdx, const LNode& n) {
+    if (!ir::valid(n.function)) {
+        // v0.3 indirect call (§16.10; logical_ir.hpp Call contract).
+        return emitIndirectCall(rIdx, n);
+    }
     const semantic::FuncInfo* info = findFuncInfo(analysis_, n.function);
     if (info == nullptr) {
         fail(n.span, "call callee has no semantic function record");
@@ -921,6 +944,79 @@ ir::ValueId FunctionLowering::emitCall(std::size_t rIdx, const LNode& n) {
         return op.result;
     }
     // A void call produces no value; yield the sentinel only internally.
+    return ir::ValueId::Invalid;
+}
+
+ir::ValueId FunctionLowering::emitIndirectCall(std::size_t rIdx, const LNode& n) {
+    // v0.3 indirect call (§16.10): operands[0] is the callee fn-ptr value,
+    // operands[1..] the arguments. The callee value lowers FIRST
+    // (§29.6 evaluation order), then the arguments left-to-right. The
+    // signature, argument types, and result type are taken from the fn-ptr
+    // type of the callee value (the semantic layer's conversions were
+    // materialized as LogicalIR Conv nodes upstream, so after lowering the
+    // argument types match the signature exactly — no conversion
+    // re-derivation happens here).
+    if (n.operands.empty()) {
+        fail(n.span, "indirect call has no callee operand");
+        return ir::ValueId::Invalid;
+    }
+    const LNode* calleeNode = getNode(module_, n.operands[0]);
+    if (calleeNode == nullptr) {
+        fail(n.span, "indirect call callee references an invalid node");
+        return ir::ValueId::Invalid;
+    }
+    const ir::ValueId callee = lowerExpr(rIdx, *calleeNode);
+    if (failed_) {
+        return ir::ValueId::Invalid;
+    }
+    const ir::TypeId calleeType = typeOf(callee);
+    if (!ir::valid(calleeType) || !types_.isFnPtr(calleeType)) {
+        fail(n.span, "indirect call callee is not a function-pointer value");
+        return ir::ValueId::Invalid;
+    }
+    const std::vector<ir::TypeId> params = types_.fnPtrParams(calleeType);
+    const ir::TypeId ret = types_.fnPtrReturn(calleeType);
+    if (n.operands.size() != params.size() + 1) {
+        fail(n.span, "indirect call argument count does not match the function-pointer signature");
+        return ir::ValueId::Invalid;
+    }
+    std::vector<ir::ValueId> args;
+    args.reserve(params.size());
+    for (std::size_t i = 1; i < n.operands.size(); ++i) {
+        const LNode* argNode = getNode(module_, n.operands[i]);
+        if (argNode == nullptr) {
+            fail(n.span, "indirect call argument references an invalid node");
+            return ir::ValueId::Invalid;
+        }
+        const ir::ValueId a = lowerExpr(rIdx, *argNode);
+        if (failed_) {
+            return ir::ValueId::Invalid;
+        }
+        args.push_back(a);
+    }
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (typeOf(args[i]) != params[i]) {
+            fail(n.span, "indirect call argument type does not match the function-pointer parameter type");
+            return ir::ValueId::Invalid;
+        }
+    }
+    HInstr op;
+    op.opcode = HOpcode::Call;
+    op.operands.push_back(callee);
+    op.operands.insert(op.operands.end(), args.begin(), args.end());
+    op.callee = ir::FunctionId::Invalid;
+    op.effect = Effect::Calls;  // same conservative summary as a direct call (§30.7)
+    op.span = n.span;
+    if (!types_.isVoid(ret)) {
+        op.result = newValue();
+        op.type = ret;
+    }
+    emit(rIdx, op);
+    if (ir::valid(op.result)) {
+        defineValue(op.result, op.type);
+        return op.result;
+    }
+    // A void indirect call produces no value; sentinel only internally.
     return ir::ValueId::Invalid;
 }
 
@@ -1277,6 +1373,31 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
             return lowerShortCircuit(rIdx, expr, false);
         case LOp::Call:
             return emitCall(rIdx, expr);
+        case LOp::FnAddr: {
+            // v0.3 (§16.10): the address of a named function as a value —
+            // Pure address computation (code identity, no memory access,
+            // hir.hpp contract); callee is the FunctionId; the result type
+            // is the fn-ptr type carried by the LogicalIR node.
+            if (!ir::valid(expr.function) || findFuncInfo(analysis_, expr.function) == nullptr) {
+                fail(expr.span, "function address has no semantic function record");
+                return ir::ValueId::Invalid;
+            }
+            if (!ir::valid(expr.type) || !types_.isFnPtr(expr.type)) {
+                fail(expr.span, "function address has a non-function-pointer type");
+                return ir::ValueId::Invalid;
+            }
+            const ir::ValueId v = newValue();
+            HInstr op;
+            op.opcode = HOpcode::FnAddr;
+            op.result = v;
+            op.callee = expr.function;
+            op.type = expr.type;
+            op.effect = Effect::Pure;
+            op.span = expr.span;
+            emit(rIdx, op);
+            defineValue(v, expr.type);
+            return v;
+        }
         case LOp::Index: {
             const LNode* baseNode = getNode(module_, childAt(expr, 0));
             const LNode* indexNode = getNode(module_, childAt(expr, 1));
@@ -1356,6 +1477,10 @@ ir::ValueId FunctionLowering::lowerExpr(std::size_t rIdx, const LNode& expr) {
         return nullptr;
     }
     // First pass: globals (symbol -> type), duplicated symbols rejected.
+    // v0.3: DistinctDecl (like StructDecl/UnionDecl/EnumDecl/ExternFn) is
+    // not matched here — HModule has no declaration nodes; distinct types
+    // are not functions or globals, so the correspondence sets below are
+    // unaffected (see the file comment).
     std::unordered_map<ir::SymbolId, ir::TypeId> globalTypes;
     for (const ir::NodeId id : root->operands) {
         const LNode* node = getNode(m, id);
@@ -1478,6 +1603,7 @@ std::string_view hMnemonic(HOpcode op) noexcept {
         case HOpcode::PtrDiff: return "ptrdiff";
         case HOpcode::MemberAddr: return "memberaddr";
         case HOpcode::Call: return "call";
+        case HOpcode::FnAddr: return "fnaddr";
         case HOpcode::If: return "hir.if";
         case HOpcode::Loop: return "hir.loop";
     }
@@ -1646,11 +1772,25 @@ void dumpOp(std::string& out, const HInstr& op, const HModule& module,
             line = hasResult ? valueName(op.result) + " = " : "";
             line += (hasResult && scalar ? types.toString(op.type) + ".call "
                                          : "call ");
-            line += functionName(module, op.callee) + "(" +
-                   renderValues(op.operands) + ")";
+            if (ir::valid(op.callee)) {
+                line += functionName(module, op.callee);
+            } else {
+                // v0.3 indirect call (§16.10): no callee id; the target
+                // value is operands[0] and renders inside the argument
+                // list ("call @<indirect>(%callee, args...)").
+                line += "@<indirect>";
+            }
+            line += "(" + renderValues(op.operands) + ")";
             if (hasResult && !scalar) {
                 line += " : " + types.toString(op.type);
             }
+            break;
+        }
+        case HOpcode::FnAddr: {
+            // v0.3 (§16.10): "fnaddr @f : fnptr-type" — pure code identity.
+            line = valueName(op.result) + " = fnaddr " +
+                   functionName(module, op.callee) + " : " +
+                   types.toString(op.type);
             break;
         }
         case HOpcode::If: {
@@ -2295,8 +2435,64 @@ private:
                 }
                 case HOpcode::Call: {
                     if (!ir::valid(op.callee)) {
-                        add(owner, object,
-                            "call has no resolved callee FunctionId", op.span);
+                        // v0.3 indirect call (§16.10; hir.hpp Call contract):
+                        // operands[0] is the callee fn-ptr value; the count
+                        // and types come from its fn-ptr signature (the
+                        // semantic layer's conversions were materialized
+                        // as Cast ops upstream, so argument types match the
+                        // signature exactly; no conversion re-derivation).
+                        if (op.operands.empty()) {
+                            add(owner, object,
+                                "indirect call must carry its callee value as operand #1",
+                                op.span);
+                            break;
+                        }
+                        const ir::TypeId* callee = use(0, "indirect call target");
+                        if (callee == nullptr) {
+                            break;
+                        }
+                        if (!types_.isFnPtr(*callee)) {
+                            add(owner, object,
+                                "indirect call target is not a function-pointer value",
+                                op.span);
+                            break;
+                        }
+                        const std::vector<ir::TypeId> params =
+                            types_.fnPtrParams(*callee);
+                        if (op.operands.size() != params.size() + 1) {
+                            add(owner, object,
+                                "indirect call argument count does not match the function-pointer signature",
+                                op.span);
+                            break;
+                        }
+                        for (std::size_t i = 0; i < params.size(); ++i) {
+                            const ir::TypeId* arg =
+                                use(i + 1, "indirect call argument");
+                            if (arg != nullptr && *arg != params[i]) {
+                                add(owner, object,
+                                    "indirect call argument #" +
+                                        std::to_string(i + 1) +
+                                        " type does not match the function-pointer parameter type",
+                                    op.span);
+                            }
+                        }
+                        const ir::TypeId ret = types_.fnPtrReturn(*callee);
+                        if (ir::valid(op.result)) {
+                            if (types_.isVoid(ret) || op.type != ret) {
+                                add(owner, object,
+                                    "indirect call result type does not match the function-pointer return type",
+                                    op.span);
+                            }
+                        } else if (!types_.isVoid(ret)) {
+                            add(owner, object,
+                                "non-void indirect call has no result value",
+                                op.span);
+                        }
+                        if (op.effect == Effect::Pure) {
+                            add(owner, object,
+                                "Call is marked Pure (must summarize its call effect)",
+                                op.span);
+                        }
                         break;
                     }
                     const semantic::FuncInfo* info = functionInfo(op.callee);
@@ -2334,6 +2530,39 @@ private:
                     if (op.effect == Effect::Pure) {
                         add(owner, object,
                             "Call is marked Pure (must summarize its call effect)",
+                            op.span);
+                    }
+                    break;
+                }
+                case HOpcode::FnAddr: {
+                    // v0.3 (§16.10): callee resolves in the analysis, the
+                    // result type is a fn-ptr type, and the effect summary
+                    // is Pure (code identity, no memory access). The
+                    // callee id is the whole value: no operands.
+                    if (!ir::valid(op.callee)) {
+                        add(owner, object,
+                            "FnAddr has no valid callee FunctionId", op.span);
+                        break;
+                    }
+                    if (functionInfo(op.callee) == nullptr) {
+                        add(owner, object,
+                            "FnAddr callee does not resolve in the analysis (stale FunctionId)",
+                            op.span);
+                        break;
+                    }
+                    if (!ir::valid(op.type) || !types_.isFnPtr(op.type)) {
+                        add(owner, object,
+                            "FnAddr result type is not a function-pointer type",
+                            op.span);
+                    }
+                    if (op.effect != Effect::Pure) {
+                        add(owner, object,
+                            "FnAddr must carry the Pure effect summary",
+                            op.span);
+                    }
+                    if (!op.operands.empty()) {
+                        add(owner, object,
+                            "FnAddr must not have operands (callee field is the value)",
                             op.span);
                     }
                     break;
@@ -2610,6 +2839,78 @@ logical::VerificationResult verifyPassTransition(
                                    " of the input has no global in the output");
             }
         }
+    }
+
+    // v0.3 pass-transition (§28.5): the lowering is 1:1 for every FnAddr it
+    // lowers — each LogicalIR FnAddr in a lowered position becomes exactly
+    // one HIR FnAddr of the same callee, and each indirect Call exactly one
+    // HIR indirect Call — so the counts must survive: per callee id for
+    // FnAddr, in total for indirect calls. FnAddr nodes that sit inside
+    // global initializers are excluded from the count: HModule represents
+    // a global as (symbol, type) only and drops every initializer — a
+    // pre-existing v0.1 contract gap (§27.6: information discarded without
+    // a receiving representation) that is reported for the owner and NOT
+    // silently blessed here; counting those nodes would demand a lowering
+    // that does not exist. std::map keeps the finding order deterministic
+    // (ascending callee id); the verifier is a cold-path validation
+    // activity, so the ordered-map cost is acceptable (same trade-off as
+    // the LogicalIR checker). DistinctDecl has no HIR counterpart (HModule
+    // has no declaration nodes; see the file comment) and is intentionally
+    // absent from this check.
+    std::map<std::uint32_t, std::size_t> outputFnAddrs;
+    std::size_t outputIndirectCalls = 0;
+    for (const HFunction& fn : output.functions) {
+        for (const HRegion& region : fn.regions) {
+            for (const HInstr& op : region.ops) {
+                if (op.opcode == HOpcode::FnAddr && ir::valid(op.callee)) {
+                    ++outputFnAddrs[raw(op.callee)];
+                }
+                if (op.opcode == HOpcode::Call && !ir::valid(op.callee)) {
+                    ++outputIndirectCalls;
+                }
+            }
+        }
+    }
+    // Node ids carried as GlobalDecl operands are exactly the dropped
+    // initializer nodes of the input.
+    std::unordered_set<std::uint32_t> droppedInitializers;
+    for (const LNode& node : input.nodes) {
+        if (node.op == LOp::GlobalDecl) {
+            for (const ir::NodeId id : node.operands) {
+                droppedInitializers.insert(static_cast<std::uint32_t>(id));
+            }
+        }
+    }
+    std::map<std::uint32_t, std::size_t> inputFnAddrs;
+    std::size_t inputIndirectCalls = 0;
+    for (std::size_t i = 0; i < input.nodes.size(); ++i) {
+        const LNode& node = input.nodes[i];
+        const std::uint32_t nodeId = static_cast<std::uint32_t>(i + 1);
+        if (node.op == LOp::FnAddr && ir::valid(node.function) &&
+            droppedInitializers.count(nodeId) == 0) {
+            ++inputFnAddrs[raw(node.function)];
+        }
+        if (node.op == LOp::Call && !ir::valid(node.function)) {
+            ++inputIndirectCalls;
+        }
+    }
+    for (const auto& [callee, count] : inputFnAddrs) {
+        const auto outIt = outputFnAddrs.find(callee);
+        const std::size_t outCount =
+            outIt == outputFnAddrs.end() ? std::size_t{0} : outIt->second;
+        if (outCount != count) {
+            findings.push_back(
+                "module: function address " + std::to_string(callee) +
+                " appears " + std::to_string(count) +
+                " time(s) in the input and " + std::to_string(outCount) +
+                " time(s) in the output (the lowering is 1:1)");
+        }
+    }
+    if (inputIndirectCalls != outputIndirectCalls) {
+        findings.push_back("module: input has " +
+                           std::to_string(inputIndirectCalls) +
+                           " indirect calls, the output has " +
+                           std::to_string(outputIndirectCalls));
     }
 
     if (findings.empty()) {

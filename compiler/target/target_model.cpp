@@ -1,6 +1,7 @@
 // Target description and machine model, x86_64-sysv-elf reference profile.
 // Contract basis: INFINITY Design Document v0.4 §33.7 (physical register
-// model), §34 (whole chapter), §35.14 (profile facts). All data below is
+// model), §34 (whole chapter), §35.14 (profile facts), §16.8/§16.10 (v0.3
+// distinct-type layout delegation and the FnAddr opcode). All data below is
 // descriptive target data for the selected profile; nothing is inferred from
 // the build host (§27.3.3, §34.2). Instruction descriptors are declarative
 // data (§33.8/§34.5); they never choose instructions for a MIR operation.
@@ -43,7 +44,7 @@ std::vector<PhysReg> buildRegisters() {
         view.bank = RegBank::GPR;
         view.widthBits = 32;
         view.root = ir::RegisterId{i + 1};  // 64-bit root of the same storage
-        view.isReserved = (i == 5 || i == 6);  // ebp/esp views with rbp/rsp
+        view.isReserved = (i == 6 || i == 7);  // ebp/esp views of reserved rbp/rsp
         regs.push_back(view);
     }
     for (std::uint32_t i = 0; i < 16; ++i) {
@@ -290,6 +291,23 @@ std::vector<InstrDesc> buildInstrDescs() {
         add(LOp::GlobalAddr, d);
     }
     {
+        // fnaddr (v0.3 §16.10): function code address -> GPR64. The function
+        // identity lives in LInstr::callee, so the descriptor carries no
+        // explicit operand slots; RelocOp-capable semantics are recorded here
+        // (mirroring globaladdr's SymbolOrReloc form): final encoding
+        // materializes the value through a relocation to the function's code
+        // label. isCall/isBranch/isTerminator/mayLoad/mayStore are all false
+        // — materializing an address has no control-flow or memory effect.
+        InstrDesc d;
+        d.mnemonic = "fnaddr";
+        d.resultBank = RegBank::GPR;
+        d.resultWidthBits = 64;
+        d.hasResult = true;
+        d.isPseudo = true;  // code-label relocation at final encoding
+        d.expansion = ExpansionStage::FinalEncoding;
+        add(LOp::FnAddr, d);
+    }
+    {
         InstrDesc d;  // adradd: GPR64 address + byte offset
         d.mnemonic = "adradd";
         d.resultBank = RegBank::GPR;
@@ -347,14 +365,11 @@ std::vector<InstrDesc> buildInstrDescs() {
             add(c.op, d);
         }
     }
+    // Sorted by opcode so descs[opcode] is the descriptor (tryInstrDesc's
+    // index lookup); checkConsistency enforces the density (§33.8: one
+    // descriptor per target opcode) that makes that lookup sound.
     std::sort(descs.begin(), descs.end(),
               [](const InstrDesc& a, const InstrDesc& b) { return a.opcode < b.opcode; });
-    for (std::size_t i = 0; i < descs.size(); ++i) {
-        if (descs[i].opcode != static_cast<std::uint16_t>(i)) {
-            // Descriptor table must be dense over LOp values 0..N-1.
-            break;
-        }
-    }
     return descs;
 }
 
@@ -514,6 +529,25 @@ TypeLayout layoutOfTypeImpl(const TargetMachine& machine, ir::TypeId type,
             layout.fields.push_back(FieldLayout{0, elem.sizeBytes, record.elem});
             return layout;
         }
+        case ir::TypeKind::Distinct: {
+            // v0.3 §16.8: a distinct type's layout is exactly its
+            // representation's layout — identical size, ABI/preferred
+            // alignment, and stride. Delegation is by unwrapping first, so
+            // fields appear exactly when the representation is a composite
+            // (a scalar repr contributes its single field precisely as a
+            // direct query of that scalar does).
+            return layoutOfTypeImpl(machine, types.unwrapDistinct(type), types,
+                                    depth + 1);
+        }
+        case ir::TypeKind::Function:
+            // v0.3 §16.10: a function type is not an object type — it exists
+            // only as the pointee of a function-pointer value, which the
+            // Pointer branch above sizes as a plain 8-byte code address
+            // without inspecting the pointee record (kind checks only). A
+            // direct query therefore has no object representation: zero
+            // layout (value-typed use of a function type is rejected
+            // upstream).
+            break;
     }
     return layout;
 }
@@ -745,10 +779,20 @@ bool TargetMachine::checkConsistency(std::string* why) const {
     const std::vector<ir::RegisterId> saved = calleeSavedRegisterIds();
     for (const ir::RegisterId reg : saved) {
         const PhysReg* info = tryRegInfo(reg);
-        if (info == nullptr || info->bank != RegBank::GPR || info->widthBits != 64) {
+        if (info == nullptr) {
+            return fail("callee-saved register does not resolve in the register table");
+        }
+        if (info->bank != RegBank::GPR || info->widthBits != 64) {
             return fail("callee-saved register '" + info->name + "' is not a 64-bit GPR");
         }
-        if (info->isReserved) {
+        if (info->isReserved && info->name == "rbp") {
+            // The frame pointer register (rbp on the reference profile,
+            // §35.14 callee-saved list per the SysV psABI) is BOTH
+            // callee-saved and reserved: it is reserved as the frame
+            // pointer (§33.11/§37.3) and the psABI still classifies it as
+            // callee-saved. That one overlap is profile fact, not an
+            // inconsistency. Wave-1 finding, fixed here.
+        } else if (info->isReserved) {
             return fail("callee-saved register '" + info->name + "' is reserved");
         }
         if (std::find(gp.begin(), gp.end(), reg) != gp.end() ||

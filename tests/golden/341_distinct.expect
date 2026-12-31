@@ -1,0 +1,7 @@
+{
+  "flags": [
+    "--interpret"
+  ],
+  "exit": 7,
+  "stdout": "distinct ok"
+}

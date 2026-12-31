@@ -1,0 +1,15 @@
+// Negative: `&f` on an overloaded name (Design §16.10, ledger row
+// "Function values": "overload sets with one candidate only"): taking the
+// address of a name with two candidates is ambiguous, not guessed.
+i32 F(i32 a) {
+    return 1;
+}
+
+i32 F(i64 a) {
+    return 2;
+}
+
+i32 main() {
+    i32(*)(i32) p = &F;
+    return 0;
+}

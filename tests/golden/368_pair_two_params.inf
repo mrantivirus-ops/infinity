@@ -1,0 +1,21 @@
+// v0.3 generic struct with TWO type parameters (Design §16.9, ledger row
+// "Generic structs"): `Pair<i32,u64>` instantiates one concrete composite
+// with first: i32 and second: u64; each field keeps its own argument's
+// arithmetic and literal-adaptation rules.
+struct Pair<A, B> {
+    A first;
+    B second;
+};
+
+i32 main() {
+    Pair<i32,u64> p;
+    p.first = 7;
+    p.second = 8;
+    u64 s = p.second + p.second;
+    if (p.first == 7) {
+        if (s == 16) {
+            return 3;
+        }
+    }
+    return 1;
+}

@@ -1,0 +1,24 @@
+// v0.3 alias to a generic instance (Design §16.8 + §16.9, ledger rows
+// "Type aliases" and "Generic structs"): the alias target `Box<i32>` is
+// instantiated by the generics pass and rewritten to the elaborated
+// composite reference, so `IntBox` is a transparent name for struct
+// Box<i32> — member access is the ordinary path.
+struct Box<T> {
+    T* data;
+};
+
+type IntBox = Box<i32>;
+
+i32 main() {
+    IntBox b;
+    i32* p = Malloc(4) as i32*;
+    b.data = p;
+    *p = 21;
+    i32* q = b.data;
+    i32 v = *q + 1;
+    Free(p as void*);
+    if (v == 22) {
+        return 5;
+    }
+    return 1;
+}

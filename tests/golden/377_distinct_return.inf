@@ -1,0 +1,13 @@
+// Negative: distinct strictness at a RETURN boundary (Design §16.8, ledger
+// row "Distinct types": no implicit conversions IN — the representation
+// does not flow back into the distinct identity without an explicit `as`).
+distinct type AccountID = u64;
+
+AccountID Make() {
+    u64 raw = 41;
+    return raw;
+}
+
+i32 main() {
+    return 0;
+}

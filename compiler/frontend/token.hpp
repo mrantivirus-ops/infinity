@@ -29,6 +29,9 @@ enum class TokenKind : std::uint8_t {
     KwU8, KwU16, KwU32, KwU64, KwF32, KwF64, KwSize, KwUintptr,
     // Composite type keywords (v0.2 systems foundation, Design §4.3)
     KwStruct, KwUnion, KwEnum,
+    // v0.3 advanced type system keywords (Design §16.8 proposals: type
+    // aliases `type N = T;` and distinct types `distinct type N = T;`)
+    KwType, KwDistinct,
     // Other keywords
     KwIf, KwElse, KwWhile, KwFor, KwReturn, KwBreak, KwContinue,
     KwConst, KwAuto, KwAs, KwExtern,

@@ -25,6 +25,15 @@
 //   * Alloca is a pure data computation producing the slot address; the
 //     Load/Store on that address carry the Mem-domain tokens (§31.7: the
 //     address computation is not a memory effect).
+//   * v0.3 (§16.10): FnAddr is a pure data computation of code identity,
+//     scheduled exactly like GlobalAddr — callee set, fn-ptr result type,
+//     no control edge and no effect-token edges. An indirect call leaves
+//     callee Invalid, passes the target value as data[0] ahead of the
+//     arguments, and follows the direct form's §31.8 conservative
+//     consume+advance of Mem/Allocation/External.
+//   * v0.3 (§16.8): distinct-typed values flow with their own TypeId;
+//     storage-size queries unwrap to the representation (layout = the
+//     representation's layout; identity does not unwrap).
 //   * Cycles exist only through LoopStart/Phi/EffectPhi merge inputs, which
 //     may reference later- or self-created nodes (loop backedges); every
 //     other edge references an earlier-created node.
@@ -114,6 +123,12 @@ struct ScalarLayout {
 };
 
 ScalarLayout scalarLayoutOf(const ir::TypeTable& types, ir::TypeId type) {
+    // v0.3 §16.8: a distinct type's layout is its representation's layout
+    // (storage size unwraps; type identity does not — the frozen v0.3
+    // shared-semantics decision in the wave-1 briefing).
+    if (types.isDistinct(type)) {
+        return scalarLayoutOf(types, types.unwrapDistinct(type));
+    }
     if (types.isPointer(type)) {
         return ScalarLayout{8, 8};
     }
@@ -181,6 +196,7 @@ std::string_view opName(SOp op) noexcept {
         case SOp::Cast: return "cast";
         case SOp::PtrOffset: return "ptroffset";
         case SOp::MemberAddr: return "memberaddr";
+        case SOp::FnAddr: return "fnaddr";
         case SOp::PtrDiff: return "ptrdiff";
         case SOp::Phi: return "phi";
         case SOp::Load: return "load";
@@ -618,6 +634,26 @@ void GraphLowering::lowerOp(const HInstr& op) {
             node(id).intImm = op.intImm;
             return;
         }
+        case HOpcode::FnAddr: {
+            // v0.3 §16.10: address of a named function as a value. Exactly
+            // the GlobalAddr treatment (son.hpp contract): pure data
+            // computation — no control edge, no effect-token edges; callee
+            // set; result type is the function-pointer type of the callee's
+            // signature (structural interning, so this equals HIR's type).
+            const semantic::FuncInfo* info = findFuncInfo(analysis_, op.callee);
+            if (!ir::valid(op.callee) || info == nullptr) {
+                fail(op.span, "fnaddr callee has no semantic function record");
+                return;
+            }
+            const ir::NodeId id = addNode(SOp::FnAddr, op.span);
+            SNode& address = node(id);
+            address.callee = op.callee;
+            const ir::TypeId signature =
+                types_.functionType(info->returnType, info->paramTypes);
+            address.type = types_.pointerTo(signature, false);
+            bind(op.result, id);
+            return;
+        }
         case HOpcode::Call: {
             lowerCall(op);
             return;
@@ -712,7 +748,44 @@ void GraphLowering::lowerStore(const HInstr& op) {
 }
 
 void GraphLowering::lowerCall(const HInstr& op) {
-    if (!ir::valid(op.callee) || findFuncInfo(analysis_, op.callee) == nullptr) {
+    if (!ir::valid(op.callee)) {
+        // Indirect call through a function-pointer value (v0.3, §16.10):
+        // operands[0] is the target value, the rest are the arguments. The
+        // effect treatment is exactly the direct form's §31.8 unknown-effect
+        // rule: conservatively consume+advance Mem, Allocation, External
+        // (the recorded v0.1 conservative set; docs/decisions.md row).
+        if (op.operands.empty()) {
+            fail(op.span, "indirect call has no target operand");
+            return;
+        }
+        const ir::NodeId target = mapValue(op.operands[0], op.span);
+        if (failed_) {
+            return;
+        }
+        std::vector<ir::NodeId> inputs{target};
+        inputs.reserve(op.operands.size());
+        for (std::size_t i = 1; i < op.operands.size(); ++i) {
+            const ir::NodeId mapped = mapValue(op.operands[i], op.span);
+            if (failed_) {
+                return;
+            }
+            inputs.push_back(mapped);
+        }
+        const ir::NodeId id = addNode(SOp::Call, op.span);
+        SNode& call = node(id);
+        call.control = control_;
+        call.data = std::move(inputs);
+        call.type = ir::valid(op.result) ? op.type : ir::TypeId::Invalid;
+        for (const EffectDomain domain : kInUseDomains) {
+            const std::size_t k = ix(domain);
+            call.effectIn[k] = tokens_.token[k];
+            call.effectOut[k] = id;
+            tokens_.token[k] = id;
+        }
+        bind(op.result, id);
+        return;
+    }
+    if (findFuncInfo(analysis_, op.callee) == nullptr) {
         fail(op.span, "call callee has no semantic function record");
         return;
     }
@@ -1123,6 +1196,11 @@ void dumpNode(std::string& out, const SNode& node, const ir::TypeTable& types) {
             if (ir::valid(node.callee)) {
                 out += " fn=";
                 out += std::to_string(raw(node.callee));
+            } else {
+                // v0.3 indirect form (§16.10): the target rides data[0];
+                // the marker mirrors the HIR dump's "@<indirect>" callee
+                // slot, in this file's raw-id field style.
+                out += " fn=<indirect>";
             }
             break;
         }
@@ -1130,6 +1208,15 @@ void dumpNode(std::string& out, const SNode& node, const ir::TypeTable& types) {
             if (ir::valid(node.symbol)) {
                 out += " sym=";
                 out += std::to_string(raw(node.symbol));
+            }
+            break;
+        }
+        case SOp::FnAddr: {
+            // v0.3: the callee id rides the same `fn=` field the direct
+            // Call form uses for a FunctionId.
+            if (ir::valid(node.callee)) {
+                out += " fn=";
+                out += std::to_string(raw(node.callee));
             }
             break;
         }
@@ -1531,6 +1618,34 @@ void Checker::checkOp(const SNode& node, const semantic::FuncInfo* info) {
             }
             break;
         }
+        case SOp::FnAddr: {
+            // v0.3 §16.10: pure code-identity computation (same class as
+            // GlobalAddr). The callee must resolve and the result must be
+            // the function-pointer type of the callee's signature.
+            requirePure(node);
+            if (!ir::valid(node.callee)) {
+                nfail(node, "FnAddr has no callee");
+                break;
+            }
+            const semantic::FuncInfo* callee =
+                findFuncInfo(analysis_, node.callee);
+            if (callee == nullptr) {
+                nfail(node, "FnAddr callee does not resolve in the semantic "
+                             "analysis");
+                break;
+            }
+            if (!types_.isFnPtr(node.type)) {
+                nfail(node, "FnAddr result type is not a function-pointer "
+                             "type");
+                break;
+            }
+            if (types_.fnPtrReturn(node.type) != callee->returnType ||
+                types_.fnPtrParams(node.type) != callee->paramTypes) {
+                nfail(node, "FnAddr signature does not match the callee "
+                             "signature");
+            }
+            break;
+        }
         case SOp::Add:
         case SOp::Sub:
         case SOp::Mul:
@@ -1811,7 +1926,43 @@ void Checker::checkOp(const SNode& node, const semantic::FuncInfo* info) {
                 }
             }
             if (!ir::valid(node.callee)) {
-                nfail(node, "Call has no callee");
+                // Indirect call (v0.3, §16.10): data[0] is the target
+                // function-pointer value; effect-token rules are identical
+                // to the direct form (checked above).
+                if (node.data.empty()) {
+                    nfail(node, "indirect Call has no target operand");
+                    break;
+                }
+                const ir::TypeId target = typeOfNode(node.data[0]);
+                if (!ir::valid(target) || !types_.isFnPtr(target)) {
+                    nfail(node, "indirect Call target is not a "
+                                 "function-pointer value");
+                    break;
+                }
+                const std::vector<ir::TypeId> params =
+                    types_.fnPtrParams(target);
+                if (node.data.size() != params.size() + 1) {
+                    nfail(node, "indirect Call argument count does not "
+                                 "match the target signature");
+                    break;
+                }
+                for (std::size_t j = 1; j < node.data.size(); ++j) {
+                    if (typeOfNode(node.data[j]) != params[j - 1]) {
+                        nfail(node, "indirect Call argument #" +
+                                        std::to_string(j) +
+                                        " type does not match the target "
+                                        "signature");
+                    }
+                }
+                const ir::TypeId result = types_.fnPtrReturn(target);
+                if (types_.isVoid(result)) {
+                    if (ir::valid(node.type)) {
+                        nfail(node, "void indirect Call carries a result type");
+                    }
+                } else if (node.type != result) {
+                    nfail(node, "indirect Call result type does not match "
+                                 "the target return type");
+                }
                 break;
             }
             const semantic::FuncInfo* callee =
@@ -2076,6 +2227,40 @@ logical::VerificationResult verifyPassTransition(const hir::HModule& input,
                 std::to_string(fn.params.size()) +
                 " parameters, output graph has " +
                 std::to_string(paramNodes) + " Param nodes");
+        }
+        // v0.3 pass-transition: HIR FnAddr ops survive as SoN FnAddr nodes
+        // (same callee multiset) and indirect calls stay indirect (callee
+        // still Invalid; the target rides data[0]).
+        std::map<ir::FunctionId, std::size_t> fnAddrIn;
+        std::size_t indirectIn = 0;
+        for (const hir::HRegion& region : fn.regions) {
+            for (const hir::HInstr& op : region.ops) {
+                if (op.opcode == hir::HOpcode::FnAddr) {
+                    ++fnAddrIn[op.callee];
+                } else if (op.opcode == hir::HOpcode::Call &&
+                           !ir::valid(op.callee)) {
+                    ++indirectIn;
+                }
+            }
+        }
+        std::map<ir::FunctionId, std::size_t> fnAddrOut;
+        std::size_t indirectOut = 0;
+        for (const SNode& node : graph->nodes) {
+            if (node.op == SOp::FnAddr) {
+                ++fnAddrOut[node.callee];
+            } else if (node.op == SOp::Call && !ir::valid(node.callee)) {
+                ++indirectOut;
+            }
+        }
+        if (fnAddrIn != fnAddrOut) {
+            findings.push_back(
+                "func @" + fn.name + ": FnAddr nodes differ between the input "
+                "and the output");
+        }
+        if (indirectIn != indirectOut) {
+            findings.push_back(
+                "func @" + fn.name + ": indirect Call nodes differ between "
+                "the input and the output");
         }
         for (const SNode& node : graph->nodes) {
             if (node.op != SOp::Return) {

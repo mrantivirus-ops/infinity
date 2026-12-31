@@ -29,9 +29,15 @@ enum class PrimKind : std::uint8_t {
 // v0.2 composite kinds (Design §4.3, systems-foundation milestone): nominal
 // struct/union/enum plus structural arrays (§4.4). Semantics per §4.7:
 // composites are nominal; arrays are structural.
+// v0.3 additions (Design §16.8/§16.10, PROPOSED, recorded in
+// docs/decisions.md): Distinct is a nominal identity over a representation
+// type; Function is the structural function type (return + parameters). A
+// function-pointer value type is a Pointer whose pointee is a Function
+// record; the pointee cannot be dereferenced as an object.
 enum class TypeKind : std::uint8_t {
     Prim, Pointer,
     Struct, Union, Enum, Array,
+    Distinct, Function,
 };
 
 struct TypeRecord {
@@ -48,6 +54,14 @@ struct TypeRecord {
     std::vector<std::string> memberNames;   // field names, parallel to members
     TypeId elem{TypeId::Invalid};           // Array element type
     std::uint64_t count{0};                 // Array element count
+
+    // v0.3 (additive; docs/decisions.md). Distinct: `repr` is the underlying
+    // representation type (layout = repr's layout; nominal identity).
+    // Function: `fnReturn`/`fnParams` describe the function type; a pointer
+    // to this record is the function-pointer value type.
+    TypeId repr{TypeId::Invalid};            // Distinct representation
+    TypeId fnReturn{TypeId::Invalid};         // Function return type
+    std::vector<TypeId> fnParams;             // Function parameter types
 
     bool operator==(const TypeRecord&) const noexcept = default;
 };
@@ -74,10 +88,19 @@ public:
                          std::vector<std::string> memberNames);
     [[nodiscard]] TypeId array(TypeId elem, std::uint64_t count);
 
+    // v0.3 (additive; Design §16.8/§16.10). Distinct types are NOMINAL:
+    // declareDistinct creates one new record per declared name over the
+    // representation type. Function types are STRUCTURAL: identical
+    // (return, params) signatures intern to the same TypeId.
+    [[nodiscard]] TypeId declareDistinct(const std::string& name, TypeId repr);
+    [[nodiscard]] TypeId functionType(TypeId fnReturn, const std::vector<TypeId>& params);
+
     // Deterministic rendering using locked postfix pointer notation:
     // "u8", "i32", "const u8*", "u8**" (Design §1.2/§4.4). Composites render
     // as "struct N", "union N", "enum N", and "T[count]" (recorded v0.2
-    // rendering decision).
+    // rendering decision). v0.3: distinct types render as "distinct N";
+    // a function type renders "fn ret(params)"; a pointer to a function
+    // type renders in the recorded v0.3 source spelling "ret(*)(p1,p2)".
     [[nodiscard]] std::string toString(TypeId) const;
 
     // Classification helpers. Member functions: classification requires the
@@ -96,6 +119,20 @@ public:
     [[nodiscard]] bool isEnum(TypeId) const;
     [[nodiscard]] bool isArray(TypeId) const;
     [[nodiscard]] bool isComposite(TypeId) const;  // struct/union/enum/array
+    // v0.3: distinct type (nominal wrapper), function type (the pointee of
+    // a function pointer), and function-pointer value type (Pointer whose
+    // pointee kind is Function).
+    [[nodiscard]] bool isDistinct(TypeId) const;
+    [[nodiscard]] bool isFunctionType(TypeId) const;
+    [[nodiscard]] bool isFnPtr(TypeId) const;
+    // Distinct over distinct is not constructed by v0.3 (the representation
+    // is unwrapped once at declaration); this returns the outermost
+    // non-Distinct type id.
+    [[nodiscard]] TypeId unwrapDistinct(TypeId) const;
+    // Function-pointer signature access; both return Invalid/empty for a
+    // non-function-pointer type.
+    [[nodiscard]] TypeId fnPtrReturn(TypeId) const;
+    [[nodiscard]] std::vector<TypeId> fnPtrParams(TypeId) const;
 
     // Index of a named field within a struct/union record, or -1 when the
     // record is not such a composite or has no field of that name.

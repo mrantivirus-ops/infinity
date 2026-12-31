@@ -4,14 +4,25 @@
 // C-family control flow, PROPOSED — implemented as proposals per §0.1),
 // §10.3, §24.1. Subset and grammar decisions: docs/decisions.md (binding).
 // Operator precedence follows the C-family foundation (§3.1: "operator
-// precedence are familiar"), standard levels for the subset's operators;
-// `expr as type` binds between prefix unary and multiplicative operators.
-// Precedence details and every OPEN grammar point are recorded in
-// docs/reports/wave1-parser.md.
+// precedence are familiar"), standard levels for the subset's operators
+// (the level constants below); `expr as type` binds between prefix unary and
+// multiplicative operators. Grammar decisions are recorded in
+// docs/decisions.md.
 //
 // Recovery: statement errors synchronize to the next `;`/`}`; declaration
 // errors synchronize to the next declaration start. All failures are reported
 // through the diagnostic engine (parser codes E2001-E2006); no exceptions.
+//
+// v0.3 additions (Design §16.8-§16.10 proposals, all recorded): `type N = T;`
+// and `distinct type N = T;` declarations, bare NAMED type references
+// (aliases, distinct types, generic instances) with `<...>` type arguments,
+// function-pointer types `ret(*)(params)`, generic function/struct
+// declarations `Name<T,...>`, and call-site explicit instantiation
+// `Name<T,...>(args)`. A `>>` token closes two nested angle levels (split).
+// `Name<...>` in expression position is resolved by token-index save/restore
+// speculation with diagnostics suppressed for the whole speculative subtree
+// (the engine exposes no state-restore API); a failed speculation restores
+// the index exactly and the `<` parses as a comparison operator.
 #include "compiler/frontend/parser.hpp"
 
 #include <cstdint>
@@ -44,13 +55,17 @@ bool isPrimKeyword(TokenKind kind) noexcept {
     }
 }
 
-// Starts a declaration's type spec: `const T`, `auto`, a primitive, or an
-// elaborated composite reference (`struct N`, `union N`, `enum N`; v0.2 —
-// bare-name type references are deferred with `type` aliases).
+// Starts a declaration's type spec: `const T`, `auto`, a primitive, an
+// elaborated composite reference (`struct N`, `union N`, `enum N`; v0.2),
+// or — v0.3 — a bare Identifier naming an alias, distinct type, or generic
+// instance (Design §16.8/§16.9; bare composite tags remain rejected).
+// Statement position is the one ambiguous consumer (`UserID id;` vs
+// `x = 1;`); parseStatement resolves it with lookahead, not this predicate.
 bool isTypeStart(TokenKind kind) noexcept {
     return isPrimKeyword(kind) || kind == TokenKind::KwConst ||
            kind == TokenKind::KwAuto || kind == TokenKind::KwStruct ||
-           kind == TokenKind::KwUnion || kind == TokenKind::KwEnum;
+           kind == TokenKind::KwUnion || kind == TokenKind::KwEnum ||
+           kind == TokenKind::Identifier;
 }
 
 bool isCompositeKeyword(TokenKind kind) noexcept {
@@ -284,6 +299,37 @@ public:
                 }
                 continue;
             }
+            // v0.3 (Design §16.8): `type N = T;` and `distinct type N = T;`
+            // are top-level declarations only; `distinct` must be followed
+            // by `type` (everything else is E2001).
+            if (peek().is(TokenKind::KwType) || peek().is(TokenKind::KwDistinct)) {
+                const bool isDistinct = peek().is(TokenKind::KwDistinct);
+                const std::uint32_t declStart = peek().span.offset;
+                if (isDistinct) {
+                    advance();  // 'distinct'
+                    if (!peek().is(TokenKind::KwType)) {
+                        reportError(diag::DiagCode::ParserUnexpectedToken,
+                                    "expected 'type' after 'distinct', found " +
+                                        describeToken(peek()));
+                        skipToDeclarationStart();
+                        if (position_ == before && !peek().is(TokenKind::Eof)) {
+                            advance();  // progress guarantee
+                        }
+                        continue;
+                    }
+                }
+                std::unique_ptr<AstNode> namedTypeDecl =
+                    parseNamedTypeDecl(isDistinct, declStart);
+                if (namedTypeDecl) {
+                    unit->decls.push_back(std::move(namedTypeDecl));
+                } else {
+                    skipToDeclarationStart();
+                }
+                if (position_ == before && !peek().is(TokenKind::Eof)) {
+                    advance();  // progress guarantee
+                }
+                continue;
+            }
             if (isCompositeKeyword(peek().kind) && recordDeclFollows()) {
                 std::unique_ptr<AstNode> recordDecl =
                     peek().is(TokenKind::KwEnum) ? parseEnumDecl()
@@ -322,13 +368,38 @@ public:
             }
             const Token nameToken = peek();
             advance();
+            // v0.3 (Design §16.9): generic parameters sit between a function
+            // name and its parameter list; a global variable never has any.
+            std::vector<std::string> genericParams;
+            bool genericParamsBad = false;
+            bool genericSplitClose = false;
+            if (peek().is(TokenKind::Less)) {
+                std::optional<std::vector<std::string>> params =
+                    parseGenericParams(genericSplitClose);
+                if (params) {
+                    genericParams = std::move(*params);
+                } else {
+                    genericParamsBad = true;  // reported; caller synchronizes
+                }
+            }
             std::unique_ptr<AstNode> decl;
-            if (peek().is(TokenKind::LParen)) {
+            if (genericSplitClose) {
+                // `>>` closed the parameter list and one more level that does
+                // not exist at declaration position: unbalanced source.
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "unbalanced '>>' closing the generic parameter list");
+            } else if (genericParamsBad) {
+                // already reported inside parseGenericParams
+            } else if (peek().is(TokenKind::LParen)) {
                 const source::SourceSpan parenOpen = peek().span;
                 decl = parseFunction(std::move(*type), nameToken, startOffset,
-                                      parenOpen);
-            } else {
+                                      parenOpen, std::move(genericParams));
+            } else if (genericParams.empty()) {
                 decl = parseGlobalVar(std::move(*type), nameToken, startOffset);
+            } else {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "expected '(' after the generic parameter list, found " +
+                                describeToken(peek()));
             }
             if (decl) {
                 unit->decls.push_back(std::move(decl));
@@ -346,10 +417,11 @@ public:
 
 private:
     // Where a type is being parsed governs which specifiers are legal.
-    // Decisions (docs/reports/wave1-parser.md): `auto` only appears on
-    // variable declarations (ledger: inferred from initializer); `const` is
-    // only a declaration/cast-target-free specifier; cast targets are plain
-    // primitive-plus-pointers.
+    // Decisions: `auto` only appears on variable declarations (ledger:
+    // inferred from initializer); `const` is a declaration-position
+    // specifier, never a cast-target one; cast targets are plain
+    // primitive-plus-pointers. v0.3: cast targets additionally admit bare
+    // named references (`as AccountID`, Design §16.8 explicit conversions).
     struct TypeMode {
         bool allowAuto = true;
         bool allowConst = true;
@@ -395,10 +467,14 @@ private:
     }
 
     // A composite keyword is a type DECLARATION when spelled
-    // `struct|union|enum Name {` (two-token lookahead).
+    // `struct|union|enum Name {`, or — v0.3, structs carry the generic
+    // parameters — `struct Name<...> {` (two-token lookahead). Union and
+    // enum have no generic form in the frozen v0.3 contract, so their `<`
+    // reaches the '{' expectation and is diagnosed there.
     bool recordDeclFollows() const noexcept {
         return peekAhead(1).is(TokenKind::Identifier) &&
-               peekAhead(2).is(TokenKind::LBrace);
+               (peekAhead(2).is(TokenKind::LBrace) ||
+                peekAhead(2).is(TokenKind::Less));
     }
 
     source::SourceSpan spanFrom(std::uint32_t startOffset) const noexcept {
@@ -406,13 +482,23 @@ private:
         return source::SourceSpan{file_, startOffset, end - startOffset};
     }
 
+    // All parser-side diagnostics funnel through these two functions, so a
+    // speculative (backtracking) parse can silence every report below it by
+    // raising suppressDiagnostics_ (the diagnostic engine has no
+    // state-restore API; a failed speculative path must emit nothing).
     void reportError(diag::DiagCode code, const std::string& message) {
+        if (suppressDiagnostics_) {
+            return;
+        }
         diagnostics_.report(diag::Severity::Error, code, peek().span, message);
     }
 
     // Reports at a specific span (for unclosed delimiters pointing at EOF).
     void reportAt(diag::DiagCode code, const source::SourceSpan& span,
                   const std::string& message, std::vector<diag::DiagnosticNote> notes = {}) {
+        if (suppressDiagnostics_) {
+            return;
+        }
         diagnostics_.report(diag::Severity::Error, code, span, message, std::move(notes));
     }
 
@@ -488,6 +574,12 @@ private:
                 skipBalancedBraces();
                 continue;
             }
+            // v0.3: `type`/`distinct type` declarations are declaration
+            // starts — stopping at their keyword (not their Identifier name)
+            // keeps a following alias declaration intact after an error.
+            if (peek().is(TokenKind::KwType) || peek().is(TokenKind::KwDistinct)) {
+                return;
+            }
             if (isTypeStart(peek().kind)) {
                 return;
             }
@@ -497,7 +589,17 @@ private:
 
     // --- Declarations -----------------------------------------------------
 
-    std::optional<AstTypeRef> parseTypeSpec(TypeMode mode) {
+    // Parses one type reference. v0.3 additions (Design §16.8-§16.10,
+    // proposals): a bare Identifier is a NAMED reference (alias, distinct
+    // type, or generic instance name) optionally carrying `<...>` type
+    // arguments; after the base and its postfix stars, `(*)` marks a
+    // function-pointer type `ret(*)(params)`. `splitCloses` (nullable) is
+    // used only by callers that are themselves inside a type-argument list:
+    // it receives the count of ENCLOSING angle levels additionally closed by
+    // a `>>` split inside this reference, which the enclosing list consumes
+    // when it regains control. A leftover split at the outermost level is
+    // unbalanced source and reported here.
+    std::optional<AstTypeRef> parseTypeSpec(TypeMode mode, int* splitCloses = nullptr) {
         const std::uint32_t startOffset = peek().span.offset;
         bool leadingConst = false;
         if (peek().is(TokenKind::KwConst)) {
@@ -535,9 +637,49 @@ private:
             type.isCompositeRef = true;
             type.compositeName = std::string(peek().text);
             advance();
+            // v0.3: type arguments belong to NAMED references; on an
+            // elaborated `struct N<...>` they are a diagnostic — generic
+            // instances are spelled by name (`Box<i32>`), never through the
+            // elaborated composite form.
+            if (peek().is(TokenKind::Less)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            std::string("type arguments after '") + keyword +
+                                " N' are not accepted; spell the generic instance by name");
+                return std::nullopt;
+            }
         } else if (peek().is(TokenKind::KwAuto) && mode.allowAuto) {
             type.isAuto = true;
             advance();
+        } else if (peek().is(TokenKind::Identifier)) {
+            // v0.3 bare NAMED reference (Design §16.8/§16.9): an alias, a
+            // distinct type, or a generic instance name. Whether the name
+            // resolves is semantic analysis' decision (E3001), not the
+            // parser's; bare struct/union/enum tags still need the elaborated
+            // form (recorded).
+            type.isNamed = true;
+            type.namedName = std::string(peek().text);
+            advance();
+            if (peek().is(TokenKind::Less)) {
+                int pendingSplits = 0;
+                std::optional<std::vector<AstTypeRef>> args =
+                    parseTypeArgList(pendingSplits);
+                if (!args) {
+                    return std::nullopt;
+                }
+                type.typeArgs = std::move(*args);
+                if (pendingSplits > 0) {
+                    if (splitCloses != nullptr) {
+                        // The split's second '>' closes the level enclosing
+                        // this reference; hand the credit to the caller.
+                        *splitCloses += pendingSplits;
+                    } else {
+                        reportError(diag::DiagCode::ParserUnexpectedToken,
+                                    "unbalanced '>>' closing more type-argument "
+                                    "levels than are open");
+                        return std::nullopt;
+                    }
+                }
+            }
         } else {
             reportError(diag::DiagCode::ParserExpectedType,
                         "expected a type, found " + describeToken(peek()));
@@ -552,6 +694,65 @@ private:
                         "unexpected '*' after 'auto'");
             return std::nullopt;
         }
+        // v0.3 function-pointer type (Design §16.10): `ret stars (*) (params)`.
+        // The base and the stars collected above stay on this reference as the
+        // RETURN type carrier (pointerDepth counts the return's pointers; the
+        // `(*)` itself adds none — the fn-ptr's own pointee-ness is isFnPtr,
+        // so the outer depth stays as the return's depth). Leading `const`, a
+        // further postfix `*` (pointer-to-fn-ptr), and a trailing `const` on
+        // the fn-ptr form are all deferred v0.3 diagnostics.
+        if (peek().is(TokenKind::LParen) && peekAhead(1).is(TokenKind::Star) &&
+            peekAhead(2).is(TokenKind::RParen)) {
+            if (leadingConst) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "const on a function-pointer type is not in v0.3 (deferred)");
+                return std::nullopt;
+            }
+            advance();  // '('
+            advance();  // '*'
+            advance();  // ')'
+            if (!peek().is(TokenKind::LParen)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "expected '(' for the function-pointer parameters, found " +
+                                describeToken(peek()));
+                return std::nullopt;
+            }
+            const Token openParen = peek();
+            advance();
+            std::vector<AstTypeRef> params;
+            if (!peek().is(TokenKind::RParen)) {
+                while (true) {
+                    std::optional<AstTypeRef> param = parseTypeSpec(TypeMode::concrete());
+                    if (!param) {
+                        return std::nullopt;
+                    }
+                    params.push_back(std::move(*param));
+                    if (accept(TokenKind::Comma)) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!expectClose(TokenKind::RParen, '(', ')', openParen.span)) {
+                return std::nullopt;
+            }
+            type.isFnPtr = true;
+            type.fnParamTypes = std::move(params);
+            if (peek().is(TokenKind::Star)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "a pointer to a function-pointer type is not in v0.3 (deferred)");
+                return std::nullopt;
+            }
+            if (peek().is(TokenKind::KwConst)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "const on a function-pointer type is not in v0.3 (deferred)");
+                return std::nullopt;
+            }
+            // No trailing-const machinery below: const was rejected above, so
+            // isConstPointer/isConst never apply to a fn-ptr form.
+            type.span = spanFrom(startOffset);
+            return type;
+        }
         // Trailing `const` after the pointer stars marks a const binding
         // (`u8* const`, Design §3.2). Only spelled after at least one '*'.
         bool trailingConst = false;
@@ -565,6 +766,132 @@ private:
         type.isConst = (leadingConst && type.pointerDepth == 0) || trailingConst;
         type.span = spanFrom(startOffset);
         return type;
+    }
+
+    // v0.3 type-argument list `<T1, ..., Tn>` after a named reference — or,
+    // speculatively, after an identifier in call position. A `>>` closer
+    // closes TWO nested levels (split): `splitCloses` reports how many
+    // ENCLOSING levels the split additionally closed (0 or 1); the caller
+    // chain consumes the credit when it regains control. Returns nullopt
+    // only on a syntax error (reported unless diagnostics are suppressed
+    // for speculation). Current token is '<'.
+    std::optional<std::vector<AstTypeRef>> parseTypeArgList(int& splitCloses) {
+        advance();  // '<'
+        std::vector<AstTypeRef> args;
+        while (true) {
+            int nestedSplits = 0;
+            std::optional<AstTypeRef> arg =
+                parseTypeSpec(TypeMode::concrete(), &nestedSplits);
+            if (!arg) {
+                return std::nullopt;
+            }
+            args.push_back(std::move(*arg));
+            if (nestedSplits > 0) {
+                // The nested list's `>>` closed its own level and this one,
+                // consuming one credit. Each level returns immediately after
+                // its split, so nestedSplits is exactly 1 here; the
+                // subtraction stays correct should deeper splits ever occur.
+                splitCloses += nestedSplits - 1;
+                return args;
+            }
+            if (accept(TokenKind::Comma)) {
+                continue;
+            }
+            break;
+        }
+        if (accept(TokenKind::Greater)) {
+            return args;
+        }
+        if (peek().is(TokenKind::Shr)) {
+            advance();
+            ++splitCloses;  // the split's second '>' closes the level above
+            return args;
+        }
+        reportError(diag::DiagCode::ParserUnexpectedToken,
+                    "expected ',' or '>' to close the type arguments, found " +
+                        describeToken(peek()));
+        return std::nullopt;
+    }
+
+    // v0.3 generic parameter list `<T, U, ...>` after a declaration name
+    // (Design §16.9; identifier-only — `where` constraints are deferred).
+    // Closes at '>'; a `>>` closer splits and additionally closes one
+    // enclosing angle level. No valid v0.3 declaration nests a second angle
+    // level around this list, so `splitClose` set on return is unbalanced
+    // source and the caller reports it. Current token is '<'.
+    std::optional<std::vector<std::string>> parseGenericParams(bool& splitClose) {
+        advance();  // '<'
+        std::vector<std::string> names;
+        while (true) {
+            if (!peek().is(TokenKind::Identifier)) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "expected a generic parameter name, found " +
+                                describeToken(peek()));
+                return std::nullopt;
+            }
+            names.push_back(std::string(peek().text));
+            advance();
+            if (accept(TokenKind::Comma)) {
+                continue;
+            }
+            break;
+        }
+        if (accept(TokenKind::Greater)) {
+            splitClose = false;
+            return names;
+        }
+        if (peek().is(TokenKind::Shr)) {
+            advance();
+            splitClose = true;
+            return names;
+        }
+        reportError(diag::DiagCode::ParserUnexpectedToken,
+                    "expected ',' or '>' to close the generic parameter list, found " +
+                        describeToken(peek()));
+        return std::nullopt;
+    }
+
+    // v0.3 `type N = T;` / `distinct type N = T;` (Design §16.8 proposals):
+    // transparent alias and nominal distinct declarations. Top-level only;
+    // the trailing ';' is required. `distinct` was consumed by the caller,
+    // which passed the declaration start offset; current token is 'type'.
+    // The target may be any type reference including named/generic-instance
+    // and function-pointer forms; `auto` is not a valid target.
+    std::unique_ptr<AstNode> parseNamedTypeDecl(bool isDistinct, std::uint32_t startOffset) {
+        advance();  // 'type'
+        if (!peek().is(TokenKind::Identifier)) {
+            reportError(diag::DiagCode::ParserExpectedType,
+                        "expected a name after 'type', found " + describeToken(peek()));
+            return nullptr;
+        }
+        const Token nameToken = peek();
+        advance();
+        if (!expect(TokenKind::Assign, "'=' in the type declaration")) {
+            return nullptr;
+        }
+        std::optional<AstTypeRef> target = parseTypeSpec(TypeMode::concrete());
+        if (!target) {
+            return nullptr;
+        }
+        if (!expect(TokenKind::Semicolon, "';' after the type declaration")) {
+            return nullptr;
+        }
+        if (isDistinct) {
+            auto decl = std::make_unique<DistinctTypeDecl>();
+            decl->kind = AstKind::DistinctTypeDecl;
+            decl->name = std::string(nameToken.text);
+            decl->nameSpan = nameToken.span;
+            decl->target = std::move(*target);
+            decl->span = spanFrom(startOffset);
+            return decl;
+        }
+        auto decl = std::make_unique<TypeAliasDecl>();
+        decl->kind = AstKind::TypeAliasDecl;
+        decl->name = std::string(nameToken.text);
+        decl->nameSpan = nameToken.span;
+        decl->target = std::move(*target);
+        decl->span = spanFrom(startOffset);
+        return decl;
     }
 
     // Postfix array declarator suffixes: `[N][M]...`. v0.2: the extent must
@@ -735,7 +1062,10 @@ private:
 
     // `struct|union Name { fields };` — current token is the keyword.
     // Composite declarations are top-level only in v0.2 (recorded
-    // decision; the statement grammar has no declaration form).
+    // decision; the statement grammar has no declaration form). v0.3:
+    // `struct Name<T, ...> { fields };` — generic type parameters (frozen
+    // contract gives genericParams to structs only; a union/enum `<` fails
+    // at the '{' expectation below).
     std::unique_ptr<AstNode> parseRecordDecl() {
         const std::uint32_t startOffset = peek().span.offset;
         const bool isUnion = peek().is(TokenKind::KwUnion);
@@ -749,6 +1079,21 @@ private:
         }
         const Token nameToken = peek();
         advance();
+        std::vector<std::string> genericParams;
+        if (!isUnion && peek().is(TokenKind::Less)) {
+            bool splitClose = false;
+            std::optional<std::vector<std::string>> params =
+                parseGenericParams(splitClose);
+            if (!params) {
+                return nullptr;  // reported; caller synchronizes
+            }
+            if (splitClose) {
+                reportError(diag::DiagCode::ParserUnexpectedToken,
+                            "unbalanced '>>' closing the generic parameter list");
+                return nullptr;
+            }
+            genericParams = std::move(*params);
+        }
         if (!peek().is(TokenKind::LBrace)) {
             reportError(diag::DiagCode::ParserUnexpectedToken,
                         std::string("expected '{' to open the ") + keyword + " body, found " +
@@ -797,6 +1142,7 @@ private:
         decl->name = std::string(nameToken.text);
         decl->nameSpan = nameToken.span;
         decl->fields = std::move(fields);
+        decl->genericParams = std::move(genericParams);
         decl->span = spanFrom(startOffset);
         return decl;
     }
@@ -881,13 +1227,17 @@ private:
         return decl;
     }
 
+    // `ret name(params) { body }`; v0.3: `ret Name<T,...>(params) { body }`
+    // (genericParams parsed by the caller, between the name and '(').
     std::unique_ptr<FunctionDecl> parseFunction(AstTypeRef returnType, const Token& nameToken,
                                                 std::uint32_t startOffset,
-                                                const source::SourceSpan& openParen) {
+                                                const source::SourceSpan& openParen,
+                                                std::vector<std::string> genericParams) {
         auto function = std::make_unique<FunctionDecl>();
         function->returnType = std::move(returnType);
         function->name = std::string(nameToken.text);
         function->nameSpan = nameToken.span;
+        function->genericParams = std::move(genericParams);
         advance();  // '(' — caller verified
         std::optional<std::vector<ParamDecl>> params = parseParamList(openParen);
         if (!params) {
@@ -902,17 +1252,11 @@ private:
             return nullptr;
         }
         std::unique_ptr<Block> body = parseBlock();
-        if (!body) {
-            return nullptr;
-        }
         function->kind = AstKind::FunctionDecl;
         function->body = std::move(body);
         function->span = spanFrom(startOffset);
         return function;
     }
-
-    // Finds the '(' span that opened the current parameter list (starts at
-    // the declaration start; used only for E2006 notes).
 
     void skipToParenClose() {
         while (!peek().is(TokenKind::Eof) && !peek().is(TokenKind::RParen) &&
@@ -953,7 +1297,9 @@ private:
 
     // --- Statements -------------------------------------------------------
 
-    // Current token is '{'. Returns nullptr only after reporting an error.
+    // Current token is '{'. Always returns a non-null Block: an unclosed '{'
+    // at end of input reports E2006 (note at the opening brace) and keeps
+    // the statements parsed so far.
     std::unique_ptr<Block> parseBlock() {
         const Token openBrace = peek();
         advance();
@@ -1024,10 +1370,11 @@ private:
                                                           : "';' after 'continue'")) {
                     return nullptr;
                 }
-                auto statement =
-                    std::make_unique<AstNode>();  // placeholder replaced below
-                statement.reset(isBreak ? static_cast<AstNode*>(new Break())
-                                        : static_cast<AstNode*>(new Continue()));
+                // Break/Continue carry no payload; the ternary needs one
+                // common type, so both arms upcast to AstNode*.
+                std::unique_ptr<AstNode> statement{
+                    isBreak ? static_cast<AstNode*>(new Break())
+                            : static_cast<AstNode*>(new Continue())};
                 statement->kind = isBreak ? AstKind::Break : AstKind::Continue;
                 statement->span = spanFrom(startOffset);
                 return statement;
@@ -1035,7 +1382,17 @@ private:
             default:
                 break;
         }
-        if (isTypeStart(kind)) {
+        // v0.3: an Identifier statement start is ambiguous between a
+        // declaration whose type is a bare named reference (`UserID id;`,
+        // `Box<i32> b;`) and an expression statement (`x = 1;`, `f();`,
+        // `a < b;`). `KwType`/`KwDistinct`/composite declarations inside a
+        // body still fall through to the statement diagnostic (top-level
+        // only, recorded). Two-token lookahead settles the unambiguous
+        // cases; `Ident <` needs a silent speculative type parse that must
+        // end at the declared name (C++-style ambiguity, resolved toward the
+        // declaration when both parses exist).
+        const bool namedDecl = kind == TokenKind::Identifier && namedVarDeclFollows();
+        if ((isTypeStart(kind) && kind != TokenKind::Identifier) || namedDecl) {
             std::unique_ptr<VarDecl> var = parseVarDecl();
             if (!var) {
                 return nullptr;
@@ -1064,6 +1421,33 @@ private:
         reportError(diag::DiagCode::ParserExpectedStatement,
                     "expected a statement, found " + describeToken(peek()));
         return nullptr;
+    }
+
+    // Whether the statement's leading Identifier opens a declaration whose
+    // type is a bare named reference. `Ident Ident` is one unambiguously;
+    // `Ident <` is speculative (`Box<i32> b;` vs `a < b;` / `a<b>(c);`): a
+    // silent type parse must succeed AND leave the declared name as the
+    // next token. The speculation restores the token index exactly in both
+    // outcomes — parseVarDecl re-parses with live diagnostics — and reports
+    // nothing (suppressed subtree; failed path emits zero diagnostics).
+    bool namedVarDeclFollows() {
+        if (peekAhead(1).is(TokenKind::Identifier)) {
+            return true;
+        }
+        if (!peekAhead(1).is(TokenKind::Less)) {
+            return false;  // `x = ...`, `f(...)`, `p.x`, `a[i]` — expression
+        }
+        const std::size_t savedPosition = position_;
+        const std::uint32_t savedPrevEnd = prevEnd_;
+        const bool savedSuppress = suppressDiagnostics_;
+        suppressDiagnostics_ = true;
+        const std::optional<AstTypeRef> type = parseTypeSpec(TypeMode::declaration());
+        const bool isDeclaration =
+            type.has_value() && peek().is(TokenKind::Identifier);
+        suppressDiagnostics_ = savedSuppress;
+        position_ = savedPosition;
+        prevEnd_ = savedPrevEnd;
+        return isDeclaration;
     }
 
     // Type spec through optional initializer; no trailing ';' (callers own it).
@@ -1127,9 +1511,6 @@ private:
             return nullptr;
         }
         std::unique_ptr<Block> thenBranch = parseBlock();
-        if (!thenBranch) {
-            return nullptr;
-        }
         auto statement = std::make_unique<If>();
         statement->condition = std::move(condition);
         statement->thenBranch = std::move(thenBranch);
@@ -1176,9 +1557,6 @@ private:
             return nullptr;
         }
         std::unique_ptr<Block> body = parseBlock();
-        if (!body) {
-            return nullptr;
-        }
         auto statement = std::make_unique<While>();
         statement->condition = std::move(condition);
         statement->body = std::move(body);
@@ -1243,9 +1621,6 @@ private:
             return nullptr;
         }
         std::unique_ptr<Block> body = parseBlock();
-        if (!body) {
-            return nullptr;
-        }
         statement->body = std::move(body);
         statement->kind = AstKind::For;
         statement->span = spanFrom(startOffset);
@@ -1341,10 +1716,12 @@ private:
         }
         while (peek().is(TokenKind::KwAs)) {
             advance();
-            // v0.2: a cast target is a primitive or an enum reference
-            // (enum<->integer conversions; struct/union casts are not in
-            // the subset and are rejected here).
-            if (!isPrimKeyword(peek().kind) && !peek().is(TokenKind::KwEnum)) {
+            // A cast target is a primitive, an enum reference, or — v0.3 —
+            // a bare named reference (Design §16.8: explicit `as`
+            // conversions between a distinct type and its representation;
+            // struct/union targets stay rejected here).
+            if (!isPrimKeyword(peek().kind) && !peek().is(TokenKind::KwEnum) &&
+                !peek().is(TokenKind::Identifier)) {
                 reportError(diag::DiagCode::ParserExpectedType,
                             "expected a type after 'as', found " + describeToken(peek()));
                 return nullptr;
@@ -1364,18 +1741,56 @@ private:
         return operand;
     }
 
+    // Postfix `(` args `)` / `[index]` / `.field` over ANY primary (the
+    // callee is a general expression: an Ident for direct calls, any
+    // fn-ptr-typed expression — `p`, `(*p)`, `(fp)` — for indirect calls;
+    // Design §16.10). v0.3: after a primary Identifier, `<...>` may be a
+    // type-argument list of an explicit instantiation `Name<T,...>(args)`
+    // — or an ordinary less-than chain; resolved by speculation below.
     std::unique_ptr<AstNode> parsePostfixExpression() {
         std::unique_ptr<AstNode> expr = parsePrimaryExpression();
         if (!expr) {
             return nullptr;
         }
         while (true) {
+            // v0.3 explicit instantiation: `Name<T, ...>(args)`. Save the
+            // token index and all parser state held in locals (position_,
+            // prevEnd_, the diagnostics-suppression flag), speculatively
+            // parse a type-argument list with reporting suppressed (the
+            // engine has no state-restore API, so the failed path must emit
+            // nothing), and accept it only when the closing token leaves a
+            // '(' — the call's argument list. A leftover `>>` split credit
+            // means the source is unbalanced and the speculation fails too.
+            // Otherwise restore the index exactly and let the '<' parse as a
+            // comparison operator.
+            std::optional<std::vector<AstTypeRef>> callTypeArgs;
+            if (peek().is(TokenKind::Less) && expr->kind == AstKind::Ident) {
+                const std::size_t savedPosition = position_;
+                const std::uint32_t savedPrevEnd = prevEnd_;
+                const bool savedSuppress = suppressDiagnostics_;
+                suppressDiagnostics_ = true;
+                int splitCloses = 0;
+                std::optional<std::vector<AstTypeRef>> args =
+                    parseTypeArgList(splitCloses);
+                suppressDiagnostics_ = savedSuppress;
+                if (args && splitCloses == 0 && peek().is(TokenKind::LParen)) {
+                    callTypeArgs = std::move(args);
+                } else {
+                    position_ = savedPosition;  // exact restore
+                    prevEnd_ = savedPrevEnd;
+                }
+            }
             if (peek().is(TokenKind::LParen)) {
                 const std::uint32_t startOffset = expr->span.offset;
                 const Token openParen = peek();
                 advance();
                 auto call = std::make_unique<Call>();
                 call->kind = AstKind::Call;
+                if (callTypeArgs) {
+                    // Explicit type arguments of a generic instantiation;
+                    // empty for ordinary and deduction-resolved calls.
+                    call->explicitTypeArgs = std::move(*callTypeArgs);
+                }
                 if (!peek().is(TokenKind::RParen)) {
                     while (true) {
                         std::unique_ptr<AstNode> arg = parseAssignmentExpression();
@@ -1530,13 +1945,18 @@ private:
     std::size_t position_{0};
     std::uint32_t prevEnd_{0};
     source::FileId file_{source::FileId::Invalid};
+    // v0.3: while true, reportError/reportAt emit nothing (expect/expectClose
+    // stay silent too — every parser diagnostic funnels through those two
+    // functions). Raised only around speculative parses that backtrack; the
+    // speculative path restores position_/prevEnd_ and must leave zero
+    // diagnostics behind (the engine has no un-report API).
+    bool suppressDiagnostics_{false};
 };
 
 }  // namespace
 
 ParseResult parse(const std::vector<Token>& tokens, diag::DiagnosticEngine& diagnostics) {
     ParseResult result;
-    result.hasErrors = diagnostics.hasErrors();
     Parser parser(tokens, diagnostics);
     result.unit = parser.parseTranslationUnit();
     result.hasErrors = diagnostics.hasErrors();

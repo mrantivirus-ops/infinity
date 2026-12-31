@@ -1,0 +1,12 @@
+// v0.3 `auto` inferring a function-pointer type from `&f` (Design §16.3
+// one concrete type from the initializer; §16.10 function values): `op`
+// gets i32(*)(i32,i32) and is then called indirectly.
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    auto op = &Add;
+    i32 r = op(3, 4);
+    return r;
+}

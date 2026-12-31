@@ -11,7 +11,7 @@
 // Edition 5.2 §8/§12/§15 apply (see the mir.hpp file header).
 //
 // Conventions implemented here (the tracked mir.hpp contract leaves them
-// implicit; recorded for docs/reports/wave1-mir.md):
+// implicit; recorded in docs/decisions.md):
 //   * BlockId values are dense and 1-based: blocks[i].id == i+1, blocks[0]
 //     is the entry (§32.3). Dump labels are positional: "entry" for block
 //     0 and "b<index>" otherwise (semantic then/else/merge names are not
@@ -52,6 +52,22 @@
 //     mismatches, unreachable control regions) report
 //     diag::DiagCode::IrLoweringError and fail the whole module, following
 //     hir.cpp's fail() pattern; no exceptions are thrown.
+//   * v0.3 (§16.10): SoN FnAddr lowers to MOpcode::FnAddr — a constant-like
+//     pure value (code identity) scheduled through the standard pure-node
+//     placement; callee and the fn-ptr result type carry over. A SoN
+//     indirect Call (callee Invalid, data[0] = target) lowers to a MIR Call
+//     with callee Invalid and operands[0] = the target vreg ahead of the
+//     arguments; effect scheduling is the direct-call path (the SoN
+//     effect-token chains) with the extra leading operand.
+//   * v0.3 (§16.8): distinct-typed values keep their distinct TypeId in the
+//     type field; Cast distinct <-> representation lowers as an ordinary
+//     Cast (same widths — the distinct's layout IS the representation's
+//     layout, so no width conversion ever occurs). Memory ops with distinct
+//     access types take their recorded accessSize/accessAlign as carried
+//     from SoN; the local pinned scalar table does not unwrap distinct
+//     types (distinct unwrapping is the target model's job at layout
+//     time), so the verifier's scalar-table comparison is simply not
+//     applicable to them.
 //
 // The verifier is a pure observer that collects ALL findings (§28.5): SSA
 // single definitions, use dominance over real dominators of the term CFG,
@@ -66,6 +82,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -232,6 +249,19 @@ std::uint32_t pinnedTypeSize(const ir::TypeTable& types, ir::TypeId id) {
             }
             return (maxSize + maxAlign - 1) / maxAlign * maxAlign;
         }
+        // v0.3 §16.8: a distinct type's layout IS its representation's
+        // layout — the pinned layout facts unwrap exactly as the target
+        // layout model does (distinct aggregates, distinct pointee
+        // element sizes, and distinct member offsets all resolve through
+        // the representation). This is the layout-fact path only: memory-op
+        // accessSize/align verification still does not unwrap (see the
+        // file header notes).
+        case ir::TypeKind::Distinct:
+            return pinnedTypeSize(types, record.repr);
+        // v0.3 §16.10: a function type is not an object type — only
+        // pointers to it are values — so it has no object size.
+        case ir::TypeKind::Function:
+            return 0;
     }
     return 0;
 }
@@ -257,6 +287,12 @@ std::uint32_t pinnedTypeAlign(const ir::TypeTable& types, ir::TypeId id) {
             }
             return maxAlign;
         }
+        // v0.3 §16.8: layout (alignment included) is the representation's.
+        case ir::TypeKind::Distinct:
+            return pinnedTypeAlign(types, record.repr);
+        // v0.3 §16.10: not an object type; the byte alignment is 1.
+        case ir::TypeKind::Function:
+            return 1;
     }
     return 1;
 }
@@ -322,6 +358,7 @@ bool isPureNode(son::SOp op) {
         case son::SOp::PtrOffset:
         case son::SOp::PtrDiff:
         case son::SOp::MemberAddr:
+        case son::SOp::FnAddr:
             return true;
         default:
             return false;
@@ -375,6 +412,7 @@ std::string_view mOpName(MOpcode op) noexcept {
         case MOpcode::PtrDiff: return "ptrdiff";
         case MOpcode::PtrToInt: return "ptr.to.int";
         case MOpcode::IntToPtr: return "int.to.ptr";
+        case MOpcode::FnAddr: return "fnaddr";
         case MOpcode::Alloca: return "alloca";
         case MOpcode::Load: return "load";
         case MOpcode::Store: return "store";
@@ -830,6 +868,7 @@ void FunctionLowering::assignValues() {
             case son::SOp::Param:
             case son::SOp::GlobalAddr:
             case son::SOp::Alloca:
+            case son::SOp::FnAddr:
             case son::SOp::Add:
             case son::SOp::Sub:
             case son::SOp::Mul:
@@ -1363,6 +1402,27 @@ bool FunctionLowering::emitNode(std::size_t b, const son::SNode& n) {
             emitInstr(b, std::move(op));
             return true;
         }
+        case son::SOp::FnAddr: {
+            // v0.3 §16.10: constant-like pure value (code identity).
+            if (!ir::valid(n.callee) ||
+                findFuncInfo(analysis_, n.callee) == nullptr) {
+                fail(n.span, "function address callee has no semantic record");
+                return false;
+            }
+            if (!types_.isFnPtr(n.type)) {
+                fail(n.span,
+                     "function address type is not a function-pointer type");
+                return false;
+            }
+            MInstr op;
+            op.opcode = MOpcode::FnAddr;
+            op.result = valueOfNode(n.id);
+            op.type = n.type;
+            op.callee = n.callee;
+            op.span = spanOf(n);
+            emitInstr(b, std::move(op));
+            return true;
+        }
         case son::SOp::Load: {
             if (n.data.size() != 1) {
                 fail(n.span, "load does not have exactly one address operand");
@@ -1414,6 +1474,54 @@ bool FunctionLowering::emitNode(std::size_t b, const son::SNode& n) {
             return true;
         }
         case son::SOp::Call: {
+            if (!ir::valid(n.callee)) {
+                // Indirect call (v0.3, §16.10): data[0] is the function-
+                // pointer target; the remaining data edges are the
+                // arguments. Type/arity checks run against the target's
+                // fn-ptr signature; effect scheduling is the direct path
+                // (control block + the SoN token chains via nodeReady).
+                if (n.data.empty()) {
+                    fail(n.span, "indirect call has no target operand");
+                    return false;
+                }
+                const son::SNode* targetNode = nodeAt(graph_, n.data[0]);
+                if (targetNode == nullptr ||
+                    !types_.isFnPtr(targetNode->type)) {
+                    fail(n.span,
+                         "indirect call target is not a function-pointer value");
+                    return false;
+                }
+                const std::vector<ir::TypeId> params =
+                    types_.fnPtrParams(targetNode->type);
+                if (n.data.size() != params.size() + 1) {
+                    fail(n.span,
+                         "indirect call argument count does not match the "
+                         "target signature");
+                    return false;
+                }
+                for (std::size_t k = 1; k < n.data.size(); ++k) {
+                    const son::SNode& arg = *nodeAt(graph_, n.data[k]);
+                    if (!ir::valid(arg.type) || arg.type != params[k - 1]) {
+                        fail(n.span,
+                             "indirect call argument type does not match "
+                             "the target signature");
+                        return false;
+                    }
+                }
+                std::vector<ir::ValueId> operands;
+                if (!operandValues(n, operands)) {
+                    return false;
+                }
+                MInstr op;
+                op.opcode = MOpcode::Call;
+                op.result = valueOfNode(n.id);  // Invalid for void/absent results
+                op.operands = std::move(operands);
+                op.type = n.type;  // the call's semantic result type
+                op.callee = ir::FunctionId::Invalid;
+                op.span = spanOf(n);
+                emitInstr(b, std::move(op));
+                return true;
+            }
             const semantic::FuncInfo* callee = findFuncInfo(analysis_, n.callee);
             if (!ir::valid(n.callee) || callee == nullptr) {
                 fail(n.span, "call callee has no semantic record");
@@ -1834,9 +1942,23 @@ std::string renderInstr(const MInstr& op, const MModule& module, const ir::TypeT
                    std::string(convName(static_cast<ConvKind>(op.castConvKind))) + ">";
             break;
         }
+        case MOpcode::FnAddr: {
+            // v0.3: the callee in the function-name position, GlobalRef-style;
+            // the rendering matches the HIR dump's FnAddr convention.
+            line = lhs + "fnaddr " + functionName(module, op.callee);
+            break;
+        }
         case MOpcode::Call: {
-            line = lhs + (hasResult && scalar ? types.toString(op.type) + ".call " : "call ") +
-                   functionName(module, op.callee) + "(" + renderValues(op.operands) + ")";
+            // v0.3 indirect form (§16.10): callee Invalid, operands[0] is the
+            // target function-pointer value, and it renders inside the
+            // argument list ("call @<indirect>(%target, args...)") — the HIR
+            // dump's convention carried forward.
+            line = lhs +
+                   (hasResult && scalar ? types.toString(op.type) + ".call "
+                                       : "call ") +
+                   (ir::valid(op.callee) ? functionName(module, op.callee)
+                                         : "@<indirect>") +
+                   "(" + renderValues(op.operands) + ")";
             break;
         }
         case MOpcode::PtrAddByte: {
@@ -1902,6 +2024,7 @@ bool operandCountOk(MOpcode op, std::size_t count) {
         case MOpcode::Param:
         case MOpcode::GlobalRef:
         case MOpcode::Alloca:
+        case MOpcode::FnAddr:
             return count == 0;
         case MOpcode::AddWrap:
         case MOpcode::SubWrap:
@@ -2481,8 +2604,84 @@ private:
                                 instr.span);
                         }
                         break;
+                    case MOpcode::FnAddr: {
+                        // v0.3 §16.10: callee must resolve and the result must
+                        // be the function-pointer type of its signature.
+                        const semantic::FuncInfo* callee =
+                            findFuncInfo(analysis_, instr.callee);
+                        if (!ir::valid(instr.callee) || callee == nullptr) {
+                            add(owner, object,
+                                "function address callee has no semantic record",
+                                instr.span);
+                            break;
+                        }
+                        if (!types_.isFnPtr(instr.type)) {
+                            add(owner, object,
+                                "function address type is not a function-pointer "
+                                "type",
+                                instr.span);
+                            break;
+                        }
+                        if (types_.fnPtrReturn(instr.type) != callee->returnType ||
+                            types_.fnPtrParams(instr.type) != callee->paramTypes) {
+                            add(owner, object,
+                                "function address signature does not match the callee",
+                                instr.span);
+                        }
+                        break;
+                    }
                     case MOpcode::Call: {
-                        const semantic::FuncInfo* callee = findFuncInfo(analysis_, instr.callee);
+                        if (!ir::valid(instr.callee)) {
+                            // Indirect call (v0.3, §16.10): operands[0] is the
+                            // function-pointer target (its definition's result
+                            // type is in operandTypes[0]); the remaining
+                            // operands are the arguments.
+                            if (instr.operands.empty() || operandTypes.empty() ||
+                                !ir::valid(operandTypes[0]) ||
+                                !types_.isFnPtr(operandTypes[0])) {
+                                add(owner, object,
+                                    "indirect call target is not a function-pointer "
+                                    "value",
+                                    instr.span);
+                                break;
+                            }
+                            const std::vector<ir::TypeId> params =
+                                types_.fnPtrParams(operandTypes[0]);
+                            if (instr.operands.size() != params.size() + 1) {
+                                add(owner, object,
+                                    "indirect call argument count does not match "
+                                    "the target signature",
+                                    instr.span);
+                                break;
+                            }
+                            for (std::size_t k = 1; k < instr.operands.size(); ++k) {
+                                if (ir::valid(operandTypes[k]) &&
+                                    operandTypes[k] != params[k - 1]) {
+                                    add(owner, object,
+                                        "indirect call argument type does not "
+                                        "match the target signature",
+                                        instr.span);
+                                }
+                            }
+                            const ir::TypeId targetReturn =
+                                types_.fnPtrReturn(operandTypes[0]);
+                            if (ir::valid(instr.result)) {
+                                if (types_.isVoid(targetReturn)) {
+                                    add(owner, object,
+                                        "void indirect call produces a result",
+                                        instr.span);
+                                } else if (ir::valid(instr.type) &&
+                                           instr.type != targetReturn) {
+                                    add(owner, object,
+                                        "call result type does not match the target "
+                                        "return type",
+                                        instr.span);
+                                }
+                            }
+                            break;
+                        }
+                        const semantic::FuncInfo* callee =
+                            findFuncInfo(analysis_, instr.callee);
                         if (!ir::valid(instr.callee) || callee == nullptr) {
                             add(owner, object, "call callee has no semantic record", instr.span);
                             break;
@@ -2629,9 +2828,10 @@ private:
                                                        const MModule& output) {
     // §28.5 pass-transition check: every function graph of the input has an
     // MFunction (by FunctionId) with matching parameter shape and return
-    // types, and the globals survive with their declared types. The entry
-    // point has no AnalysisResult parameter, so the parameter/return checks
-    // run against the input graph's Param and Return nodes.
+    // types, the globals survive with their declared types, and the v0.3
+    // FnAddr / indirect-call inventory survives (below). The entry point has
+    // no AnalysisResult parameter, so the parameter/return checks run
+    // against the input graph's Param and Return nodes.
     std::vector<std::string> findings;
 
     for (const auto& [id, graph] : input.functions) {
@@ -2686,6 +2886,48 @@ private:
                 value->type != found->returnType) {
                 findings.push_back(name +
                                   ": returned value type differs between input and output");
+            }
+        }
+        // v0.3 pass-transition (§28.5): indirect calls survive one-to-one.
+        // An indirect Call is effectful (control edge plus the conservative
+        // Mem/Allocation/External tokens of §31.8), so any legal schedule
+        // (§27.6) materializes each input indirect call exactly once and
+        // fabricates none — the counts must be equal. FnAddr is pure, and
+        // the recorded placement convention drops dead pure nodes, so only
+        // containment is invariant here: every output FnAddr instruction
+        // must have a same-callee input FnAddr node (no fabrication, no
+        // duplication); dropping dead input FnAddr nodes is legal.
+        std::map<ir::FunctionId, std::size_t> fnAddrIn;
+        std::size_t indirectIn = 0;
+        for (const son::SNode& n : graph.nodes) {
+            if (n.op == son::SOp::FnAddr && ir::valid(n.callee)) {
+                ++fnAddrIn[n.callee];
+            } else if (n.op == son::SOp::Call && !ir::valid(n.callee)) {
+                ++indirectIn;
+            }
+        }
+        std::map<ir::FunctionId, std::size_t> fnAddrOut;
+        std::size_t indirectOut = 0;
+        for (const MBlock& block : found->blocks) {
+            for (const MInstr& instr : block.instrs) {
+                if (instr.opcode == MOpcode::FnAddr && ir::valid(instr.callee)) {
+                    ++fnAddrOut[instr.callee];
+                } else if (instr.opcode == MOpcode::Call && !ir::valid(instr.callee)) {
+                    ++indirectOut;
+                }
+            }
+        }
+        if (indirectIn != indirectOut) {
+            findings.push_back(name + ": input has " + std::to_string(indirectIn) +
+                              " indirect calls, the output has " +
+                              std::to_string(indirectOut));
+        }
+        for (const auto& [callee, count] : fnAddrOut) {
+            const auto inCount = fnAddrIn.find(callee);
+            if (inCount == fnAddrIn.end() || inCount->second < count) {
+                findings.push_back(name + ": function " + std::to_string(raw(callee)) +
+                                  " has more FnAddr instructions in the output than "
+                                  "FnAddr nodes in the input");
             }
         }
     }

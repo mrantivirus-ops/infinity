@@ -102,7 +102,7 @@ struct RelocOperand {
 
 // Metadata/debug operand (§33.5). The tracked common ID set has no
 // MetadataId in v0.1, so the operand carries its kind and the source
-// provenance record directly (recorded in docs/reports/wave1-lir.md).
+// provenance record directly (recorded in docs/decisions.md).
 enum class LirMetadataKind : std::uint8_t { DebugLocation, CallSite };
 struct MetadataOperand {
     LirMetadataKind kind{LirMetadataKind::DebugLocation};
@@ -127,10 +127,16 @@ enum class LOp : std::uint16_t {
     Ret,
     Load,                       // MemOperand -> vreg
     Store,                      // vreg -> MemOperand
-    Call,                       // callee + arg vregs + result vreg
+    Call,                       // callee + arg vregs + result vreg. callee set
+                                // = direct call; callee Invalid with
+                                // operands[0] = target vreg = indirect call
+                                // through a function pointer (v0.3, §16.10)
     FrameAddr,                  // FrameIndex -> address vreg
     FrameLoad, FrameStore,      // frame-object access forms
     GlobalAddr,
+    FnAddr,                     // v0.3: function address as a GPR64 value
+                                // (callee field set); relocation to the
+                                // function's code label at final encoding
     AdrAdd,                     // address + byte offset
     CallFrameSetup,             // §33.12 pseudo: call-frame setup marker with
                                 // defined expansion stage (frame lowering)
@@ -191,6 +197,12 @@ struct LModule {
     // v0.2 string-literal data backing the synthesized const-global
     // symbols; same content and order as the MIR module's stringData.
     std::vector<std::pair<ir::SymbolId, std::string>> stringData;
+    // v0.3: extern "C" declarations (§21.1) carried as addressable function
+    // identities (function-table order, deterministic) so FnAddr of an
+    // extern (`&puts`) resolves in the pre-RA verifier. Externs have no
+    // body and are not lowered as LFunctions; direct calls reference them
+    // by FunctionId exactly as before (no ABI change).
+    std::vector<ir::FunctionId> externFns;
 };
 
 // MIR -> pre-RA LIR lowering. This is the delegated boundary of the pipeline:

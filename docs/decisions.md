@@ -154,3 +154,96 @@ verified pre-RA LIR.
   and no release certification is claimed.
 - The interpreter still ends the pipeline at verified pre-RA LIR; native
   execution is gated on the owner-reserved backend (OB-CHAIN-001 unchanged).
+
+## v0.3 milestone scope (advanced type system, Design §25 Phase 3)
+
+The milestone implements the §25 Phase 3 advanced type system subset: type
+aliases, distinct types, generic functions and generic structs monomorphized
+at the AST level, function pointer types, function values with indirect
+calls, and function overloading with `auto` return inference through calls,
+through the full pipeline of five stages (every stage extended additively
+and verified again) plus the interpreter vehicle. Native code generation remains
+untouched: instruction selection and register allocation remain reserved to
+the owner (§46.1-2) and the pipeline still ends at verified pre-RA LIR.
+
+### v0.3 decision ledger
+
+| Topic | v0.3 choice | Basis | Status |
+|---|---|---|---|
+| Type aliases | Transparent; alias names live in an ordinary type name namespace; an alias resolves to the aliased TypeId; cycles are rejected as unknown name | Design §16.8 | PROPOSED, implemented as proposal |
+| Distinct types | Nominal Distinct TypeId over the representation; layout = representation layout; conversions between distinct and representation use explicit `as` only, in both directions; no implicit conversions in or out, not even literal adaptation | Design §16.8 | PROPOSED, implemented as proposal |
+| Bare named type references | Aliases and distinct only; bare struct/union/enum tags still require the elaborated form | Design §4.3/§16 (v0.2 elaborated form decision) | Implementation choice, recorded |
+| Named reference parsing | The parser accepts an Identifier in type position as a named reference; whether the name resolves is decided by semantic analysis (E3001), not by the parser. In statement position, an Identifier followed by an Identifier opens a declaration unambiguously, and an Identifier followed by `<` is resolved toward the declaration when a silent type parse succeeds and ends at the declared name (the C family ambiguity). Some invalid input therefore shifts from parser diagnostic codes to the semantic unknown name code (E3001); recorded consequence | Design §16.8/§16.9; C family ambiguity rule | Implementation choice, recorded |
+| Cast targets | `as` additionally admits a bare named target (`x as AccountID`) that names an alias or a distinct type (Design §16.8 explicit conversions); the composite cast surface is unchanged, the elaborated enum reference stays the only directly spelled composite target, and struct or union keywords are rejected after `as` | Design §16.8, §16.5 | Implementation choice, recorded |
+| Generic functions | Monomorphization at the AST level before semantic analysis; explicit type arguments REQUIRED at call sites; deduction from argument expression types is deferred, because it requires resolved types before expansion; instance names render Name<arg>; instantiation depth limit 64 | Design §16.9 | PROPOSED, implemented as proposal; deduction deferred (§16.9 OPEN) |
+| Generic structs | Instantiation by named reference with type arguments; references are rewritten to elaborated composite references with rendered instance names | Design §16.9 | PROPOSED, implemented as proposal |
+| Generic parameter lists | A generic parameter list sits after the declaration name, between the name and the parameter list (`T Maximum<T>(T a, T b)`) or between the composite tag name and the body (`struct Box<T>`), with identifier parameters only; a `>>` closing the list is unbalanced in a declaration and is a diagnostic, because no valid v0.3 declaration nests a second angle level around it | Design §16.9 | Implementation choice, recorded |
+| `>>` in type argument lists | A `>>` inside a type argument list closes two nested levels (the split token rule); the split credit propagates to the enclosing list, and a leftover split at the outermost level is reported as unbalanced source | Design §16.9 (nested instance syntax) | Implementation choice, recorded |
+| Where clauses and constraints | Deferred; the constraint vocabulary remains OPEN | Design §16.9, §14.2 | Deferred, OPEN preserved |
+| Function pointer types | Spelled ret(*)(params); TypeTable representation as a Pointer whose pointee is a Function record; structural signature interning | Design §16.10 | PROPOSED, implemented as proposal |
+| Function pointer declarators | The reference's pointerDepth counts the return type's postfix stars; the `(*)` marker adds no depth, because the pointer level over the Function record is the isFnPtr flag itself; a pointer to a function pointer and `const` on the function pointer form are parser diagnostics, and `const` on a function pointer type is rejected at semantic analysis (E3003); deferred with the qualifier model | Design §16.10 | Implementation choice, recorded; forms deferred |
+| Function values | `&f` on a function or extern declaration; overload sets with one candidate only; a bare function name is a value when unambiguous | Design §4.5, §16.10 | Implementation choice, recorded |
+| Indirect calls | p(args) and (*p)(args); callee Invalid plus the target operand through every IR stage; LIR indirect Call with the ABI signature of the function pointer signature | Design §29-§33 (IR stage contracts) | Implementation choice, recorded |
+| Dereference of a function pointer | `(*p)` on a function pointer lowers to the operand value itself (the C family rule: a dereferenced function pointer denotes the function, so an indirect call consumes the value as its callee target); the LogicalIR Deref invariant applies to object pointees only | Design §16.10; C family rule | Implementation choice, recorded |
+| Function overloading | Same name with distinct parameter lists; viability = arity + implicit conversion; ranking is a two key lexicographic score: primary = fewest conversions of any kind (literal adaptation counts), secondary = fewest nonliteral conversions; a tie on both keys is ambiguity; identical signatures are rejected as duplicates; golden 345 pins that the total count orders first | Design §25 Phase 3 "overload resolution" | Implementation choice, recorded |
+| `auto` through calls | Infers the return type of the selected overload | Design §16.3 | Recorded extension of the v0.1 `auto` decision |
+| Operator overloading | Deferred: the §5.6 candidate form needs aggregate parameters passed by value and an implicit receiver, both deferred to the object model phase | Design §5.6 | Deferred, reason recorded |
+| Closures and lambdas | Deferred; the syntax remains OPEN | Design §14.1 | Deferred, OPEN preserved |
+| IR additive changes | LOp/HOpcode/SOp/MOpcode gain FnAddr; LOp gains DistinctDecl; indirect Call forms in every stage; stage verifiers extended | Design §28.5 (additive contract precedent) | Additive, implemented |
+| FnAddr dump vocabulary | The LogicalIR dump renders FnAddr in CamelCase, matching that stage's vocabulary (SymRead, VarDecl, Deref); the HIR, SoN, and MIR dumps render their function address nodes lowercase (`fnaddr`), matching their stage vocabularies; a dump surface decision with no semantic content | Design §28.6 (deterministic dumps) | Implementation choice, recorded |
+| Interpreter | Function pointer cells hold the raw FunctionId widened to the 64 bit pattern, and zero means null; distinct cells are sized by the representation | Test vehicle scope | Implementation choice, recorded (vehicle scope limitation) |
+| Type aliases in IR | No node: aliases are transparent and fully resolved by semantic analysis | Design §16.8 | Implementation choice, recorded |
+| Definite assignment slot vector | restoreAssigned restores the snapshot and keeps the slot vector sized in parallel with the symbol table (slots of symbols declared inside a branch stay zero filled); the v0.1 restore shrank the vector, symbols declared inside a branch desynced it, and the desynced access was a latent heap overflow found by the sanitizer validation run of the golden suite; recorded as a v0.1 fix carried into v0.3 | Wave 1 integration; IC23-PX §12.3 | Fixed |
+| backend.hpp standalone compile | The reserved interface header's unqualified lir, mir, and semantic references were qualified (ir::lir::LModule, ir::mir::MModule, semantic::AnalysisResult) after tests/check_headers.py found that it did not compile standalone; fixed by qualification only, with no interface change | IC23-PX §15.3; Design §46 (the reserved backend interface) | Fixed; interface unchanged |
+| Frame pointer register overlap | checkConsistency allows exactly the frame pointer register (rbp on the reference profile) to be both preserved under the SysV psABI §35.14 table and reserved as the frame pointer (§33.11/§37.3); any other such overlap remains an inconsistency | Design §35.14, §33.11, §37.3 | Fixed; descriptive integrity check |
+| Golden expectation corrections | Two golden expectations were corrected during integration: 344_fnptr arithmetic (the exit value of the three indirect call results) and 353_dump_logical_distinct (the strict distinct cast chain `41 as u64 as AccountID`, because a literal does not cross directly into a distinct type); test corrections, no language change | Wave 1 integration | Test correction, recorded |
+| Sanitizer evidence scope | The sanitizer validation build alone does not establish memory safety (IC23-PX §12.3): the golden suite must also run under that build; the v0.2 evidence table recorded the build only, and the v0.3 milestone records both the build and the sanitized run | IC23-PX §12.3 | Evidence note, recorded |
+| Function pointer conversions | Implicit conversion into a function pointer type is the null literal only; explicit `as` admits none (no signature crossing, no void* to function pointer, no function pointer to uintptr); comparisons follow the same conversion rule | Design §16.10 | Implementation choice, recorded |
+| Function pointer arithmetic | Arithmetic, indexing, and compound assignment on a function pointer value are rejected at semantic analysis (E3007): element scaling needs an object pointee | Design §16.5, §16.10 | Implementation choice, recorded |
+| Function pointer equality | `==` and `!=` are accepted within one function pointer type, or against null, only | Design §16.10 | Implementation choice, recorded |
+| Overloaded `main` | An overloaded `main` is rejected: the entry point must resolve uniquely | Design §38.8 | Implementation choice, recorded |
+| Builtin function values | Builtins have no function value: `&Malloc` and bare builtin names are rejected; only user and extern functions are addressable | Design §4.5, §6.2 | Implementation choice, recorded |
+| Array declarator counts | Declarator counts use the u32 count model, and a violating count is diagnostic E3015; a v0.2 era gap now recorded | Design §4.4; v0.2 arrays decision | Recorded; v0.2 era gap documented |
+| Distinct over distinct | Not constructed: the representation is unwrapped once at the declaration, so a distinct type whose representation is another distinct type uses the unwrapped representation | Design §16.8 | Implementation choice, recorded |
+| Alias and distinct target resolution | Targets resolve eagerly at the declaration; a forward target, declared later in the unit, is an unknown name | Design §16.8 | Implementation choice, recorded |
+| Generic expansion fixpoint | The depth limit 64 is implemented as 64 fixpoint rounds, one nesting level per round; nonconvergence is reported as E3013, a borrowed code, because no dedicated code exists | Design §16.9 | Implementation choice, recorded; dedicated diagnostic code OPEN |
+| Generic instance identity | The rendered instance name is the instance identity and the dedup key; inner arguments are instantiated before outer ones, so nested instance names render like `Box<struct Box<i32>>` | Design §16.9 | Implementation choice, recorded |
+| Generic declaration removal | Generic declarations are removed from the unit after expansion; an uninstantiated generic produces one Note and contributes no code | Design §16.9 | Implementation choice, recorded |
+| Generic misuse diagnostics | Not a generic: E3001; type argument arity mismatch: E3006; duplicate generic names and duplicate type parameters: E3002; missing explicit type arguments: E3001 | Design §16.9; diagnostics contract | Implementation choice, recorded |
+| const in generic substitution | Generic substitution drops const qualifiers today | Design §16.9 corner | OPEN; owner decision needed on const composition or rejection; no silent rule adopted |
+| LIR extern identities | LIR carries extern declarations as addressable function identities (LModule externFns, function table order), so `&extern` resolves in the pre-RA verifier; direct calls are unchanged | Design §33, §21.1 | Implementation choice, recorded |
+| HIR global initializers | HIR drops global initializers; the gap is visible with function pointer globals | Design §27.6 | Gap recorded; owner decision needed on a global initializer representation through the stages |
+| MIR pure node placement | Latest common dominator placement; dead pure nodes may be dropped; the SoN to MIR pass transition verifies indirect calls exactly and FnAddr by containment (drops are legal; fabrication and duplication are not) | Design §32; §28.5 | Implementation choice, recorded |
+| Distinct memory op layering | SoN computes the unwrapped representation size into the recorded accessSize/align; MIR carries it; the MIR local pinned scalar table does not unwrap distinct | Design §16.8, §31, §32 | Implementation choice, recorded |
+| ABI distinct handling | ABI pieces keep the source level (possibly distinct) type while class and size decisions use the unwrapped representation; an indirect call signature records no FunctionId | Design §35 | Implementation choice, recorded |
+| FnAddr LIR descriptor | The function identity lives in the callee field with zero explicit operand slots; the result class is GPR64; the final encoding is a pseudo mirroring global address materialization | Design §33 | Implementation choice, recorded |
+| 32 bit view reservations | Corrected: the ebp and esp views of the reserved rbp and rsp roots are reserved; edi was wrongly reserved and esp wrongly not | Design §34.2 | Fixed; descriptive table correction |
+| Indirect call runtime contract | An invalid indirect call target traps E6002; evaluation order is the callee value, then target resolution, then the arguments left to right | Design §16.10; interpreter trap taxonomy | Implementation choice, recorded |
+
+### v0.3 verification and validation status
+
+- The v0.3 milestone gates are: the strict build (`make`), the sanitizer
+  validation build (`make SAN=1`), the unit suite, the golden suite, the
+  lexer fuzz run, and the new standalone header compile check
+  (`make verify-headers`, tests/check_headers.py; IC23-PX §15.3 requires
+  headers to minimize unnecessary dependencies).
+- Gate results after the wave 2 review (recorded 2026-12-31; full tables
+  in docs/reports/wave1-v03.md and docs/reports/wave2-v03.md): strict build
+  and sanitizer build pass; unit suite 940 checks, 0 failures, 24 tests;
+  golden suite 91 of 91 cases under the plain build and under the sanitizer
+  build (the 71 wave 1 cases plus 20 wave 2 review cases; IC23-PX §12.3:
+  the build alone does not establish memory safety, so the suite must also
+  run sanitized); lexer fuzz 400 rounds, 0 failures, seed 20261222; header
+  check 20 of 20 headers compiling standalone; Z3 harness
+  (verification/z3/run_vcs.py) 8 of 8 VCs `unsat`, with candidate rows
+  appended to verification/ledger.md.
+- New Z3 obligation OB-DIST-001 (distinct layout equals the representation
+  layout for the pinned reference profile scalar table) discharged as `unsat`
+  candidate evidence by vc-0008; per IC23-PX §34.6 an `unsat` result never
+  sets PROVED, and the obligation stays IN_PROGRESS pending Lean
+  reconstruction.
+- No obligation is PROVED; the milestone is NOT release certified and does
+  not claim to be. See `verification/obligations.json` and
+  `verification/ledger.md`.
+- No performance claims are made; no benchmarks are certified
+  (IC23-PX §14, §22).

@@ -1,0 +1,20 @@
+// v0.3 generic struct (Design §16.9): Box<i32> is expanded into a concrete
+// composite named Box<i32>; field access is the ordinary member path, here
+// a write of the pointer field followed by a read through it.
+struct Box<T> {
+    T* data;
+};
+
+i32 main() {
+    Box<i32> b;
+    i32* p = Malloc(4) as i32*;
+    b.data = p;
+    *p = 21;
+    i32* q = b.data;
+    i32 v = *q + 1;
+    Free(p as void*);
+    if (v == 22) {
+        return 8;
+    }
+    return 1;
+}

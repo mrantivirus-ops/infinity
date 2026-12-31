@@ -1,0 +1,12 @@
+// v0.3 uninstantiated generic (Design §16.9, ledger row "Generic
+// functions"): `Unused` is never called with explicit type arguments, so
+// the generics pass removes it and reports a NOTE — not an error. The
+// program itself must still SUCCEED (exit 0); the note is informational
+// only and appears on stderr.
+T Unused<T>(T a) {
+    return a;
+}
+
+i32 main() {
+    return 0;
+}

@@ -39,7 +39,8 @@ namespace infinity::codegen {
 class InstructionSelector {
 public:
     virtual ~InstructionSelector() = default;
-    virtual std::unique_ptr<lir::LModule> select(const mir::MModule& input,
+    virtual std::unique_ptr<ir::lir::LModule> select(
+                                                const ir::mir::MModule& input,
                                                 const semantic::AnalysisResult&,
                                                 ir::TypeTable&,
                                                 const target::TargetMachine&,
@@ -63,7 +64,8 @@ public:
 class RegisterAllocator {
 public:
     virtual ~RegisterAllocator() = default;
-    virtual std::unique_ptr<lir::LModule> allocate(const lir::LModule& preRA,
+    virtual std::unique_ptr<ir::lir::LModule> allocate(
+                                                const ir::lir::LModule& preRA,
                                                    const target::TargetMachine&,
                                                    diag::DiagnosticEngine&) = 0;
 };

@@ -25,6 +25,13 @@ struct AstNode;
 // composite reference (`struct N` / `union N` / `enum N`; recorded v0.2
 // decision: bare-name type references are deferred with `type` aliases,
 // Design §16/§25 Phase 3), or `auto`. Postfix `*` depth applies uniformly.
+// v0.3: additionally a bare NAMED reference (type alias, distinct type,
+// or generic instance, Design §16.8/§16.9 proposals) optionally carrying
+// explicit type arguments (`Box<i32>`), or a function-pointer type
+// `ret(*)(params)` (Design §16.10; recorded v0.3 proposal: the C-family
+// postfix spelling). Named references resolve only to `type`/`distinct
+// declarations and generic instances; bare struct/union/enum tags still
+// require the elaborated form (recorded in docs/decisions.md).
 enum class CompositeRef : std::uint8_t { Struct, Union, Enum };
 
 struct AstTypeRef {
@@ -37,6 +44,19 @@ struct AstTypeRef {
     bool isCompositeRef{false};    // elaborated composite type reference
     CompositeRef compositeKind{CompositeRef::Struct};
     std::string compositeName;
+    // v0.3 named reference (`UserID`, `Box<i32>`): Design §16.8/§16.9.
+    // isNamed carries the spelled name; typeArgs holds the explicit type
+    // arguments when present (empty for a plain alias reference).
+    bool isNamed{false};
+    std::string namedName{};
+    std::vector<AstTypeRef> typeArgs{};
+    // v0.3 function-pointer type `ret(*)(params)` (Design §16.10): the
+    // return type is carried by this same ref (prim/composite/named parts
+    // and its own pointerDepth); fnParamTypes holds the parameter refs.
+    // pointerDepth of the OUTER ref must be 0 (the `(*)` is the pointer);
+    // `const` on a function-pointer type is a v0.3 diagnostic (recorded).
+    bool isFnPtr{false};
+    std::vector<AstTypeRef> fnParamTypes{};
 };
 
 enum class UnaryOp : std::uint8_t { Neg, Not, BitNot, Deref, AddrOf };
@@ -64,6 +84,9 @@ enum class AstKind : std::uint8_t {
     Member,      // `base.name` field access (recorded v0.2 decision; `->`
                  // deferred, `(*p).x` is the pointer form)
     StrLit, CharLit,
+    // v0.3 advanced type system (Design §16.8): transparent alias and
+    // nominal distinct type declarations (recorded as proposals).
+    TypeAliasDecl, DistinctTypeDecl,
 };
 
 struct AstNode {
@@ -98,6 +121,12 @@ struct FunctionDecl : AstNode {
     source::SourceSpan nameSpan{};
     std::vector<ParamDecl> params;
     std::unique_ptr<AstNode> body;  // Block
+    // v0.3 generic function (Design §16.9, PROPOSED; monomorphization is
+    // the documented recommended default): type parameter names in
+    // source order; empty = non-generic. Generic declarations are
+    // expanded into concrete instances before semantic analysis proper
+    // (compiler/semantic/generics.hpp; recorded in docs/decisions.md).
+    std::vector<std::string> genericParams;
 };
 
 struct GlobalVarDecl : AstNode {
@@ -121,6 +150,9 @@ struct StructDecl : AstNode {
     std::string name;
     source::SourceSpan nameSpan{};
     std::vector<FieldDecl> fields;
+    // v0.3 generic struct type parameters (Design §16.9, PROPOSED);
+    // expanded into concrete instantiations before semantic analysis.
+    std::vector<std::string> genericParams;
 };
 
 struct UnionDecl : AstNode {
@@ -151,6 +183,24 @@ struct ExternFnDecl : AstNode {
     std::string name;
     source::SourceSpan nameSpan{};
     std::vector<ParamDecl> params;
+};
+
+// v0.3 `type N = T;` (Design §16.8): transparent alias. `T` may be any
+// type reference including named/generic-instance/function-pointer
+// forms; the alias resolves to the aliased TypeId with no new identity.
+struct TypeAliasDecl : AstNode {
+    std::string name;
+    source::SourceSpan nameSpan{};
+    AstTypeRef target;
+};
+
+// v0.3 `distinct type N = T;` (Design §16.8): new nominal identity over the
+// representation `T`. Conversions between the distinct type and `T` are
+// explicit (`as`) in both directions; the layout equals `T`'s layout.
+struct DistinctTypeDecl : AstNode {
+    std::string name;
+    source::SourceSpan nameSpan{};
+    AstTypeRef target;
 };
 
 struct Block : AstNode {
@@ -233,8 +283,15 @@ struct CompoundAssign : AstNode {
 };
 
 struct Call : AstNode {
-    std::unique_ptr<AstNode> callee;  // Ident
+    // Callee expression: an Ident for direct function calls (resolved by
+    // name against the overload set), or any expression of function-
+    // pointer type for an indirect call (v0.3, Design §16.10: `p(args)`,
+    // `(*p)(args)`).
+    std::unique_ptr<AstNode> callee;
     std::vector<std::unique_ptr<AstNode>> args;
+    // v0.3 explicit instantiation type arguments `Name<i32>(args)`
+    // (Design §16.9). Empty for ordinary and deduction-resolved calls.
+    std::vector<AstTypeRef> explicitTypeArgs;
 };
 
 struct Index : AstNode {

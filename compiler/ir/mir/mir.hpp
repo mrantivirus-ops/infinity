@@ -36,10 +36,16 @@ enum class MOpcode : std::uint16_t {
                     // was resolved before MIR)
     PtrDiff,
     PtrToInt, IntToPtr,  // §32.9 pointer/integer conversion
+    FnAddr,         // v0.3: address of a named function as a value (§16.10).
+                    // callee is set; the result type is the function-pointer
+                    // type. Constant-like pure value (code identity).
     // Memory (§32.8: access type, size, alignment recorded)
     Alloca,
     Load, Store,
-    // Calls (§32.10: ABI-neutral, source-level callee + semantic args)
+    // Calls (§32.10: ABI-neutral, source-level callee + semantic args). A
+    // direct call sets callee; an indirect call through a function-pointer
+    // value (v0.3, §16.10) leaves callee Invalid and passes the target
+    // value as operands[0].
     Call,
 };
 

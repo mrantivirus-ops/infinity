@@ -1,0 +1,9 @@
+// Negative: `as` on a distinct value converts only between the distinct
+// type and its representation (u64); an unrelated target is a bad cast.
+distinct type AccountID = u64;
+
+i32 main() {
+    AccountID a = 41 as AccountID;
+    i32 small = a as i32;
+    return small;
+}

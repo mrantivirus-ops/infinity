@@ -64,6 +64,16 @@
 //     themselves carry the failure reasons (verification-result pattern of
 //     the LogicalIR verifier, §28.5).
 //
+//   - v0.3 (Design §16.8/§16.10, PROPOSED; recorded in docs/decisions.md):
+//     distinct inputs classify by their UNWRAPPED representation — the
+//     INTEGER/SSE class and the storage size of the repr — while the piece's
+//     sourceType keeps the source-level type for provenance. Function-pointer
+//     types are Pointer-kind values and classify exactly like any other
+//     pointer (§35.9: a plain code address on the GP bank). The §35.5
+//     classifier scope is unchanged: no by-value aggregates — a distinct
+//     over an aggregate is an aggregate for ABI purposes and is rejected
+//     upstream by the same diagnostics its representation would trigger.
+//
 // Determinism: every loop iterates in index order only and no unordered
 // container participates in any output-affecting path (§28.6 determinism).
 #include "compiler/abi/abi.hpp"
@@ -138,11 +148,21 @@ const char* pieceKindName(PieceLocationKind kind) noexcept {
 // (type_table.hpp contract), so the classifiers call types.isFloat rather
 // than inspecting the bare TypeId.
 
+// v0.3 §16.8: a distinct input classifies by its unwrapped representation
+// (§35.5: classification is a deterministic function of the source type's
+// representation). The ABI piece's sourceType keeps the source-level type
+// for provenance; only the class/size decisions run on the repr.
+TypeId reprOf(const TypeTable& types, TypeId type) {
+    return types.isDistinct(type) ? types.unwrapDistinct(type) : type;
+}
+
 // Scalar storage size under the profile's LP64 data model (§34.3): pointers
-// use pointerSize, primitives sizeOfScalar(prim). Used for stack-slot sizes.
+// use pointerSize (function pointers included: a fn-ptr value is a
+// Pointer-kind code address, §35.9), distinct scalars size as their repr,
+// and primitives sizeOfScalar(prim). Used for stack-slot sizes.
 std::uint32_t scalarSizeBytes(const TargetMachine& machine, const TypeTable& types,
                               TypeId type) {
-    const ir::TypeRecord& record = types.info(type);
+    const ir::TypeRecord& record = types.info(reprOf(types, type));
     if (record.kind == ir::TypeKind::Pointer) {
         return machine.pointerSize;
     }
@@ -174,7 +194,9 @@ EightByteClass windowClass(const AggregateDesc& agg, const TypeTable& types,
         if (!overlaps) {
             continue;
         }
-        if (!types.isFloat(member.type)) {
+        // v0.3 §16.8: the eight-byte class of a distinct member is the class
+        // of its unwrapped representation.
+        if (!types.isFloat(reprOf(types, member.type))) {
             return EightByteClass::Integer;
         }
         anyFloat = true;
@@ -182,13 +204,14 @@ EightByteClass windowClass(const AggregateDesc& agg, const TypeTable& types,
     return anyFloat ? EightByteClass::SSE : EightByteClass::Integer;
 }
 
-// Homogeneous float aggregate (§35.5): every member is a float scalar.
+// Homogeneous float aggregate (§35.5): every member is a float scalar —
+// distinct members by their unwrapped representation (§16.8).
 bool allMembersFloat(const AggregateDesc& agg, const TypeTable& types) {
     if (agg.members.empty()) {
         return false;
     }
     for (const AggregateMember& member : agg.members) {
-        if (!types.isFloat(member.type)) {
+        if (!types.isFloat(reprOf(types, member.type))) {
             return false;
         }
     }
@@ -281,10 +304,12 @@ ABIParamRecord classifyParamRecord(const TargetMachine& machine, const TypeTable
                                    const ABIDesc& param, BankState& state) {
     ABIParamRecord record;
     if (!param.isCompound) {
+        // v0.3 §16.8: bank and size decisions run on the unwrapped repr; the
+        // record's sourceType keeps the source-level (possibly distinct) type.
         record.argClass = ArgClass::DirectScalar;
         record.sourceType = param.scalar;
         record.pieces.push_back(placeArgumentValue(
-            machine, types.isFloat(param.scalar),
+            machine, types.isFloat(reprOf(types, param.scalar)),
             scalarSizeBytes(machine, types, param.scalar), param.scalar, state));
         return record;
     }
@@ -880,9 +905,13 @@ ABISignature classify(FunctionId function, [[maybe_unused]] const std::string& n
     BankState state;
     signature.params.reserve(params.size());
     for (const TypeId type : params) {
+        // §35.4 rules 1-2 on the representation: a fn-ptr type is a
+        // Pointer-kind value and classifies like any other pointer (§35.9);
+        // a distinct scalar classifies by its unwrapped repr (§16.8). The
+        // piece records the source-level type.
         signature.params.push_back(placeArgumentValue(
-            machine, types.isFloat(type), scalarSizeBytes(machine, types, type), type,
-            state));
+            machine, types.isFloat(reprOf(types, type)),
+            scalarSizeBytes(machine, types, type), type, state));
     }
 
     if (!types.isVoid(result)) {

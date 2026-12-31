@@ -1,0 +1,14 @@
+// Negative: distinct strictness at a PARAMETER boundary (Design §16.8,
+// ledger row "Distinct types": no implicit conversions out — a distinct
+// value does not cross into its representation's type at a call site).
+distinct type AccountID = u64;
+
+i32 Take(u64 v) {
+    return 1;
+}
+
+i32 main() {
+    u64 raw = 41;
+    AccountID a = raw as AccountID;
+    return Take(a);
+}

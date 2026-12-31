@@ -111,6 +111,11 @@ const char* assignName(AssignOp op) noexcept {
 // v0.2: composite references render in the elaborated spelling
 // (`struct N`, `union N`, `enum N`); postfix declarator dims render as
 // `dims=[3,4]` only when present (old dumps stay byte-identical).
+// v0.3 (additive): bare named references render by name with their type
+// arguments (`Box<i32>`); a function-pointer type renders in the recorded
+// source spelling `ret(*)(p1,p2)` — the return carrier (base + type
+// arguments + its pointer stars) followed by the parameter list. Const
+// decorations never apply to fn-ptr forms (the parser rejects them; recorded).
 void appendTypeRef(std::string& out, const AstTypeRef& type) {
     std::string text;
     if (type.isAuto) {
@@ -122,10 +127,38 @@ void appendTypeRef(std::string& out, const AstTypeRef& type) {
             case CompositeRef::Enum: text = "enum "; break;
         }
         text += type.compositeName;
+    } else if (type.isNamed) {
+        text = type.namedName;
+        if (!type.typeArgs.empty()) {
+            text += '<';
+            for (std::size_t i = 0; i < type.typeArgs.size(); ++i) {
+                if (i != 0) {
+                    text += ',';
+                }
+                std::string arg;
+                appendTypeRef(arg, type.typeArgs[i]);
+                text += arg;
+            }
+            text += '>';
+        }
     } else {
         text = primName(type.prim);
     }
     text.append(static_cast<std::size_t>(type.pointerDepth), '*');
+    if (type.isFnPtr) {
+        text += "(*)(";
+        for (std::size_t i = 0; i < type.fnParamTypes.size(); ++i) {
+            if (i != 0) {
+                text += ',';
+            }
+            std::string param;
+            appendTypeRef(param, type.fnParamTypes[i]);
+            text += param;
+        }
+        text += ')';
+        out += text;  // const does not apply to fn-ptr forms (rejected)
+        return;
+    }
     if (type.isConstPointer) {
         out += "const ";
     }
@@ -155,6 +188,38 @@ void appendDims(std::string& out, const std::vector<std::uint64_t>& dims) {
     out += ']';
 }
 
+// v0.3: generic parameter names render `generics=[T,U]`, present only when
+// the declaration is generic (old dumps stay byte-identical).
+void appendGenericParams(std::string& out, const std::vector<std::string>& names) {
+    if (names.empty()) {
+        return;
+    }
+    out += " generics=[";
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (i != 0) {
+            out += ',';
+        }
+        out += names[i];
+    }
+    out += ']';
+}
+
+// v0.3: explicit call type arguments render `typeArgs=[i32,u32]`, present
+// only when the call carries them (old dumps stay byte-identical).
+void appendTypeArgs(std::string& out, const std::vector<AstTypeRef>& args) {
+    if (args.empty()) {
+        return;
+    }
+    out += " typeArgs=[";
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (i != 0) {
+            out += ',';
+        }
+        appendTypeRef(out, args[i]);
+    }
+    out += ']';
+}
+
 void dumpNode(std::string& out, const AstNode& node, const source::SourceManager& manager,
               int depth) {
     appendIndent(out, depth);
@@ -175,6 +240,7 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             out += fn.name;
             out += " ret=";
             appendTypeRef(out, fn.returnType);
+            appendGenericParams(out, fn.genericParams);
             out += ' ';
             appendSpan(out, manager, fn.span);
             out += '\n';
@@ -395,7 +461,9 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
         }
         case AstKind::Call: {
             const auto& call = static_cast<const Call&>(node);
-            out += "Call ";
+            out += "Call";
+            appendTypeArgs(out, call.explicitTypeArgs);
+            out += ' ';
             appendSpan(out, manager, call.span);
             out += '\n';
             dumpNode(out, *call.callee, manager, depth + 1);
@@ -435,6 +503,7 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             const auto& record = static_cast<const StructDecl&>(node);
             out += "StructDecl name=";
             out += record.name;
+            appendGenericParams(out, record.genericParams);
             out += ' ';
             appendSpan(out, manager, record.span);
             out += '\n';
@@ -516,6 +585,31 @@ void dumpNode(std::string& out, const AstNode& node, const source::SourceManager
             appendSpan(out, manager, member.span);
             out += '\n';
             dumpNode(out, *member.base, manager, depth + 1);
+            return;
+        }
+        case AstKind::TypeAliasDecl: {
+            // v0.3 `type N = T;` (Design §16.8): transparent alias — no IR node.
+            const auto& alias = static_cast<const TypeAliasDecl&>(node);
+            out += "TypeAliasDecl name=";
+            out += alias.name;
+            out += " target=";
+            appendTypeRef(out, alias.target);
+            out += ' ';
+            appendSpan(out, manager, alias.span);
+            out += '\n';
+            return;
+        }
+        case AstKind::DistinctTypeDecl: {
+            // v0.3 `distinct type N = T;` (Design §16.8): nominal identity over
+            // the representation `T`.
+            const auto& distinct = static_cast<const DistinctTypeDecl&>(node);
+            out += "DistinctTypeDecl name=";
+            out += distinct.name;
+            out += " target=";
+            appendTypeRef(out, distinct.target);
+            out += ' ';
+            appendSpan(out, manager, distinct.span);
+            out += '\n';
             return;
         }
         case AstKind::StrLit: {

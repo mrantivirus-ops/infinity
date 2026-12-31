@@ -22,8 +22,26 @@
 //     For symbol places this repeats no address computation. For pointer/
 //     index places the v0.1 node set has no temporary-binding node, so the
 //     address expression appears twice in the graph; §29.5 single-evaluation
-//     materialization for those targets is deferred (recorded in
-//     docs/decisions.md style; see docs/reports/wave1-logicalir.md).
+//     materialization for those targets is deferred (a known v0.1
+//     limitation, not recorded as a decision row in docs/decisions.md).
+//
+// v0.3 additions (Design §16.8/§16.10, PROPOSED; recorded decisions):
+//   - DistinctTypeDecl lowers to one LOp::DistinctDecl node carrying the
+//     nominal Distinct TypeId; TypeAliasDecl lowers to NOTHING (transparent:
+//     semantic analysis resolves alias names to the aliased TypeId, so no
+//     information exists that LogicalIR must preserve; see logical_ir.hpp).
+//   - `&f` on a function name (operand Ident recorded in
+//     AnalysisResult::functionValues) lowers to LOp::FnAddr; a bare
+//     function-name Ident used as a value does too (it is the callee path
+//     of an indirect call through a function value).
+//   - Indirect calls (callee expression typed fn-ptr, call absent from
+//     resolvedCalls) keep the LOp::Call shape with function == Invalid and
+//     operands[0] = callee value, arguments after it in source evaluation
+//     order (§29.6).
+//   - Distinct TypeIds flow through SymRead/Assign/params/returns/Conv
+//     unchanged: identity is the TypeId itself, and CastAs distinct <->
+//     representation is an ordinary CastAs carrying the semantic
+//     ExplicitAs ConvRecord (§29.7). Layout unwrapping is downstream.
 #include "compiler/ir/logical/logical_ir.hpp"
 
 #include <charconv>
@@ -85,7 +103,7 @@ bool knownOp(LOp op) noexcept {
     switch (op) {
         case LOp::Module: case LOp::Function: case LOp::Param:
         case LOp::StructDecl: case LOp::UnionDecl: case LOp::EnumDecl:
-        case LOp::ExternFn:
+        case LOp::ExternFn: case LOp::DistinctDecl:
         case LOp::VarDecl: case LOp::GlobalDecl: case LOp::Assign:
         case LOp::ExprStmt: case LOp::If: case LOp::While: case LOp::For:
         case LOp::Block: case LOp::Return: case LOp::Break: case LOp::Continue:
@@ -94,6 +112,7 @@ bool knownOp(LOp op) noexcept {
         case LOp::PtrOffset: case LOp::PtrDiff: case LOp::Conv: case LOp::Unary:
         case LOp::Binary: case LOp::LogicalAnd: case LOp::LogicalOr:
         case LOp::Call: case LOp::CastAs: case LOp::Index: case LOp::Member:
+        case LOp::FnAddr:
             return true;
     }
     return false;
@@ -105,12 +124,12 @@ bool typedOp(LOp op) noexcept {
     switch (op) {
         case LOp::Function: case LOp::Param: case LOp::VarDecl: case LOp::GlobalDecl:
         case LOp::StructDecl: case LOp::UnionDecl: case LOp::EnumDecl:
-        case LOp::ExternFn:
+        case LOp::ExternFn: case LOp::DistinctDecl:
         case LOp::LitInt: case LOp::LitFloat: case LOp::LitBool: case LOp::LitNull:
         case LOp::SymRead: case LOp::AddrOf: case LOp::Deref: case LOp::PtrOffset:
         case LOp::PtrDiff: case LOp::Conv: case LOp::Unary: case LOp::Binary:
         case LOp::LogicalAnd: case LOp::LogicalOr: case LOp::Call: case LOp::CastAs:
-        case LOp::Index: case LOp::Member:
+        case LOp::Index: case LOp::Member: case LOp::FnAddr:
             return true;
         case LOp::Module: case LOp::Assign: case LOp::ExprStmt: case LOp::If:
         case LOp::While: case LOp::For: case LOp::Block: case LOp::Return:
@@ -160,6 +179,7 @@ std::string_view opName(LOp op) noexcept {
         case LOp::UnionDecl: return "UnionDecl";
         case LOp::EnumDecl: return "EnumDecl";
         case LOp::ExternFn: return "ExternFn";
+        case LOp::DistinctDecl: return "DistinctDecl";
         case LOp::VarDecl: return "VarDecl";
         case LOp::GlobalDecl: return "GlobalDecl";
         case LOp::Assign: return "Assign";
@@ -189,6 +209,7 @@ std::string_view opName(LOp op) noexcept {
         case LOp::CastAs: return "CastAs";
         case LOp::Index: return "Index";
         case LOp::Member: return "Member";
+        case LOp::FnAddr: return "FnAddr";
     }
     return "Unknown";
 }
@@ -379,6 +400,7 @@ private:
     NodeId buildGlobal(const frontend::GlobalVarDecl& decl);
     NodeId buildTypeDecl(const AstNode& decl);
     NodeId buildExternFn(const AstNode& decl);
+    NodeId buildDistinctDecl(const frontend::DistinctTypeDecl& decl);
     NodeId buildVarDecl(const AstNode& decl, LOp op);
     NodeId buildStmt(const AstNode* stmt);
     NodeId buildBlock(const frontend::Block& block);
@@ -390,6 +412,7 @@ private:
     NodeId buildAssign(const frontend::Assign& assign);
     NodeId buildCompoundAssign(const frontend::CompoundAssign& assign);
     NodeId buildCall(const frontend::Call& call);
+    NodeId buildIndirectCall(const frontend::Call& call);
     NodeId buildIndex(const frontend::Index& index);
     NodeId buildMember(const frontend::Member& member,
                        bool placeContext = false);
@@ -448,6 +471,17 @@ std::unique_ptr<LogicalModule> Builder::build() {
                 break;
             case AstKind::ExternFnDecl:
                 topLevel.push_back(buildExternFn(*decl));
+                break;
+            case AstKind::TypeAliasDecl:
+                // v0.3 transparent alias (§16.8): the alias resolves to the
+                // aliased TypeId with no new identity, so nothing remains
+                // that LogicalIR must preserve (logical_ir.hpp recorded
+                // decision). The name is gone from every later use.
+                break;
+            case AstKind::DistinctTypeDecl:
+                topLevel.push_back(
+                    buildDistinctDecl(
+                        static_cast<const frontend::DistinctTypeDecl&>(*decl)));
                 break;
             default:
                 fail(decl->span,
@@ -516,6 +550,35 @@ NodeId Builder::buildExternFn(const AstNode& decl) {
     node.op = LOp::ExternFn;
     node.type = info->returnType;
     node.function = info->id;
+    node.category = LValueCategory::Value;
+    node.span = decl.span;
+    return emit(std::move(node));
+}
+
+NodeId Builder::buildDistinctDecl(const frontend::DistinctTypeDecl& decl) {
+    // v0.3 distinct type declaration (§16.8): the node carries the nominal
+    // Distinct TypeId over its representation type; member identity is
+    // irrelevant (the TypeTable holds the repr link). Resolution goes
+    // through the AnalysisResult contract only: the declaration node's
+    // entry in declaredTypeIds when semantic analysis records it there,
+    // otherwise distinctTypes keyed by the declared name.
+    TypeId type{TypeId::Invalid};
+    const auto byNode = analysis_.declaredTypeIds.find(&decl);
+    if (byNode != analysis_.declaredTypeIds.end()) {
+        type = byNode->second;
+    } else {
+        const auto byName = analysis_.distinctTypes.find(decl.name);
+        if (byName != analysis_.distinctTypes.end()) {
+            type = byName->second;
+        }
+    }
+    if (!ir::valid(type)) {
+        fail(decl.span, "distinct type declaration has no resolved type identity");
+        return NodeId::Invalid;
+    }
+    LNode node;
+    node.op = LOp::DistinctDecl;
+    node.type = type;
     node.category = LValueCategory::Value;
     node.span = decl.span;
     return emit(std::move(node));
@@ -849,8 +912,10 @@ NodeId Builder::buildCompoundAssign(const frontend::CompoundAssign& assign) {
 NodeId Builder::buildCall(const frontend::Call& call) {
     const auto it = analysis_.resolvedCalls.find(&call);
     if (it == analysis_.resolvedCalls.end() || !ir::valid(it->second)) {
-        fail(call.span, "call was not resolved to a function");
-        return NodeId::Invalid;
+        // v0.3 (§16.10): an unresolved call whose callee expression is a
+        // fn-ptr value is an INDIRECT call; anything else keeps the v0.2
+        // unresolvable-call defect (same message, same failure).
+        return buildIndirectCall(call);
     }
     const semantic::FuncInfo* info = functionInfo(it->second);
     if (info == nullptr) {
@@ -872,6 +937,40 @@ NodeId Builder::buildCall(const frontend::Call& call) {
     node.op = LOp::Call;
     node.type = resultType;
     node.function = it->second;
+    node.operands = std::move(operands);
+    node.span = call.span;
+    return wrapConversion(emit(std::move(node)), &call);
+}
+
+NodeId Builder::buildIndirectCall(const frontend::Call& call) {
+    // v0.3 indirect call (§16.10; logical_ir.hpp Call contract): function
+    // stays Invalid and operands are [callee value, arguments...] with the
+    // callee value lowered first, preserving source left-to-right
+    // evaluation order (§29.6). The discriminator is the callee
+    // expression's checked fn-ptr type.
+    const auto typeIt = analysis_.nodeTypes.find(call.callee.get());
+    if (typeIt == analysis_.nodeTypes.end() || !ir::valid(typeIt->second) ||
+        !types_.isFnPtr(typeIt->second)) {
+        fail(call.span, "call was not resolved to a function");
+        return NodeId::Invalid;
+    }
+    const NodeId calleeValue = buildExpr(call.callee.get());
+    if (failed_) return NodeId::Invalid;
+    std::vector<NodeId> operands;
+    operands.push_back(calleeValue);
+    for (const std::unique_ptr<AstNode>& arg : call.args) {
+        operands.push_back(buildExpr(arg.get()));
+        if (failed_) return NodeId::Invalid;
+    }
+    TypeId resultType{};
+    if (!typeOf(&call, resultType)) {
+        return NodeId::Invalid;
+    }
+    LNode node;
+    node.op = LOp::Call;
+    node.type = resultType;
+    node.function = ir::FunctionId::Invalid;
+    node.category = LValueCategory::Value;
     node.operands = std::move(operands);
     node.span = call.span;
     return wrapConversion(emit(std::move(node)), &call);
@@ -937,6 +1036,21 @@ NodeId Builder::buildUnary(const frontend::Unary& unary) {
             if (failed_) return NodeId::Invalid;
             TypeId type{};
             if (!preDecayType(&unary, type)) return NodeId::Invalid;
+            // v0.3 deref-of-fnptr is an identity (§16.10, recorded): a
+            // function pointer cannot be dereferenced as an object (the
+            // Function pointee is not an object type), and C-family `(*p)`
+            // on a function pointer denotes the function itself. The
+            // discriminator is the OPERAND node's type — the same key the
+            // semantic rule uses (semantic.cpp UnaryOp::Deref tests the
+            // operand). Testing the checked result type instead would also
+            // collapse `*&p` (operand pointer-to-fn-ptr, result a fn-ptr
+            // type), which is a real load and must keep its Deref node.
+            // The dereference lowers to the operand value node itself,
+            // which already carries the fn-ptr type, so an indirect call
+            // can consume it as its callee target.
+            if (types_.isFnPtr(at(nodes_, pointer).type)) {
+                return wrapConversion(pointer, &unary);
+            }
             LNode node;
             node.op = LOp::Deref;
             node.type = type;
@@ -946,6 +1060,31 @@ NodeId Builder::buildUnary(const frontend::Unary& unary) {
             return wrapConversion(emit(std::move(node)), &unary);
         }
         case frontend::UnaryOp::AddrOf: {
+            // v0.3 `&f` on a function name (§16.10): when the operand Ident
+            // (looking through parentheses) is recorded in functionValues,
+            // the result is the function-pointer value — LOp::FnAddr with
+            // function = the referenced FunctionId and type = the node's
+            // checked fn-ptr type. An ordinary `&place` keeps the §29.5
+            // place path below unchanged.
+            const AstNode* valueOperand = unary.operand.get();
+            while (valueOperand != nullptr && valueOperand->kind == AstKind::Paren) {
+                valueOperand =
+                    static_cast<const frontend::Paren*>(valueOperand)->inner.get();
+            }
+            if (valueOperand != nullptr && valueOperand->kind == AstKind::Ident) {
+                const auto fv = analysis_.functionValues.find(valueOperand);
+                if (fv != analysis_.functionValues.end() && ir::valid(fv->second)) {
+                    TypeId type{};
+                    if (!typeOf(&unary, type)) return NodeId::Invalid;
+                    LNode node;
+                    node.op = LOp::FnAddr;
+                    node.function = fv->second;
+                    node.type = type;
+                    node.category = LValueCategory::Value;
+                    node.span = unary.span;
+                    return wrapConversion(emit(std::move(node)), &unary);
+                }
+            }
             // &place: the operand lowers in place context (§29.5).
             const NodeId place = buildPlace(unary.operand.get());
             if (failed_) return NodeId::Invalid;
@@ -1192,6 +1331,23 @@ NodeId Builder::buildExpr(const AstNode* expr) {
             // decision; §27.4 compile-time values are resolved by the
             // front end).
             if (analysis_.resolvedSymbols.find(expr) == analysis_.resolvedSymbols.end()) {
+                // v0.3: a function-name Ident used as a value (recorded in
+                // functionValues, §16.10) lowers to the function address
+                // (LOp::FnAddr); this is the callee-value path of an
+                // indirect call through a function value and the bare form
+                // of `&f`.
+                const auto fv = analysis_.functionValues.find(expr);
+                if (fv != analysis_.functionValues.end() && ir::valid(fv->second)) {
+                    TypeId type{};
+                    if (!typeOf(expr, type)) return NodeId::Invalid;
+                    LNode node;
+                    node.op = LOp::FnAddr;
+                    node.function = fv->second;
+                    node.type = type;
+                    node.category = LValueCategory::Value;
+                    node.span = ident.span;
+                    return wrapConversion(emit(std::move(node)), expr);
+                }
                 const auto enumIt = analysis_.enumConstants.find(ident.name);
                 if (enumIt != analysis_.enumConstants.end()) {
                     LNode node;
@@ -1544,6 +1700,23 @@ void Checker::checkNode(NodeId id) {
             }
             break;
         }
+        case LOp::DistinctDecl: {
+            // v0.3 distinct declaration (§16.8): a valid distinct-kind
+            // TypeId, no operands, module level only (module-level-ness is
+            // recoverable from the walk position: currentFunction_ is set
+            // only inside a Function subgraph).
+            if (!ir::valid(node.type) || !types_.isDistinct(node.type)) {
+                add(id, "distinct declaration type is not a distinct-kind TypeId");
+                break;
+            }
+            if (!node.operands.empty()) {
+                add(id, "distinct declaration must not have operands");
+            }
+            if (ir::valid(currentFunction_)) {
+                add(id, "distinct declaration appears inside a function (module level only)");
+            }
+            break;
+        }
         case LOp::VarDecl:
         case LOp::GlobalDecl: {
             if (!ir::valid(node.symbol)) {
@@ -1791,6 +1964,30 @@ void Checker::checkNode(NodeId id) {
             }
             break;
         }
+        case LOp::FnAddr: {
+            // v0.3 function address (§16.10): the function field is the
+            // whole value — no operands; the type is the fn-ptr value type;
+            // the category is Value.
+            if (!ir::valid(node.function)) {
+                add(id, "function-address node has no FunctionId");
+                break;
+            }
+            if (functionInfo(node.function) == nullptr) {
+                add(id, "function id " + std::to_string(raw(node.function)) +
+                            " does not resolve to a function (stale FunctionId)");
+                break;
+            }
+            if (ir::valid(node.type) && !types_.isFnPtr(node.type)) {
+                add(id, "function-address type is not a function-pointer type");
+            }
+            if (node.category != LValueCategory::Value) {
+                add(id, "function-address must be a value");
+            }
+            if (!node.operands.empty()) {
+                add(id, "function-address must not have operands");
+            }
+            break;
+        }
         case LOp::Deref:
         case LOp::Index: {
             if (node.operands.size() != 2 && node.op == LOp::Index) {
@@ -1801,9 +1998,10 @@ void Checker::checkNode(NodeId id) {
                 add(id, "dereference must have exactly one operand");
                 break;
             }
-            const std::size_t baseIndex = node.op == LOp::Deref ? 0 : 0;
-            checkValueOperand(id, baseIndex, node.op == LOp::Deref ? "dereferenced pointer" : "index base");
-            const LNode* base = operand(baseIndex);
+            checkValueOperand(id, 0,
+                              node.op == LOp::Deref ? "dereferenced pointer"
+                                                    : "index base");
+            const LNode* base = operand(0);
             if (base == nullptr) break;
             if (!ir::valid(base->type) || !types_.isPointer(base->type)) {
                 add(id, node.op == LOp::Deref ? "dereference operand must be a pointer value"
@@ -1811,6 +2009,22 @@ void Checker::checkNode(NodeId id) {
                 break;
             }
             const ir::TypeRecord& baseRecord = types_.info(base->type);
+            // v0.3 (§16.10 recorded contract; type_table.hpp): a fn-ptr's
+            // pointee "cannot be dereferenced as an object", so the base of
+            // a Deref/Index must be a pointer to an OBJECT type. A fn-ptr
+            // base must never appear (`(*p)` lowers to the identity, so a
+            // Deref/Index node with one is invalid pass output or a
+            // front-end defect), and a void pointee is `void*` (the front
+            // end rejects both its dereference and its indexing).
+            if (types_.isFnPtr(base->type)) {
+                add(id, node.op == LOp::Deref
+                            ? "dereference of a function pointer as an object (§16.10 identity lowering emits no Deref node)"
+                            : "index of a function pointer as an object (its pointee is not an object type)");
+            } else if (types_.isVoid(baseRecord.pointee)) {
+                add(id, node.op == LOp::Deref
+                            ? "dereference of 'void*' (its pointee is not an object type)"
+                            : "index of 'void*' (its pointee is not an object type)");
+            }
             if (ir::valid(node.type) && node.type != baseRecord.pointee) {
                 add(id, node.op == LOp::Deref
                             ? "dereference type must be the pointee type"
@@ -1897,10 +2111,8 @@ void Checker::checkNode(NodeId id) {
                 node.type != record.members[static_cast<std::size_t>(node.intImm)]) {
                 add(id, "member access type does not match the field type");
             }
-            if (node.category != LValueCategory::Value &&
-                !placeCapableOp(LOp::Member)) {
-                add(id, "member place category is invalid");
-            }
+            // Member is place-capable by construction (placeCapableOp), so
+            // only the base place-ness needs checking here.
             if (node.category != LValueCategory::Value &&
                 base->category == LValueCategory::Value) {
                 add(id, "member place requires a place base");
@@ -2018,7 +2230,50 @@ void Checker::checkNode(NodeId id) {
         }
         case LOp::Call: {
             if (!ir::valid(node.function)) {
-                add(id, "call has no resolved FunctionId");
+                // v0.3 indirect call (§16.10; logical_ir.hpp Call contract):
+                // operands[0] is the callee fn-ptr value and the signature
+                // is derived from its type. Direct calls keep the v0.2
+                // checks below unchanged.
+                if (node.operands.empty()) {
+                    add(id, "indirect call must carry its callee value as operand #1");
+                    break;
+                }
+                const LNode* callee = operand(0);
+                if (callee == nullptr) {
+                    break;  // stale operand already reported
+                }
+                checkValueOperand(id, 0, "indirect call target");
+                if (!ir::valid(callee->type) || !types_.isFnPtr(callee->type)) {
+                    add(id, "indirect call target must have a function-pointer type");
+                    break;
+                }
+                const std::vector<ir::TypeId> params =
+                    types_.fnPtrParams(callee->type);
+                if (node.operands.size() != params.size() + 1) {
+                    add(id, "indirect call argument count " +
+                                std::to_string(node.operands.size() - 1) +
+                                " does not match the function-pointer signature (" +
+                                std::to_string(params.size()) + " parameters)");
+                    break;
+                }
+                for (std::size_t i = 1; i < node.operands.size(); ++i) {
+                    checkValueOperand(id, i, "indirect call argument");
+                    // Same per-argument type check as a direct call: the
+                    // semantic layer's conversions are explicit Conv nodes,
+                    // so an argument type equal to the fn-ptr parameter type
+                    // is an invariant, not a re-derivation.
+                    const LNode* arg = operand(i);
+                    if (arg != nullptr && ir::valid(arg->type) &&
+                        arg->type != params[i - 1]) {
+                        add(id, "indirect call argument #" + std::to_string(i) +
+                                    " type does not match the function-pointer parameter type");
+                    }
+                }
+                if (ir::valid(node.type) &&
+                    node.type != types_.fnPtrReturn(callee->type)) {
+                    add(id, "indirect call result type does not match the "
+                            "function-pointer return type");
+                }
                 break;
             }
             const semantic::FuncInfo* info = functionInfo(node.function);
@@ -2239,7 +2494,31 @@ std::string dump(const LogicalModule& module, const ir::TypeTable& types) {
         out += '#';
         out += std::to_string(i + 1);
         out += ' ';
-        out += opName(node.op);
+        if (node.op == LOp::FnAddr) {
+            // v0.3 dump form: "FnAddr @f : fnptr-type". CamelCase matches
+            // this stage's dump vocabulary (SymRead, VarDecl, ...).
+            // The dump takes no AnalysisResult (header contract), so @f
+            // renders the numeric FunctionId; the fn-ptr type renders
+            // through TypeTable::toString.
+            out += "FnAddr @";
+            out += std::to_string(raw(node.function));
+            out += " : ";
+            out += types.toString(node.type);
+            out += " span=";
+            out += std::to_string(static_cast<std::uint32_t>(node.span.file));
+            out += ':';
+            out += std::to_string(node.span.offset);
+            out += ':';
+            out += std::to_string(node.span.length);
+            out += '\n';
+            continue;
+        }
+        if (node.op == LOp::Call && !ir::valid(node.function)) {
+            // v0.3 dump form: indirect call marker "call @<indirect>".
+            out += "call @<indirect>";
+        } else {
+            out += opName(node.op);
+        }
         if (ir::valid(node.type)) {
             out += " type=";
             out += types.toString(node.type);
@@ -2358,12 +2637,16 @@ VerificationResult verifyPassTransition(const LogicalModule& input,
 
     std::map<std::uint32_t, bool> outputFunctions;
     std::map<std::uint32_t, bool> outputGlobals;
+    std::map<std::uint32_t, bool> outputDistincts;  // v0.3 distinct TypeIds
     for (const LNode& node : output.nodes) {
         if (node.op == LOp::Function && ir::valid(node.function)) {
             outputFunctions[raw(node.function)] = true;
         }
         if (node.op == LOp::GlobalDecl && ir::valid(node.symbol)) {
             outputGlobals[raw(node.symbol)] = true;
+        }
+        if (node.op == LOp::DistinctDecl && ir::valid(node.type)) {
+            outputDistincts[static_cast<std::uint32_t>(node.type)] = true;
         }
     }
     for (const LNode& node : input.nodes) {
@@ -2376,6 +2659,16 @@ VerificationResult verifyPassTransition(const LogicalModule& input,
             outputGlobals.find(raw(node.symbol)) == outputGlobals.end()) {
             findings.push_back("module: global " + std::to_string(raw(node.symbol)) +
                                " of the input has no node in the output");
+        }
+        // v0.3: DistinctTypeDecl in the input must keep its DistinctDecl
+        // node in the output; the correspondence key is the distinct
+        // TypeId (the only identity the node carries).
+        if (node.op == LOp::DistinctDecl && ir::valid(node.type) &&
+            outputDistincts.find(static_cast<std::uint32_t>(node.type)) ==
+                outputDistincts.end()) {
+            findings.push_back("module: distinct type " +
+                               std::to_string(static_cast<std::uint32_t>(node.type)) +
+                               " of the input has no DistinctDecl node in the output");
         }
     }
 

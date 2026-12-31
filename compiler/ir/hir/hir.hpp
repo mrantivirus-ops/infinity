@@ -53,8 +53,15 @@ enum class HOpcode : std::uint16_t {
     // pointer to the struct; intImm is the member index; the result is a
     // pointer to the member type. Pure address computation.
     MemberAddr,
-    // Calls (§30.8: resolved callee FunctionId, semantic signature)
+    // Calls (§30.8: resolved callee FunctionId, semantic signature). A
+    // direct call sets `callee`; an indirect call through a function-
+    // pointer value (v0.3, §16.10) leaves callee Invalid and passes the
+    // target value as operands[0].
     Call,
+    // v0.3: address of a named function as a value (§16.10). callee is
+    // set; the result is a value of the function-pointer type. Pure
+    // address computation (code identity, no memory access).
+    FnAddr,
     // Structured control (§30.4)
     If,       // regions: then (regionA), else (regionB, optional)
     Loop,     // region: body (regionA)
@@ -139,9 +146,10 @@ struct HModule {
 
 // §28.5 verifier-framework entry points over ir::VerifierContext
 // (severity Ice; one report per finding; ALL findings collected). Added
-// additively to the tracked contract per the recorded wave-1 decision; see
-// docs/reports/wave1-hir.md. verifyFunction takes the owning module because
-// GlobalRef operations resolve their symbol against the module global table.
+// additively to the tracked contract per the recorded wave-1 decision
+// (docs/decisions.md, "Build-system and environment facts"). verifyFunction
+// takes the owning module because GlobalRef operations resolve their symbol
+// against the module global table.
 void verifyModule(const HModule&, const ir::TypeTable&,
                   const semantic::AnalysisResult&, const ir::VerifierContext&);
 void verifyFunction(const HModule&, const HFunction&, const ir::TypeTable&,

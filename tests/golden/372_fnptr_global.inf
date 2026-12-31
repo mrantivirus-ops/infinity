@@ -1,0 +1,14 @@
+// v0.3 function pointer stored in a GLOBAL and called (Design §16.10):
+// `g` is a zero-eligible global of fn-ptr type initialized with `&Add`;
+// the interpreter cell holds the function index (ledger row "Interpreter")
+// and the callee-position global read is an indirect call.
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32(*)(i32,i32) g = &Add;
+
+i32 main() {
+    i32 r = g(20, 22);
+    return r - 40;
+}

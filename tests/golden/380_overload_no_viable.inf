@@ -1,0 +1,16 @@
+// Negative: overload VIABILITY (Design §25 Phase 3, ledger row "Function
+// overloading": viability = arity + an implicit conversion per argument).
+// i32 variables have no implicit conversion to i64 (only literals adapt),
+// so neither candidate is viable for (i32, i32) — rejection, not a guess.
+i32 Mix(i32 a, i64 b) {
+    return 1;
+}
+
+i32 Mix(i64 a, i32 b) {
+    return 2;
+}
+
+i32 main() {
+    i32 x = 3;
+    return Mix(x, x);
+}

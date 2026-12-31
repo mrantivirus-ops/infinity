@@ -4,11 +4,17 @@
 // (const), §4.4/§16.5 (postfix pointers, void*, pointer arithmetic), §6.2
 // (Malloc/Realloc/Free), §16.2 (literal typing/inference), §27.4 (front-end
 // duties before LogicalIR), §29.4-29.7 (value categories, place/value
-// distinction, explicit conversion records), §38.8 (entry point).
-// Implementation choices for OPEN items are recorded in docs/decisions.md and
-// docs/reports/wave1-semantic.md (integer literal i32/u64 defaults, float
-// f64 default with f32 adaptation, lossless literal adaptation, pointer
-// subtraction i64, void* assignment, definite-assignment warning).
+// distinction, explicit conversion records), §38.8 (entry point). v0.3
+// additions (§25 Phase 3, advanced type system): §16.3 (auto infers the
+// selected overload's return type), §16.8 (type aliases and distinct types),
+// §16.10 (function-pointer types, function values, indirect calls), §4.5
+// (function values), §16.9 (generic instances reach this pass as concrete
+// declarations carrying rendered instance names such as "Maximum<i32>").
+// Implementation choices for OPEN items are recorded in the docs/decisions.md
+// ledgers (v0.1: integer literal i32/u64 defaults, float f64 default with
+// f32 adaptation, lossless literal adaptation, pointer subtraction i64,
+// void* assignment, definite-assignment warning; v0.3: the advanced type
+// system rows).
 // IC23-PX: no exceptions, RAII, strict diagnostics.
 #include "compiler/semantic/semantic.hpp"
 
@@ -40,6 +46,7 @@ using frontend::CastAs;
 using frontend::CharLit;
 using frontend::CompoundAssign;
 using frontend::Continue;
+using frontend::DistinctTypeDecl;
 using frontend::EnumDecl;
 using frontend::EnumeratorDecl;
 using frontend::ExprStmt;
@@ -61,6 +68,7 @@ using frontend::Return;
 using frontend::StrLit;
 using frontend::StructDecl;
 using frontend::TranslationUnit;
+using frontend::TypeAliasDecl;
 using frontend::Unary;
 using frontend::UnaryOp;
 using frontend::UnionDecl;
@@ -68,7 +76,6 @@ using frontend::VarDecl;
 using frontend::While;
 
 constexpr std::uint64_t kI32Max = 0x7FFFFFFFULL;               // 2^31 - 1
-constexpr std::uint64_t kI32NegBound = 1ULL << 31;             // 2^31
 constexpr std::uint64_t kI64NegBound = 1ULL << 63;             // 2^63
 constexpr std::uint64_t kF64ExactMax = 1ULL << 53;             // 2^53
 constexpr std::uint64_t kF32ExactMax = 1ULL << 24;             // 2^24
@@ -133,6 +140,10 @@ private:
         ir::SymbolId symbol{ir::SymbolId::Invalid};
         ir::FunctionId function{ir::FunctionId::Invalid};
         const EnumConstInfo* enumConst{nullptr};  // v0.2 enumerator
+        // v0.3: the name's overload set in declaration order when the name
+        // resolved into the function namespace. The set is stable (the map
+        // is node-based and never erased), so the pointer stays valid.
+        const std::vector<ir::FunctionId>* overloads{nullptr};
     };
 
     // Lexical lookup: innermost variable scope outward, then enumerator
@@ -161,6 +172,10 @@ private:
             out.found = true;
             out.isVar = false;
             out.function = fn->second;
+            const auto set = overloadSets_.find(name);
+            if (set != overloadSets_.end()) {
+                out.overloads = &set->second;
+            }
         }
         return out;
     }
@@ -169,9 +184,50 @@ private:
     // Resolves a source type reference to a TypeId. Composite references
     // resolve through the declared-type registry; unknown names are
     // diagnosed. v0.2: `span` locates the diagnostic.
+    // v0.3: a bare NAMED reference resolves through the alias/distinct
+    // registry (Design §16.8; alias first, then distinct; bare composite
+    // tags are still not accepted — the elaborated form is required,
+    // recorded in docs/decisions.md), and a function-pointer reference
+    // `ret(*)(params)` builds the structural Function record plus the one
+    // pointer level over it (Design §16.10).
     ir::TypeId resolveTypeRef(const AstTypeRef& ref, source::SourceSpan span) {
+        if (ref.isFnPtr) {
+            return resolveFnPtrRef(ref, span);
+        }
+        return resolveBaseRef(ref, span);
+    }
+
+    // The non-function-pointer part of a type reference: primitive, named,
+    // or elaborated composite base plus postfix pointer depth.
+    ir::TypeId resolveBaseRef(const AstTypeRef& ref, source::SourceSpan span) {
         ir::TypeId base = ir::TypeId::Invalid;
-        if (ref.isCompositeRef) {
+        if (ref.isNamed) {
+            // v0.3 named reference (§16.8). Type arguments reaching semantic
+            // analysis mean the generics pass did not rewrite the
+            // instantiation: real generic references carry explicit type
+            // arguments and are expanded into concrete declarations before
+            // this pass (§16.9, compiler/semantic/generics.hpp), so this is
+            // an unknown name.
+            if (!ref.typeArgs.empty()) {
+                errorAt(diag::DiagCode::SemanticUnknownName, span,
+                        "generic instantiation '" + ref.namedName +
+                            "<...>' must name a generic; real instantiations "
+                            "are rewritten by the generics pass");
+                return ir::TypeId::Invalid;
+            }
+            const auto alias = typeAliases_.find(ref.namedName);
+            if (alias != typeAliases_.end()) {
+                base = alias->second;  // transparent: no new identity
+            } else {
+                const auto distinct = distinctTypes_.find(ref.namedName);
+                if (distinct == distinctTypes_.end()) {
+                    errorAt(diag::DiagCode::SemanticUnknownName, span,
+                            "unknown type '" + ref.namedName + "'");
+                    return ir::TypeId::Invalid;
+                }
+                base = distinct->second;
+            }
+        } else if (ref.isCompositeRef) {
             const auto it = compositeTypes_.find(ref.compositeName);
             if (it == compositeTypes_.end()) {
                 errorAt(diag::DiagCode::SemanticUnknownName, span,
@@ -190,10 +246,49 @@ private:
         return base;
     }
 
+    // v0.3 function-pointer type `ret(*)(params)` (Design §16.10, recorded):
+    // the reference carries the return type in its own prim/named/composite
+    // parts and pointerDepth (the `(*)` itself contributes the one pointer
+    // level added here); fnParamTypes resolve recursively — parameters may
+    // themselves be named or function-pointer references.
+    ir::TypeId resolveFnPtrRef(const AstTypeRef& ref, source::SourceSpan span) {
+        // `const` on a function-pointer type is a recorded v0.3 diagnostic
+        // (the ast.hpp contract; the parser also rejects it — belt and
+        // braces).
+        if (ref.isConst || ref.isConstPointer) {
+            errorAt(diag::DiagCode::SemanticTypeMismatch, span,
+                    "'const' cannot qualify a function-pointer type");
+            return ir::TypeId::Invalid;
+        }
+        const ir::TypeId ret = resolveBaseRef(ref, span);
+        if (ret == ir::TypeId::Invalid) {
+            return ir::TypeId::Invalid;
+        }
+        // The v0.2 by-value aggregate restriction covers fn-ptr signatures
+        // exactly as function declarations (recorded).
+        rejectAggregateByValue(ret, span, "function-pointer return type");
+        std::vector<ir::TypeId> params;
+        params.reserve(ref.fnParamTypes.size());
+        for (const AstTypeRef& param : ref.fnParamTypes) {
+            const ir::TypeId pt = resolveTypeRef(param, param.span);
+            if (pt == ir::TypeId::Invalid) {
+                return ir::TypeId::Invalid;
+            }
+            rejectAggregateByValue(pt, param.span,
+                                   "function-pointer parameter type");
+            params.push_back(pt);
+        }
+        const ir::TypeId fn = types_.functionType(ret, params);
+        // The fn-ptr VALUE type: one (never const-pointee) pointer over the
+        // structurally interned Function record; identical `ret(*)(params)`
+        // spellings and identical function signatures intern to one TypeId.
+        return types_.pointerTo(fn, false);
+    }
+
     // Applies postfix array declarator dims (Design §4.4:
     // `i32 m[4][5]` is array 4 of array 5 of i32). Counts must be in
     // [1, 2^32-1]; total-size overflow is detected later by the layout
-    // service's u32 saturation rule (recorded in docs/decisions.md).
+    // service's u32 saturation rule (v0.2 implementation choice).
     ir::TypeId applyDims(ir::TypeId base, const std::vector<std::uint64_t>& dims,
                          source::SourceSpan span) {
         if (dims.empty()) {
@@ -219,9 +314,16 @@ private:
         return types_.isStruct(t) || types_.isUnion(t) || types_.isArray(t);
     }
 
+    // v0.3 (recorded): a distinct type whose representation is an aggregate
+    // falls under the same by-value restriction — the wrapper layout unwraps
+    // and gains no by-value ABI right.
+    bool isAggregateRepr(ir::TypeId t) const {
+        return isAggregate(types_.isDistinct(t) ? types_.unwrapDistinct(t) : t);
+    }
+
     void rejectAggregateByValue(ir::TypeId t, source::SourceSpan span,
                                 const std::string& context) {
-        if (isAggregate(t)) {
+        if (isAggregateRepr(t)) {
             errorAt(diag::DiagCode::SemanticAggregateByValue, span,
                     context + ": aggregate type '" + typeName(t) +
                         "' is not passed by value in the v0.2 subset; use a "
@@ -349,7 +451,27 @@ private:
         if (from == to) {
             return true;  // identity: no conversion node needed
         }
+        // v0.3 §16.10 (recorded): a function-pointer value converts
+        // implicitly only to the identical signature; the void*/qualification
+        // rules below are object-pointer rules and do not apply to it. The
+        // null literal is the one adaptation (it types as void* but is a
+        // valid empty fn-ptr value).
+        if (types_.isFnPtr(from) || types_.isFnPtr(to)) {
+            if (node->kind == AstKind::NullLit && types_.isFnPtr(to) &&
+                types_.isPointerToVoid(from)) {
+                result_->conversions[node] =
+                    ConvRecord{from, to, ConvKind::VoidPtrToObjPtr};
+                return true;
+            }
+            errorAt(failCode, node->span,
+                    context + ": cannot convert from '" + typeName(from) +
+                        "' to '" + typeName(to) + "'");
+            return false;
+        }
         // Literal adaptation (docs/decisions.md literal rows).
+        // v0.3 §16.8 (recorded): none of these paths reach a distinct type —
+        // intFits/intExactInFloat answer only primitive targets — so distinct
+        // values mix with NOTHING implicitly, not even literals.
         if (node->kind == AstKind::FloatLit) {
             const ir::TypeRecord& rec = types_.info(to);
             if (rec.kind == ir::TypeKind::Prim && rec.prim == ir::PrimKind::F32) {
@@ -400,9 +522,23 @@ private:
     // pointer conversions including integer-pointer via uintptr). v0.2:
     // enum <-> integer conversions are explicit (nominal types never
     // implicitly mix with integers, recorded decision).
+    // v0.3 §16.8 (recorded): a distinct type crosses only to/from its own
+    // representation; another distinct or any unrelated type is a bad
+    // cast. v0.3 §16.10 (recorded): an `as` on a function-pointer type is
+    // legal only between identical signatures (same TypeId) — fn-ptrs take
+    // neither the object-pointer nor the uintptr casts.
     bool validAsCast(ir::TypeId from, ir::TypeId to) const {
         if (from == to) {
             return true;
+        }
+        if (types_.isDistinct(from)) {
+            return to == types_.unwrapDistinct(from);
+        }
+        if (types_.isDistinct(to)) {
+            return from == types_.unwrapDistinct(to);
+        }
+        if (types_.isFnPtr(from) || types_.isFnPtr(to)) {
+            return false;  // not the identical TypeId (excluded above)
         }
         const bool fromNum = types_.isIntegral(from) || types_.isFloat(from) ||
                              types_.isEnum(from);
@@ -454,6 +590,16 @@ private:
     bool declareGlobalName(const std::string& name, source::SourceSpan span);
     bool declareTypeName(const std::string& name, source::SourceSpan span);
 
+    // ---- v0.3 registration ------------------------------------------------
+    // `type N = T;` and `distinct type N = T;` declarations (Design §16.8)
+    // plus the overload-set registration shared by functions and externs
+    // (Design §25 Phase 3).
+    void registerTypeNames();
+    bool declareNamedType(const std::string& name, source::SourceSpan span);
+    bool declareFunctionName(const std::string& name,
+                            const std::vector<ir::TypeId>& paramTypes,
+                            source::SourceSpan span, ir::FunctionId id);
+
     // ---- pass B/C: checking ----------------------------------------------
     void checkGlobalInit(const GlobalVarDecl& g);
     void analyzeBody(const FunctionDecl& fn);
@@ -463,6 +609,13 @@ private:
     void analyzeIf(const If& node);
     void analyzeWhile(const While& node);
     void analyzeFor(const For& node);
+    // Restores the pre-branch definite-assignment bits WITHOUT shrinking
+    // the slot vector parallel to symbols_: symbols declared inside the
+    // branch are dead (their scope is popped) but their slots must stay
+    // tracked so a later addSymbol write stays in bounds (an out-of-bounds
+    // write is a hard defect, IC23-PX §12.1). Fixes the v0.1 latent heap
+    // overflow found by the sanitizer validation build (IC23-PX §12.3).
+    void restoreAssigned(const std::vector<char>& before);
     void checkReturn(const Return& node);
 
     ir::TypeId analyzeExpr(const AstNode* node, bool suppressUninitRead = false,
@@ -478,6 +631,25 @@ private:
     ir::TypeId analyzeMember(const Member& node);
     ir::TypeId analyzeCast(const CastAs& node);
     ir::TypeId analyzeCondition(const AstNode* cond);
+
+    // ---- v0.3 checking helpers ---------------------------------------------
+    // The function-pointer value type of a signature (pointer over the
+    // structurally interned Function record); Invalid when the signature
+    // is incomplete (already diagnosed).
+    ir::TypeId fnPtrTypeFor(const FuncInfo& fn) const;
+    // Pure (non-emitting) twin of checkConversion's accept set, used for
+    // overload viability and ranking; must agree with it exactly.
+    std::optional<ConvKind> implicitConvKind(const AstNode* node, ir::TypeId from,
+                                            ir::TypeId to) const;
+    // An indirect call whose callee expression already checked to the
+    // fn-ptr type `fnPtr` (Design §16.10). Does NOT enter resolvedCalls —
+    // the LogicalIR builder and interpreter distinguish an indirect call
+    // exactly by that absence.
+    ir::TypeId checkIndirectCall(const Call& node, ir::TypeId fnPtr);
+    // Overload resolution for a multi-candidate name (Design §25 Phase 3;
+    // docs/decisions.md v0.3 ledger).
+    ir::TypeId resolveOverload(const Call& node, const Ident& callee,
+                               const std::vector<ir::FunctionId>& candidates);
 
     // v0.2: array-to-pointer decay (Design §4.4) applied where an
     // expression's value is consumed. Assignment targets pass asPlace and
@@ -514,6 +686,16 @@ private:
     std::unordered_map<std::string, ir::SymbolId> stringDedup_;  // bytes -> symbol
     std::uint32_t stringCount_{0};
 
+    // v0.3 advanced type system state (mirrors into result_):
+    // transparent aliases, nominal distinct types, overload sets in
+    // declaration order (functionNames_ keeps the FIRST candidate of each
+    // name for the v0.2 lookup contract), and the alias/distinct name
+    // spans for duplicate notes.
+    std::unordered_map<std::string, ir::TypeId> typeAliases_;
+    std::unordered_map<std::string, ir::TypeId> distinctTypes_;
+    std::unordered_map<std::string, std::vector<ir::FunctionId>> overloadSets_;
+    std::unordered_map<std::string, source::SourceSpan> namedTypeSpans_;
+
     ir::TypeId currentReturn_{ir::TypeId::Invalid};
     int loopDepth_{0};
     // v0.2: set while analyzing a plain-assignment target. The base place
@@ -543,6 +725,7 @@ void Analyzer::registerBuiltins() {
         const ir::FunctionId id = info.id;
         result_->functions.push_back(std::move(info));
         functionNames_.emplace(name, id);
+        overloadSets_[name].push_back(id);
     };
     add("Malloc", voidStar, {sizeT});
     add("Realloc", voidStar, {voidStar, sizeT});
@@ -589,6 +772,120 @@ bool Analyzer::declareTypeName(const std::string& name, source::SourceSpan span)
         return false;
     }
     return true;
+}
+
+// v0.3 (Design §16.8, recorded): type aliases and distinct types share one
+// ordinary type-name namespace — the namespace a bare named reference looks
+// up — which is separate from the composite tag namespace (C-family rule,
+// same as v0.2 tags). A duplicate name in this namespace is a redefinition.
+bool Analyzer::declareNamedType(const std::string& name, source::SourceSpan span) {
+    const auto prev = namedTypeSpans_.find(name);
+    if (prev != namedTypeSpans_.end()) {
+        std::vector<diag::DiagnosticNote> notes;
+        notes.push_back({prev->second, "previous type declaration here"});
+        errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                "redefinition of type '" + name + "'", std::move(notes));
+        return false;
+    }
+    namedTypeSpans_.emplace(name, span);
+    return true;
+}
+
+// v0.3 overload registration (Design §25 Phase 3; docs/decisions.md v0.3
+// ledger): same-name functions/externs with distinct parameter lists are
+// legal overloads. An identical parameter list is a duplicate declaration.
+// Ordinary identifiers (global variables, enumerators) still collide with
+// function names, and §6.2 builtin names stay reserved exactly as in v0.2
+// (a user function or extern may not take a builtin name).
+bool Analyzer::declareFunctionName(const std::string& name,
+                                   const std::vector<ir::TypeId>& paramTypes,
+                                   source::SourceSpan span, ir::FunctionId id) {
+    const auto var = scopes_[0].vars.find(name);
+    if (var != scopes_[0].vars.end()) {
+        std::vector<diag::DiagnosticNote> notes;
+        notes.push_back({symbol(var->second).span, "previous definition here"});
+        errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                "redefinition of '" + name + "'", std::move(notes));
+        return false;
+    }
+    // v0.2: enumerators are ordinary identifiers (recorded decision).
+    const auto en = result_->enumConstants.find(name);
+    if (en != result_->enumConstants.end()) {
+        errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                "redefinition of enumerator '" + name + "'");
+        return false;
+    }
+    std::vector<ir::FunctionId>& set = overloadSets_[name];
+    if (!set.empty()) {
+        if (functionById(set.front()).isBuiltin) {
+            // §6.2 LOCKED names are reserved (v0.2 rule preserved).
+            std::vector<diag::DiagnosticNote> notes;
+            notes.push_back(
+                {functionById(set.front()).span, "previous definition here"});
+            errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                    "redefinition of '" + name + "'", std::move(notes));
+            return false;
+        }
+        for (const ir::FunctionId existing : set) {
+            if (functionById(existing).paramTypes == paramTypes) {
+                std::vector<diag::DiagnosticNote> notes;
+                notes.push_back(
+                    {functionById(existing).span, "previous declaration here"});
+                errorAt(diag::DiagCode::SemanticDuplicateDefinition, span,
+                        "redefinition of '" + name +
+                            "': identical parameter list already declared",
+                        std::move(notes));
+                return false;
+            }
+        }
+    }
+    set.push_back(id);
+    return true;
+}
+
+// v0.3 (Design §16.8): top-level `type N = T;` and `distinct type N = T;`
+// declarations, in source order. Both resolve their target EAGERLY at its
+// declaration — a forward target (an alias or distinct type declared later)
+// is an unknown name (recorded); composite tags are already registered by
+// registerCompositeNames, so `type P = struct Point;` works wherever Point
+// is declared. An alias adds no TypeId (transparent); a distinct type
+// declares one nominal Distinct record over its representation (unwrapped
+// once per the type-table contract) and is node-keyed into declaredTypeIds
+// for the LogicalIR DistinctDecl builder.
+void Analyzer::registerTypeNames() {
+    for (const auto& decl : unit_.decls) {
+        if (decl == nullptr) {
+            continue;
+        }
+        if (decl->kind == AstKind::TypeAliasDecl) {
+            const auto& alias = static_cast<const TypeAliasDecl&>(*decl);
+            if (!declareNamedType(alias.name, alias.nameSpan)) {
+                continue;  // duplicate name; already diagnosed
+            }
+            const ir::TypeId target = resolveTypeRef(alias.target, alias.nameSpan);
+            if (target == ir::TypeId::Invalid) {
+                continue;  // unknown/invalid target; already diagnosed
+            }
+            typeAliases_.emplace(alias.name, target);
+            result_->typeAliases.emplace(alias.name, target);
+        } else if (decl->kind == AstKind::DistinctTypeDecl) {
+            const auto& distinct = static_cast<const DistinctTypeDecl&>(*decl);
+            if (!declareNamedType(distinct.name, distinct.nameSpan)) {
+                continue;  // duplicate name; already diagnosed
+            }
+            ir::TypeId repr = resolveTypeRef(distinct.target, distinct.nameSpan);
+            if (repr == ir::TypeId::Invalid) {
+                continue;  // unknown/invalid representation; already diagnosed
+            }
+            // Distinct-over-distinct is not constructed in v0.3: the
+            // representation is unwrapped once (type-table contract).
+            repr = types_.unwrapDistinct(repr);
+            const ir::TypeId id = types_.declareDistinct(distinct.name, repr);
+            distinctTypes_.emplace(distinct.name, id);
+            result_->distinctTypes.emplace(distinct.name, id);
+            result_->declaredTypeIds.emplace(decl.get(), id);
+        }
+    }
 }
 
 void Analyzer::registerCompositeNames() {
@@ -784,14 +1081,14 @@ void Analyzer::registerExterns() {
             ir::FunctionId(static_cast<std::uint32_t>(result_->functions.size() + 1));
         info.name = e.name;
         info.returnType = ret;
-        info.paramTypes = std::move(paramTypes);
+        info.paramTypes = paramTypes;  // copy: overload checks need it after
         info.paramNames = std::move(paramNames);
         info.decl = nullptr;
         info.span = e.nameSpan;
         info.isExtern = true;
         const ir::FunctionId id = info.id;
         result_->functions.push_back(std::move(info));
-        if (declareGlobalName(e.name, e.nameSpan)) {
+        if (declareFunctionName(e.name, paramTypes, e.nameSpan, id)) {
             functionNames_.emplace(e.name, id);
         }
     }
@@ -857,14 +1154,18 @@ void Analyzer::registerFunction(const FunctionDecl& fn) {
         ir::FunctionId(static_cast<std::uint32_t>(result_->functions.size() + 1));
     info.name = fn.name;
     info.returnType = ret;
-    info.paramTypes = std::move(paramTypes);
+    info.paramTypes = paramTypes;  // copy: overload checks need it after
     info.paramNames = std::move(paramNames);
     info.decl = &fn;
     info.span = fn.nameSpan;
+    // v0.3 §16.9 (recorded): a monomorphized generic instance carries the
+    // rendered instance name ("Maximum<i32>"); a plain identifier never
+    // contains '<'. Instances have unique names and never overload.
+    info.isInstantiation = fn.name.find('<') != std::string::npos;
     const ir::FunctionId id = info.id;
     result_->functions.push_back(std::move(info));
     userFunctions_.emplace_back(&fn, id);
-    if (declareGlobalName(fn.name, fn.nameSpan)) {
+    if (declareFunctionName(fn.name, paramTypes, fn.nameSpan, id)) {
         functionNames_.emplace(fn.name, id);
     }
 }
@@ -880,9 +1181,10 @@ void Analyzer::registerGlobal(const GlobalVarDecl& g) {
     } else {
         type = resolveTypeRef(g.type, g.nameSpan);
         type = applyDims(type, g.arrayDims, g.nameSpan);
-        if (type != ir::TypeId::Invalid && isAggregate(type) && g.init != nullptr) {
+        if (type != ir::TypeId::Invalid && isAggregateRepr(type) && g.init != nullptr) {
             // Recorded v0.2 restriction: aggregate initializers are not in
-            // the subset; aggregate globals are zero-initialized.
+            // the subset; aggregate globals are zero-initialized. v0.3: a
+            // distinct over an aggregate is the same restriction (recorded).
             errorAt(diag::DiagCode::SemanticTypeMismatch, g.nameSpan,
                     "aggregate global '" + g.name +
                         "' cannot have an initializer in the v0.2 subset");
@@ -996,9 +1298,10 @@ void Analyzer::declareLocal(const VarDecl& decl) {
         type = resolveTypeRef(decl.type, decl.nameSpan);
         type = applyDims(type, decl.arrayDims, decl.nameSpan);
         if (hasInit) {
-            if (type != ir::TypeId::Invalid && isAggregate(type)) {
+            if (type != ir::TypeId::Invalid && isAggregateRepr(type)) {
                 // Recorded v0.2 restriction: aggregate initializers are not
-                // in the subset; assign members/elements individually.
+                // in the subset; assign members/elements individually. v0.3:
+                // a distinct over an aggregate is the same restriction.
                 errorAt(diag::DiagCode::SemanticTypeMismatch, decl.nameSpan,
                         "aggregate '" + decl.name +
                             "' cannot have an initializer in the v0.2 subset");
@@ -1029,6 +1332,18 @@ void Analyzer::declareLocal(const VarDecl& decl) {
     result_->declaredVars[&decl] = symbol(sym);
 }
 
+void Analyzer::restoreAssigned(const std::vector<char>& before) {
+    const std::size_t n =
+        before.size() < assigned_.size() ? before.size() : assigned_.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        assigned_[i] = before[i];
+    }
+    // Slots for symbols declared inside the branch: their scope is popped
+    // and the values are dead; keep them zero-filled and sized to stay
+    // parallel to symbols_.
+    assigned_.resize(symbols_.size(), 0);
+}
+
 void Analyzer::analyzeIf(const If& node) {
     analyzeCondition(node.condition.get());
     const std::vector<char> before = assigned_;
@@ -1036,19 +1351,20 @@ void Analyzer::analyzeIf(const If& node) {
         analyzeStatement(*node.thenBranch);
     }
     const std::vector<char> afterThen = assigned_;
-    assigned_ = before;
+    restoreAssigned(before);
     if (node.elseBranch != nullptr) {
         analyzeStatement(*node.elseBranch);
     }
-    // Assigned after the if only when assigned on both paths. Variables
+    // Assigned after the if only when assigned on both paths. Symbols
     // declared inside a branch are out of scope afterwards, so only the
-    // common prefix of the two states participates in the merge.
+    // slots that existed before the if participate in the merge.
     const std::size_t common =
-        assigned_.size() < afterThen.size() ? assigned_.size() : afterThen.size();
+        before.size() < assigned_.size() ? before.size() : assigned_.size();
     for (std::size_t i = 0; i < common; ++i) {
-        assigned_[i] =
-            static_cast<char>(assigned_[i] != 0 && afterThen[i] != 0 ? 1 : 0);
+        assigned_[i] = static_cast<char>(
+            assigned_[i] != 0 && afterThen[i] != 0 ? 1 : 0);
     }
+    assigned_.resize(symbols_.size(), 0);
 }
 
 void Analyzer::analyzeWhile(const While& node) {
@@ -1060,7 +1376,7 @@ void Analyzer::analyzeWhile(const While& node) {
     }
     --loopDepth_;
     // Conservative: the body may execute zero times.
-    assigned_ = before;
+    restoreAssigned(before);
 }
 
 void Analyzer::analyzeFor(const For& node) {
@@ -1077,7 +1393,7 @@ void Analyzer::analyzeFor(const For& node) {
         analyzeStatement(*node.body);
     }
     --loopDepth_;
-    assigned_ = before;
+    restoreAssigned(before);
     if (node.step != nullptr) {
         analyzeExpr(node.step.get());
     }
@@ -1097,7 +1413,11 @@ void Analyzer::checkReturn(const Return& node) {
         if (vt == ir::TypeId::Invalid) {
             return;
         }
-        if (types_.isStruct(vt) || types_.isUnion(vt)) {
+        // v0.3: a distinct over a struct/union is returned like its
+        // representation (the by-value aggregate restriction unwraps).
+        const ir::TypeId vtRepr =
+            types_.isDistinct(vt) ? types_.unwrapDistinct(vt) : vt;
+        if (types_.isStruct(vtRepr) || types_.isUnion(vtRepr)) {
             // Arrays decayed to pointers by the rvalue rule; aggregates
             // by value are outside the v0.2 subset (recorded restriction).
             errorAt(diag::DiagCode::SemanticAggregateByValue, node.span,
@@ -1140,8 +1460,9 @@ void Analyzer::analyzeStatement(const AstNode& stmt) {
             break;
         case AstKind::Break:
             if (loopDepth_ == 0) {
-                // No v0.1 DiagCode exists for misplaced control transfers;
-                // documented contract gap (see docs/reports/wave1-semantic.md).
+                // No dedicated DiagCode exists for misplaced control
+                // transfers in the diagnostics contract; E3007 carries the
+                // message (v0.1 contract gap).
                 errorAt(diag::DiagCode::SemanticBadOperandType, stmt.span,
                         "'break' outside of a loop");
             }
@@ -1232,8 +1553,41 @@ ir::TypeId Analyzer::analyzeIdent(const Ident& node, bool suppressUninitRead) {
         setNode(&node, found.enumConst->enumType, ValueCategory::Value);
         return found.enumConst->enumType;
     }
-    // Function name in value position: function values are outside the v0.1
-    // subset (documented in docs/reports/wave1-semantic.md).
+    // v0.3 function values (Design §4.5/§16.10, recorded in
+    // docs/decisions.md): a bare function name in value position is that
+    // function's address when the name is unambiguous. Builtins keep the
+    // v0.1 restriction — §6.2 LOCKED names have no declaration whose address
+    // could be taken.
+    if (found.overloads != nullptr &&
+        !functionById(found.overloads->front()).isBuiltin) {
+        if (found.overloads->size() > 1) {
+            std::vector<diag::DiagnosticNote> notes;
+            for (const ir::FunctionId cand : *found.overloads) {
+                notes.push_back({functionById(cand).span, "candidate declared here"});
+            }
+            errorAt(diag::DiagCode::SemanticAmbiguousOverload, node.span,
+                    "'" + node.name +
+                        "' is overloaded; a function value requires a unique "
+                        "candidate",
+                    std::move(notes));
+            setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+            return ir::TypeId::Invalid;
+        }
+        const ir::TypeId fnPtr = fnPtrTypeFor(functionById(found.overloads->front()));
+        if (fnPtr == ir::TypeId::Invalid) {
+            // Incomplete signature; already diagnosed.
+            setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+            return ir::TypeId::Invalid;
+        }
+        // Keyed by the Ident itself: the IR builder and interpreter look a
+        // function value up by exactly this node.
+        result_->functionValues[&node] = found.overloads->front();
+        setNode(&node, fnPtr, ValueCategory::Value);
+        return fnPtr;
+    }
+    // Function name in value position: the v0.3 function-value rule covers
+    // user functions and externs; builtins keep the v0.1 restriction (§6.2
+    // LOCKED names have no declaration to address).
     errorAt(diag::DiagCode::SemanticTypeMismatch, node.span,
             "'" + node.name + "' is a function and cannot be used as a value");
     setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
@@ -1316,6 +1670,13 @@ ir::TypeId Analyzer::analyzeUnary(const Unary& node) {
             setNode(&node, t, ValueCategory::Value);
             return t;
         case UnaryOp::Deref: {
+            // v0.3 §16.10 (the C rule, recorded): dereferencing a function
+            // pointer yields the function pointer itself, so `(*p)(args)`
+            // types the callee as p's own fn-ptr type — an indirect call.
+            if (types_.isFnPtr(t)) {
+                setNode(&node, t, ValueCategory::Value);
+                return t;
+            }
             if (!types_.isPointer(t)) {
                 errorAt(diag::DiagCode::SemanticBadOperandType, node.span,
                         "cannot dereference non-pointer type '" + typeName(t) + "'");
@@ -1335,6 +1696,41 @@ ir::TypeId Analyzer::analyzeUnary(const Unary& node) {
             return rec.pointee;
         }
         case UnaryOp::AddrOf: {
+            // v0.3 §4.5/§16.10 (recorded): `&f` where f names a function or
+            // extern declaration is the function-pointer VALUE of f's
+            // signature. Builtins are excluded (§6.2 LOCKED names have no
+            // declaration to address; the v0.1 behavior is kept for them).
+            // The IR builder and interpreter unwrap parentheses identically,
+            // so the functionValues entry is keyed by the unwrapped Ident
+            // (the same node analyzeIdent typed as the fn-ptr value while
+            // analyzing the operand); consumers read the Unary node's type.
+            // An overloaded name cannot reach this branch: analyzeIdent
+            // returns Invalid for it and the Invalid-operand check above
+            // exits first, so the single-candidate path below is the only
+            // live one.
+            const AstNode* valueOperand = node.operand.get();
+            while (valueOperand != nullptr && valueOperand->kind == AstKind::Paren) {
+                valueOperand =
+                    static_cast<const Paren*>(valueOperand)->inner.get();
+            }
+            if (valueOperand != nullptr && valueOperand->kind == AstKind::Ident) {
+                const auto* valueIdent = static_cast<const Ident*>(valueOperand);
+                const Found found = lookup(valueIdent->name);
+                if (found.found && !found.isVar && found.enumConst == nullptr &&
+                    found.overloads != nullptr &&
+                    !functionById(found.overloads->front()).isBuiltin) {
+                    const ir::TypeId fnPtr =
+                        fnPtrTypeFor(functionById(found.overloads->front()));
+                    if (fnPtr == ir::TypeId::Invalid) {
+                        // Incomplete signature; already diagnosed.
+                        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+                        return ir::TypeId::Invalid;
+                    }
+                    result_->functionValues[valueIdent] = found.overloads->front();
+                    setNode(&node, fnPtr, ValueCategory::Value);
+                    return fnPtr;
+                }
+            }
             const auto catIt = result_->nodeCategories.find(operand);
             const bool isPlace =
                 catIt != result_->nodeCategories.end() &&
@@ -1404,6 +1800,16 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
 
     // Pointer arithmetic (Design §4.4: element-scaled; any integral index).
     if (isAdd || isSub) {
+        // v0.3 §16.5/§16.10: element scaling requires an object pointee; a
+        // function pointer's pointee record has no size and cannot be
+        // dereferenced as an object (type-table contract), so fn-ptr
+        // operands are rejected here. Letting them through surfaces later
+        // as defect-class E4001/E4002 lowering failures instead of a
+        // semantic diagnostic.
+        if (types_.isFnPtr(lt) || types_.isFnPtr(rt)) {
+            return bad("pointer arithmetic requires an object pointer, got '" +
+                       typeName(types_.isFnPtr(lt) ? lt : rt) + "'");
+        }
         if (types_.isPointer(lt) && types_.isPointer(rt)) {
             if (isSub && lt == rt) {
                 // Pointer subtraction result type (docs/decisions.md: i64).
@@ -1436,14 +1842,19 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
             return b;
         }
         if (bothPtr && cmpEq) {
-            if (types_.isPointerToVoid(lt)) {
+            // v0.3 §16.10: the null literal is the one void* -> fn-ptr
+            // adaptation (the same rule as checkConversion); any other
+            // void* expression compares only against object pointers.
+            if (types_.isPointerToVoid(lt) &&
+                (lhsNode->kind == AstKind::NullLit || !types_.isFnPtr(rt))) {
                 result_->conversions[lhsNode] =
                     ConvRecord{lt, rt, ConvKind::VoidPtrToObjPtr};
                 const ir::TypeId b = types_.prim(ir::PrimKind::Bool);
                 setNode(&node, b, ValueCategory::Value);
                 return b;
             }
-            if (types_.isPointerToVoid(rt)) {
+            if (types_.isPointerToVoid(rt) &&
+                (rhsNode->kind == AstKind::NullLit || !types_.isFnPtr(lt))) {
                 result_->conversions[rhsNode] =
                     ConvRecord{rt, lt, ConvKind::VoidPtrToObjPtr};
                 const ir::TypeId b = types_.prim(ir::PrimKind::Bool);
@@ -1479,9 +1890,19 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
         setNode(&node, b, ValueCategory::Value);
         return b;
     }
+    // v0.3 §16.8 (recorded): the same nominal rule for distinct types —
+    // equality between values of one distinct identity; anything else takes
+    // an explicit `as` to/from the representation first. Arithmetic on
+    // distinct values is rejected by the numeric checks below (exact
+    // TypeId equality or an explicit cast, never adaptation).
+    if (cmpEq && types_.isDistinct(lt) && lt == rt) {
+        const ir::TypeId b = types_.prim(ir::PrimKind::Bool);
+        setNode(&node, b, ValueCategory::Value);
+        return b;
+    }
     // Remaining operators: scalar operands. Literal-like operands adapt to
-    // the other side's scalar type when lossless (docs/decisions.md rule
-    // extended to operator context; recorded in the report).
+    // the other side's scalar type when lossless (the recorded literal
+    // rows' initialization/assignment rule, extended to operator context).
     if (cmpEq && types_.isBool(lt) && types_.isBool(rt)) {
         setNode(&node, lt, ValueCategory::Value);  // bool == bool
         return lt;
@@ -1501,7 +1922,6 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
         return bad("operands have different types '" + typeName(lt) + "' and '" +
                    typeName(rt) + "'; use an explicit 'as' cast");
     }
-    const bool floatOp = types_.isFloat(lt);
     const bool integralOp = types_.isIntegral(lt);
     const bool bitwise = node.op == BinaryOp::BitAnd || node.op == BinaryOp::BitOr ||
                          node.op == BinaryOp::BitXor;
@@ -1515,7 +1935,6 @@ ir::TypeId Analyzer::analyzeBinary(const Binary& node) {
         setNode(&node, b, ValueCategory::Value);
         return b;
     }
-    (void)floatOp;
     setNode(&node, lt, ValueCategory::Value);
     return lt;
 }
@@ -1541,17 +1960,17 @@ ir::TypeId Analyzer::analyzeAssign(const Assign& node) {
     inAssignTarget_ = savedAssignTarget;
     const ir::TypeId valueType = analyzeExpr(node.value.get());
     if (targetType == ir::TypeId::Invalid || valueType == ir::TypeId::Invalid) {
-        setNode(&node, targetType == ir::TypeId::Invalid ? ir::TypeId::Invalid
-                                                         : targetType,
-                ValueCategory::Value);
+        setNode(&node, targetType, ValueCategory::Value);
         if (targetType != ir::TypeId::Invalid) {
             markAssigned(target);
         }
         return targetType;
     }
-    if (isAggregate(targetType)) {
+    if (isAggregateRepr(targetType)) {
         // Recorded v0.2 restriction: aggregate assignment (including array
-        // assignment) is not in the subset; element/member stores only.
+        // assignment) is not in the subset; element/member stores only. v0.3:
+        // a distinct over an aggregate is the same restriction (recorded) —
+        // the wrapper must not smuggle whole-aggregate copies past it.
         errorAt(diag::DiagCode::SemanticAggregateByValue, target->span,
                 "cannot assign to an aggregate of type '" + typeName(targetType) +
                     "' in the v0.2 subset");
@@ -1627,8 +2046,16 @@ ir::TypeId Analyzer::analyzeCompoundAssign(const CompoundAssign& node) {
     const bool bitwise = node.op == AssignOp::BitAnd || node.op == AssignOp::BitOr ||
                          node.op == AssignOp::BitXor;
     const bool rem = node.op == AssignOp::Rem;
-    const bool mulDiv = node.op == AssignOp::Mul || node.op == AssignOp::Div;
     if (addSub && types_.isPointer(targetType)) {
+        // Same object-pointee rule as binary pointer arithmetic (v0.3
+        // §16.5/§16.10): a fn-ptr target would otherwise lower as a
+        // defect-class binary (E4001), not a semantic rejection.
+        if (types_.isFnPtr(targetType)) {
+            opError("pointer arithmetic requires an object pointer, got '" +
+                    typeName(targetType) + "'");
+            setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+            return ir::TypeId::Invalid;
+        }
         if (!types_.isIntegral(valueType)) {
             opError("pointer arithmetic requires an integral operand, got '" +
                     typeName(valueType) + "'");
@@ -1672,56 +2099,95 @@ ir::TypeId Analyzer::analyzeCompoundAssign(const CompoundAssign& node) {
                     typeName(valueTy) + "'");
         }
     }
-    (void)mulDiv;
     markAssigned(target);
     setNode(&node, targetType, ValueCategory::Value);
     return targetType;
 }
 
-ir::TypeId Analyzer::analyzeCall(const Call& node) {
-    const AstNode* callee = node.callee.get();
-    if (callee == nullptr || callee->kind != AstKind::Ident) {
-        errorAt(diag::DiagCode::SemanticNotCallable, node.span,
-                "callee is not a name");
-        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+ir::TypeId Analyzer::fnPtrTypeFor(const FuncInfo& fn) const {
+    // v0.3 (Design §16.10): the function-pointer value type of a signature —
+    // one pointer over the structurally interned Function record — so `&f`
+    // and a matching `ret(*)(params)` declaration share one TypeId.
+    if (fn.returnType == ir::TypeId::Invalid) {
         return ir::TypeId::Invalid;
     }
-    const auto* calleeIdent = static_cast<const Ident*>(callee);
-    const Found found = lookup(calleeIdent->name);
-    if (!found.found) {
-        errorAt(diag::DiagCode::SemanticUnknownName, callee->span,
-                "'" + calleeIdent->name + "' is not declared");
-        // Still check arguments for further diagnostics.
-        for (const auto& arg : node.args) {
-            analyzeExpr(arg.get());
+    for (const ir::TypeId param : fn.paramTypes) {
+        if (param == ir::TypeId::Invalid) {
+            return ir::TypeId::Invalid;
         }
-        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
-        return ir::TypeId::Invalid;
     }
-    if (found.isVar) {
-        result_->resolvedSymbols[callee] = found.symbol;
-        errorAt(diag::DiagCode::SemanticNotCallable, callee->span,
-                "'" + calleeIdent->name + "' is not a function");
-        for (const auto& arg : node.args) {
-            analyzeExpr(arg.get());
+    return types_.pointerTo(types_.functionType(fn.returnType, fn.paramTypes), false);
+}
+
+std::optional<ConvKind> Analyzer::implicitConvKind(const AstNode* node, ir::TypeId from,
+                                                 ir::TypeId to) const {
+    // Pure (non-emitting) twin of checkConversion's accept set for overload
+    // viability and ranking; it must agree with checkConversion exactly —
+    // a viable candidate never fails the recorded check at selection time.
+    if (from == ir::TypeId::Invalid || to == ir::TypeId::Invalid) {
+        return ConvKind::Identity;  // already diagnosed; avoid cascades
+    }
+    if (from == to) {
+        return ConvKind::Identity;
+    }
+    if (types_.isFnPtr(from) || types_.isFnPtr(to)) {
+        // Same guard as checkConversion: only the null literal adapts.
+        if (node->kind == AstKind::NullLit && types_.isFnPtr(to) &&
+            types_.isPointerToVoid(from)) {
+            return ConvKind::VoidPtrToObjPtr;
         }
-        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
-        return ir::TypeId::Invalid;
+        return std::nullopt;
     }
-    const FuncInfo& fn = functionById(found.function);
-    result_->resolvedCalls[&node] = fn.id;
-    if (node.args.size() != fn.paramTypes.size()) {
-        std::vector<diag::DiagnosticNote> notes;
-        notes.push_back({fn.span, "'" + fn.name + "' declared here"});
+    if (node->kind == AstKind::FloatLit) {
+        const ir::TypeRecord& rec = types_.info(to);
+        if (rec.kind == ir::TypeKind::Prim && rec.prim == ir::PrimKind::F32) {
+            return ConvKind::LiteralAdapt;
+        }
+    }
+    if (const auto lit = literalOf(node)) {
+        if (types_.isIntegral(to) && intFits(lit->value, lit->negated, to)) {
+            return ConvKind::LiteralAdapt;
+        }
+        if (intExactInFloat(lit->value, to)) {
+            return ConvKind::LiteralAdapt;
+        }
+    }
+    if (types_.isPointer(from) && types_.isPointer(to)) {
+        if (types_.isPointerToVoid(from)) {
+            return ConvKind::VoidPtrToObjPtr;
+        }
+        if (types_.isPointerToVoid(to)) {
+            return ConvKind::Identity;
+        }
+        const ir::TypeRecord& fr = types_.info(from);
+        const ir::TypeRecord& tr = types_.info(to);
+        if (!fr.pointeeConst && tr.pointeeConst && fr.pointee == tr.pointee) {
+            return ConvKind::Qualification;
+        }
+    }
+    return std::nullopt;
+}
+
+ir::TypeId Analyzer::checkIndirectCall(const Call& node, ir::TypeId fnPtr) {
+    // v0.3 §16.10 (recorded): an indirect call through a callee expression
+    // that already checked to the fn-ptr type `fnPtr` (a `p(args)` variable,
+    // a `(*p)(args)` deref, or a bare function value). Verifies the arity
+    // and each argument's implicit conversion (existing rules), records the
+    // per-argument conversions (§29.7), types the Call node with the
+    // signature's return (void included), and does NOT enter resolvedCalls —
+    // the LogicalIR builder and the interpreter distinguish an indirect
+    // call exactly by that absence.
+    const ir::TypeId ret = types_.fnPtrReturn(fnPtr);
+    const std::vector<ir::TypeId> params = types_.fnPtrParams(fnPtr);
+    if (node.args.size() != params.size()) {
         errorAt(diag::DiagCode::SemanticArgCount, node.span,
-                "call to '" + fn.name + "' expects " +
-                    std::to_string(fn.paramTypes.size()) + " argument(s), got " +
-                    std::to_string(node.args.size()),
-                std::move(notes));
+                "indirect call through '" + typeName(fnPtr) + "' expects " +
+                    std::to_string(params.size()) + " argument(s), got " +
+                    std::to_string(node.args.size()));
     }
-    // Arguments evaluate left to right (§29.6; recorded in the report).
+    // Arguments evaluate left to right (§29.6).
     const std::size_t count =
-        node.args.size() < fn.paramTypes.size() ? node.args.size() : fn.paramTypes.size();
+        node.args.size() < params.size() ? node.args.size() : params.size();
     for (std::size_t i = 0; i < node.args.size(); ++i) {
         const ir::TypeId at = analyzeExpr(node.args[i].get());
         if (at != ir::TypeId::Invalid &&
@@ -1733,14 +2199,276 @@ ir::TypeId Analyzer::analyzeCall(const Call& node) {
                     "subset; pass a pointer");
         }
         if (i < count) {
-            checkConversion(node.args[i].get(), at, fn.paramTypes[i],
+            checkConversion(node.args[i].get(), at, params[i],
+                            "passing argument " + std::to_string(i + 1) +
+                                " through '" + typeName(fnPtr) + "'",
+                            diag::DiagCode::SemanticTypeMismatch);
+        }
+    }
+    setNode(&node, ret, ValueCategory::Value);
+    return ret;
+}
+
+ir::TypeId Analyzer::resolveOverload(const Call& node, const Ident& callee,
+                                    const std::vector<ir::FunctionId>& candidates) {
+    // v0.3 overload resolution (Design §25 Phase 3; docs/decisions.md v0.3
+    // ledger, recorded): arity first; viability = an implicit conversion
+    // exists for every argument; ranking = the exact-match preference first
+    // (fewest conversions of ANY kind, literal adaptation included), then the
+    // fewest non-literal conversions (VoidPtrToObjPtr, Qualification, and
+    // ArrayToPointer each count one; Identity and LiteralAdapt are free).
+    // A unique best is selected and its per-argument conversions recorded;
+    // a tie is ambiguity, never a guess.
+    struct Scored {
+        ir::FunctionId id;
+        std::size_t conversions;  // any non-Identity conversion
+        std::size_t nonLiteral;    // non-Identity, non-LiteralAdapt
+    };
+    // Arguments evaluate left to right (§29.6) BEFORE selection: viability
+    // and ranking need their checked types.
+    std::vector<ir::TypeId> argTypes(node.args.size(), ir::TypeId::Invalid);
+    bool anyInvalid = false;
+    for (std::size_t i = 0; i < node.args.size(); ++i) {
+        argTypes[i] = analyzeExpr(node.args[i].get());
+        if (argTypes[i] == ir::TypeId::Invalid) {
+            anyInvalid = true;
+        } else if (types_.isStruct(argTypes[i]) || types_.isUnion(argTypes[i])) {
+            // Arrays decayed to pointers above; structs/unions by value are
+            // outside the v0.2 subset (recorded restriction).
+            errorAt(diag::DiagCode::SemanticAggregateByValue, node.args[i]->span,
+                    "cannot pass '" + typeName(argTypes[i]) + "' by value in the "
+                    "v0.2 subset; pass a pointer");
+        }
+    }
+    std::vector<ir::FunctionId> arityMatched;
+    for (const ir::FunctionId cand : candidates) {
+        if (functionById(cand).paramTypes.size() == node.args.size()) {
+            arityMatched.push_back(cand);
+        }
+    }
+    if (arityMatched.empty()) {
+        std::vector<diag::DiagnosticNote> notes;
+        for (const ir::FunctionId cand : candidates) {
+            notes.push_back({functionById(cand).span, "candidate declared here"});
+        }
+        errorAt(diag::DiagCode::SemanticArgCount, node.span,
+                "no overload of '" + callee.name + "' takes " +
+                    std::to_string(node.args.size()) + " argument(s)",
+                std::move(notes));
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    if (anyInvalid) {
+        // An argument expression is already diagnosed; mirror the v0.2
+        // single-candidate behavior (resolve against the first arity-matched
+        // candidate so the body checks continue, conversions skip Invalid).
+        const ir::FunctionId selected = arityMatched.front();
+        const FuncInfo& fn = functionById(selected);
+        result_->resolvedCalls[&node] = fn.id;
+        for (std::size_t i = 0; i < node.args.size(); ++i) {
+            checkConversion(node.args[i].get(), argTypes[i], fn.paramTypes[i],
                             "passing argument " + std::to_string(i + 1) + " to '" +
                                 fn.name + "'",
                             diag::DiagCode::SemanticTypeMismatch);
         }
+        setNode(&node, fn.returnType, ValueCategory::Value);
+        return fn.returnType;
+    }
+    std::vector<Scored> viable;
+    for (const ir::FunctionId cand : arityMatched) {
+        const std::vector<ir::TypeId>& params = functionById(cand).paramTypes;
+        std::size_t conversions = 0;
+        std::size_t nonLiteral = 0;
+        bool ok = true;
+        for (std::size_t i = 0; i < node.args.size(); ++i) {
+            const std::optional<ConvKind> kind =
+                implicitConvKind(node.args[i].get(), argTypes[i], params[i]);
+            if (!kind.has_value()) {
+                ok = false;
+                break;
+            }
+            if (*kind != ConvKind::Identity) {
+                ++conversions;
+                if (*kind != ConvKind::LiteralAdapt) {
+                    ++nonLiteral;
+                }
+            }
+        }
+        if (ok) {
+            viable.push_back(Scored{cand, conversions, nonLiteral});
+        }
+    }
+    if (viable.empty()) {
+        std::vector<diag::DiagnosticNote> notes;
+        for (const ir::FunctionId cand : arityMatched) {
+            notes.push_back({functionById(cand).span, "candidate declared here"});
+        }
+        errorAt(diag::DiagCode::SemanticNotCallable, node.span,
+                "no overload of '" + callee.name +
+                    "' is viable for the argument types",
+                std::move(notes));
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    // Lexicographic minimum of (conversions, nonLiteral) — the exact-match
+    // preference first, then the fewest non-literal conversions.
+    std::size_t bestConversions = viable.front().conversions;
+    std::size_t bestNonLiteral = viable.front().nonLiteral;
+    for (const Scored& s : viable) {
+        if (std::make_pair(s.conversions, s.nonLiteral) <
+            std::make_pair(bestConversions, bestNonLiteral)) {
+            bestConversions = s.conversions;
+            bestNonLiteral = s.nonLiteral;
+        }
+    }
+    std::vector<ir::FunctionId> best;
+    for (const Scored& s : viable) {
+        if (s.conversions == bestConversions && s.nonLiteral == bestNonLiteral) {
+            best.push_back(s.id);
+        }
+    }
+    if (best.size() > 1) {
+        std::vector<diag::DiagnosticNote> notes;
+        for (const ir::FunctionId cand : best) {
+            notes.push_back({functionById(cand).span, "candidate declared here"});
+        }
+        errorAt(diag::DiagCode::SemanticAmbiguousOverload, node.span,
+                "call to '" + callee.name + "' is ambiguous", std::move(notes));
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    const FuncInfo& fn = functionById(best.front());
+    result_->resolvedCalls[&node] = fn.id;
+    // Record the selected candidate's per-argument conversions (§29.7:
+    // explicit in LogicalIR even where the source omits a cast).
+    for (std::size_t i = 0; i < node.args.size(); ++i) {
+        checkConversion(node.args[i].get(), argTypes[i], fn.paramTypes[i],
+                        "passing argument " + std::to_string(i + 1) + " to '" +
+                            fn.name + "'",
+                        diag::DiagCode::SemanticTypeMismatch);
     }
     setNode(&node, fn.returnType, ValueCategory::Value);
     return fn.returnType;
+}
+
+ir::TypeId Analyzer::analyzeCall(const Call& node) {
+    const AstNode* callee = node.callee.get();
+    if (callee == nullptr) {
+        errorAt(diag::DiagCode::SemanticNotCallable, node.span,
+                "callee is not a name");
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    // v0.3 §16.10 (recorded): a callee expression that is not a plain name
+    // is legal when it checks to a function-pointer type — the indirect
+    // call `(*p)(args)` (and any other expression of fn-ptr type).
+    if (callee->kind != AstKind::Ident) {
+        const ir::TypeId calleeType = analyzeExpr(callee);
+        if (calleeType != ir::TypeId::Invalid && types_.isFnPtr(calleeType)) {
+            return checkIndirectCall(node, calleeType);
+        }
+        errorAt(diag::DiagCode::SemanticNotCallable, node.span,
+                "callee is not a name");
+        // Still check arguments for further diagnostics.
+        for (const auto& arg : node.args) {
+            analyzeExpr(arg.get());
+        }
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    const auto* calleeIdent = static_cast<const Ident*>(callee);
+    const Found found = lookup(calleeIdent->name);
+    if (!found.found) {
+        // A generic call the generics pass could not expand keeps its name
+        // unregistered here; a call carrying explicit type arguments that
+        // still reached this pass was likewise never rewritten (§16.9).
+        errorAt(diag::DiagCode::SemanticUnknownName, callee->span,
+                "'" + calleeIdent->name + "' is not declared" +
+                    (node.explicitTypeArgs.empty()
+                         ? std::string()
+                         : " (a generic call is expanded by the generics pass "
+                           "before semantic analysis)"));
+        // Still check arguments for further diagnostics.
+        for (const auto& arg : node.args) {
+            analyzeExpr(arg.get());
+        }
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    if (found.isVar) {
+        // v0.3 §16.10: a variable of function-pointer type in callee
+        // position is an indirect call `p(args)`.
+        const VarInfo& var = symbol(found.symbol);
+        if (var.type != ir::TypeId::Invalid && types_.isFnPtr(var.type)) {
+            // Analyzing the callee records its symbol, type, and value
+            // category (a read of the fn-ptr cell, §29.5).
+            const ir::TypeId calleeType = analyzeExpr(callee);
+            if (calleeType != ir::TypeId::Invalid && types_.isFnPtr(calleeType)) {
+                return checkIndirectCall(node, calleeType);
+            }
+            setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+            return ir::TypeId::Invalid;
+        }
+        result_->resolvedSymbols[callee] = found.symbol;
+        errorAt(diag::DiagCode::SemanticNotCallable, callee->span,
+                "'" + calleeIdent->name + "' is not a function");
+        for (const auto& arg : node.args) {
+            analyzeExpr(arg.get());
+        }
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    if (found.enumConst != nullptr) {
+        // v0.2 latent defect (fixed with v0.3): an enumerator name in callee
+        // position previously fell through to an invalid function index.
+        errorAt(diag::DiagCode::SemanticNotCallable, callee->span,
+                "'" + calleeIdent->name + "' is not a function");
+        for (const auto& arg : node.args) {
+            analyzeExpr(arg.get());
+        }
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    // Direct call. A single candidate keeps the v0.2 checking path
+    // byte-for-byte; an overload set resolves per the v0.3 rules.
+    const std::vector<ir::FunctionId>& candidates = *found.overloads;
+    if (candidates.size() == 1) {
+        const FuncInfo& fn = functionById(found.function);
+        result_->resolvedCalls[&node] = fn.id;
+        if (node.args.size() != fn.paramTypes.size()) {
+            std::vector<diag::DiagnosticNote> notes;
+            notes.push_back({fn.span, "'" + fn.name + "' declared here"});
+            errorAt(diag::DiagCode::SemanticArgCount, node.span,
+                    "call to '" + fn.name + "' expects " +
+                        std::to_string(fn.paramTypes.size()) + " argument(s), got " +
+                        std::to_string(node.args.size()),
+                    std::move(notes));
+        }
+        // Arguments evaluate left to right (§29.6; recorded in the report).
+        const std::size_t count =
+            node.args.size() < fn.paramTypes.size() ? node.args.size()
+                                                    : fn.paramTypes.size();
+        for (std::size_t i = 0; i < node.args.size(); ++i) {
+            const ir::TypeId at = analyzeExpr(node.args[i].get());
+            if (at != ir::TypeId::Invalid &&
+                (types_.isStruct(at) || types_.isUnion(at))) {
+                // Arrays decayed to pointers above; structs/unions by value are
+                // outside the v0.2 subset (recorded restriction).
+                errorAt(diag::DiagCode::SemanticAggregateByValue, node.args[i]->span,
+                        "cannot pass '" + typeName(at) + "' by value in the v0.2 "
+                        "subset; pass a pointer");
+            }
+            if (i < count) {
+                checkConversion(node.args[i].get(), at, fn.paramTypes[i],
+                                "passing argument " + std::to_string(i + 1) + " to '" +
+                                    fn.name + "'",
+                                diag::DiagCode::SemanticTypeMismatch);
+            }
+        }
+        setNode(&node, fn.returnType, ValueCategory::Value);
+        return fn.returnType;
+    }
+    return resolveOverload(node, *calleeIdent, candidates);
 }
 
 ir::TypeId Analyzer::analyzeIndex(const Index& node) {
@@ -1753,6 +2481,17 @@ ir::TypeId Analyzer::analyzeIndex(const Index& node) {
     if (!types_.isPointer(base)) {
         errorAt(diag::DiagCode::SemanticBadOperandType, node.base->span,
                 "indexing requires a pointer base, got '" + typeName(base) + "'");
+        setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
+        return ir::TypeId::Invalid;
+    }
+    // v0.3 §16.10: indexing is element-scaled dereference of an OBJECT
+    // pointee (§4.4); a fn-ptr's pointee record is not an object (and not a
+    // value type), so `op[0]` must be rejected here instead of surfacing a
+    // defect-class E4002 lowering failure.
+    if (types_.isFnPtr(base)) {
+        errorAt(diag::DiagCode::SemanticBadOperandType, node.base->span,
+                "cannot index '" + typeName(base) +
+                    "': a function pointer has no object pointee");
         setNode(&node, ir::TypeId::Invalid, ValueCategory::Value);
         return ir::TypeId::Invalid;
     }
@@ -1993,8 +2732,11 @@ std::unique_ptr<AnalysisResult> Analyzer::run() {
     // in declaration order), then enum constants, then extern signatures,
     // then function signatures and global symbols — so that every name is
     // visible throughout the translation unit (recorded in the report;
-    // global initializers still follow declaration order).
+    // global initializers still follow declaration order). v0.3: aliases and
+    // distinct types register right after the composite tags — their targets
+    // may reference any tag, and composite definitions do not depend on them.
     registerCompositeNames();
+    registerTypeNames();  // v0.3 `type`/`distinct type` (§16.8)
     defineComposites();
     registerEnums();
     registerExterns();
@@ -2024,11 +2766,24 @@ std::unique_ptr<AnalysisResult> Analyzer::run() {
         }
         analyzeBody(*entry.first);
     }
-    // Entry point (docs/decisions.md: i32 main() with no parameters).
+    // Entry point (docs/decisions.md: i32 main() with no parameters). v0.3:
+    // `main` must resolve uniquely — a generic `main` is impossible because
+    // instance names carry '<' and never equal "main", and overloads of
+    // `main` make the entry point ambiguous.
     const auto mainIt = functionNames_.find("main");
-    if (mainIt == functionNames_.end()) {
+    const auto mainSet = overloadSets_.find("main");
+    if (mainIt == functionNames_.end() || mainSet == overloadSets_.end()) {
         errorAt(diag::DiagCode::SemanticMissingMain, unit_.span,
                 "no 'main' function");
+    } else if (mainSet->second.size() > 1) {
+        std::vector<diag::DiagnosticNote> notes;
+        for (const ir::FunctionId cand : mainSet->second) {
+            notes.push_back({functionById(cand).span, "candidate declared here"});
+        }
+        errorAt(diag::DiagCode::SemanticAmbiguousOverload,
+                functionById(mainSet->second.front()).span,
+                "'main' is overloaded; the entry point must resolve uniquely",
+                std::move(notes));
     } else {
         const FuncInfo& m = functionById(mainIt->second);
         result_->mainId = m.id;

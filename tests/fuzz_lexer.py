@@ -97,9 +97,11 @@ def main() -> int:
         elif mode == 1:
             data = bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 64)))
         elif mode == 2:
-            # Repeated fragments of token-shaped text.
+            # Repeated fragments of token-shaped text. Includes the v0.3
+            # keywords "type" and "distinct" so their lexer paths are fuzzed.
             parts = [b"i32", b"0x", b"1e+", b"/*", b"*/", b"\"", b"\\",
-                      b"\xc3\xa9", b"while", b"123", b"..", b"@ "]
+                      b"\xc3\xa9", b"while", b"123", b"..", b"@ ",
+                      b"type", b"distinct"]
             data = b" ".join(rng.choice(parts) for _ in range(rng.randrange(1, 12)))
         else:
             # Long pathological single constructs (budget/bounds paths).

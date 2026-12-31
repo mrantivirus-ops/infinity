@@ -1,0 +1,12 @@
+// Negative: a generic STRUCT reference without explicit type arguments
+// (Design §16.9, ledger row "Generic structs": instantiation requires
+// explicit type arguments; deduction is deferred) — the struct-side twin
+// of 365, which pins the function side of the same rule.
+struct Box<T> {
+    T* data;
+};
+
+i32 main() {
+    Box b;
+    return 0;
+}

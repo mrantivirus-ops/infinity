@@ -1,0 +1,17 @@
+// Negative: with literal arguments each candidate needs exactly one literal
+// adaptation, so neither overload is the unique best match and the tie is
+// diagnosed as ambiguity rather than guessed (v0.3 ledger: ranking then
+// ambiguity is a diagnostic). Non-literal arguments would make both
+// candidates non-viable instead (no implicit variable conversions); that
+// rejection is pinned separately by 380_overload_no_viable.
+i32 Mix(i32 a, i64 b) {
+    return 1;
+}
+
+i32 Mix(i64 a, i32 b) {
+    return 2;
+}
+
+i32 main() {
+    return Mix(3, 3);
+}

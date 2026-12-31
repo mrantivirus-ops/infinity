@@ -1,0 +1,26 @@
+// v0.3 generic function (Design §16.9): call sites carry explicit type
+// arguments; every instance is expanded into a concrete function named
+// Maximum<i32> / Maximum<u64> before semantic analysis. The call inside
+// Pick() exercises instantiation from a non-main function.
+T Maximum<T>(T a, T b) {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+i32 Pick() {
+    i32 v = Maximum<i32>(10, 4);
+    return v;
+}
+
+i32 main() {
+    i32 m1 = Maximum<i32>(3, 9);
+    u64 m2 = Maximum<u64>(70, 20);
+    if (m1 == 9) {
+        if (m2 == 70) {
+            return Pick() - 5;
+        }
+    }
+    return 1;
+}

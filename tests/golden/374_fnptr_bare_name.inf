@@ -1,0 +1,12 @@
+// v0.3 bare function name as a value (Design §4.5, ledger row "Function
+// values": "a bare function name is a value when unambiguous"): `Add`
+// without `&` is the same function-pointer value of Add's signature.
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    i32(*)(i32,i32) op = Add;
+    i32 r = op(6, 7);
+    return r;
+}

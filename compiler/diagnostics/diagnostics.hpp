@@ -56,12 +56,17 @@ enum class DiagCode : std::uint32_t {
     SemanticIncompleteType = 3013,
     SemanticAggregateByValue = 3014,
     SemanticBadArraySize = 3015,
+    // v0.3: no unique best candidate in an overload set, or an ambiguous
+    // function value / entry point (docs/decisions.md v0.3 ledger).
+    SemanticAmbiguousOverload = 3016,
     // IR pipeline (compiler defects)
     IrVerificationFailed = 4001,
     IrLoweringError = 4002,
     BackendOwnerReserved = 4003,
     // Interpreter (test vehicle)
     InterpRuntimeTrap = 6001,
+    InterpBadFunctionValue = 6002,  // v0.3: indirect call through a fn-ptr
+                                    // value that names no declared function
 };
 
 struct DiagnosticNote {

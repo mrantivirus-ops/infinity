@@ -1,0 +1,10 @@
+// Negative: `const` on a function-pointer type is rejected (recorded v0.3
+// diagnostic in the ast.hpp contract).
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    const i32(*)(i32,i32) op = &Add;
+    return op(1, 2);
+}

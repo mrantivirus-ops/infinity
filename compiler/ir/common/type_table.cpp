@@ -126,6 +126,41 @@ TypeId TypeTable::array(TypeId elem, std::uint64_t count) {
     return TypeId(static_cast<std::uint32_t>(records_.size()));
 }
 
+TypeId TypeTable::declareDistinct(const std::string& name, TypeId repr) {
+    // Nominal interning (Design §16.8): one new record per declared name.
+    // Duplicate names are rejected by semantic analysis before this call.
+    // Distinct-over-distinct is not constructed in v0.3: semantic analysis
+    // unwraps the representation once before calling (recorded decision),
+    // so `repr` is stored verbatim and `unwrapDistinct` stays defensive.
+    TypeRecord record;
+    record.kind = TypeKind::Distinct;
+    record.prim = PrimKind::Void;
+    record.name = name;
+    record.repr = repr;
+    records_.push_back(std::move(record));
+    return TypeId(static_cast<std::uint32_t>(records_.size()));
+}
+
+TypeId TypeTable::functionType(TypeId fnReturn, const std::vector<TypeId>& params) {
+    // Structural interning (Design §16.10): identical (return, params)
+    // signatures intern to one id, mirroring the pointer interning scan
+    // (a Function record is never nominal; it is the pointee of a fn-ptr).
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        const TypeRecord& record = records_[i];
+        if (record.kind == TypeKind::Function && record.fnReturn == fnReturn &&
+            record.fnParams == params) {
+            return TypeId(static_cast<std::uint32_t>(i) + 1);
+        }
+    }
+    TypeRecord record;
+    record.kind = TypeKind::Function;
+    record.prim = PrimKind::Void;
+    record.fnReturn = fnReturn;
+    record.fnParams = params;
+    records_.push_back(std::move(record));
+    return TypeId(static_cast<std::uint32_t>(records_.size()));
+}
+
 const TypeRecord& TypeTable::info(TypeId id) const noexcept {
     const std::size_t index = static_cast<std::size_t>(id);
     if (index == 0 || index > records_.size()) {
@@ -142,6 +177,21 @@ std::string TypeTable::toString(TypeId id) const {
             return std::string(primName(record.prim));
         }
         case TypeKind::Pointer: {
+            const TypeRecord& pointee = info(record.pointee);
+            if (pointee.kind == TypeKind::Function) {
+                // Recorded v0.3 source spelling (§16.10): "ret(*)(p1,p2)".
+                // `const` on a function-pointer type is rejected by semantic
+                // analysis, so this shape never carries pointeeConst.
+                std::string out = toString(pointee.fnReturn) + "(*)(";
+                for (std::size_t i = 0; i < pointee.fnParams.size(); ++i) {
+                    if (i != 0) {
+                        out += ",";
+                    }
+                    out += toString(pointee.fnParams[i]);
+                }
+                out += ")";
+                return out;
+            }
             // Locked postfix pointer notation (Design §1.2): "const u8*",
             // "u8**".
             if (record.pointeeConst) {
@@ -159,6 +209,21 @@ std::string TypeTable::toString(TypeId id) const {
             // Recorded v0.2 rendering decision: type-first "T[count]".
             return toString(record.elem) + "[" + std::to_string(record.count) +
                    "]";
+        case TypeKind::Distinct:
+            // Recorded v0.3 rendering decision (§16.8).
+            return "distinct " + record.name;
+        case TypeKind::Function: {
+            // Recorded v0.3 rendering decision (§16.10): "fn ret(p1,p2)".
+            std::string out = "fn " + toString(record.fnReturn) + "(";
+            for (std::size_t i = 0; i < record.fnParams.size(); ++i) {
+                if (i != 0) {
+                    out += ",";
+                }
+                out += toString(record.fnParams[i]);
+            }
+            out += ")";
+            return out;
+        }
     }
     return "?";
 }
@@ -241,9 +306,49 @@ bool TypeTable::isComposite(TypeId id) const {
             return true;
         case TypeKind::Prim:
         case TypeKind::Pointer:
+        case TypeKind::Distinct:
+        case TypeKind::Function:
             return false;
     }
     return false;
+}
+
+bool TypeTable::isDistinct(TypeId id) const {
+    return info(id).kind == TypeKind::Distinct;
+}
+
+bool TypeTable::isFunctionType(TypeId id) const {
+    return info(id).kind == TypeKind::Function;
+}
+
+bool TypeTable::isFnPtr(TypeId id) const {
+    const TypeRecord& record = info(id);
+    return record.kind == TypeKind::Pointer &&
+           info(record.pointee).kind == TypeKind::Function;
+}
+
+TypeId TypeTable::unwrapDistinct(TypeId id) const {
+    // Defensive walk (v0.3 never nests distinct records; an invalid/void
+    // representation terminates the loop through the void record).
+    TypeId t = id;
+    while (info(t).kind == TypeKind::Distinct) {
+        t = info(t).repr;
+    }
+    return t;
+}
+
+TypeId TypeTable::fnPtrReturn(TypeId id) const {
+    if (!isFnPtr(id)) {
+        return TypeId::Invalid;
+    }
+    return info(info(id).pointee).fnReturn;
+}
+
+std::vector<TypeId> TypeTable::fnPtrParams(TypeId id) const {
+    if (!isFnPtr(id)) {
+        return {};
+    }
+    return info(info(id).pointee).fnParams;
 }
 
 std::int64_t TypeTable::memberIndex(TypeId id, std::string_view name) const {
@@ -267,6 +372,16 @@ std::uint32_t TypeTable::scalarBits(TypeId id) const {
     if (record.kind == TypeKind::Enum) {
         // Recorded v0.2 decision: enums are represented as i32 values.
         return 32;
+    }
+    if (record.kind == TypeKind::Distinct) {
+        // Layout unwraps: a distinct value's storage is its representation's
+        // (§16.8; IR/interpreter treat the distinct id as its repr for size).
+        return scalarBits(record.repr);
+    }
+    if (record.kind == TypeKind::Function) {
+        // A function type is never a scalar operand; 0 keeps the query total
+        // (the value form is a Pointer to this record, not the record itself).
+        return 0;
     }
     if (record.kind != TypeKind::Prim) {
         return 0;  // composites are not scalars; layout via target service

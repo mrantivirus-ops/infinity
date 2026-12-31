@@ -1,0 +1,7 @@
+// Negative: a named reference with type arguments that names no generic
+// type (Design §16.9): `Missing<i32>` is not a generic instantiation the
+// expansion pass can rewrite, so the name is rejected.
+i32 main() {
+    Missing<i32> v;
+    return 0;
+}

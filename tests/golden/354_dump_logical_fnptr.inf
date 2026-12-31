@@ -1,0 +1,11 @@
+// v0.3 dump: function-pointer types render in the recorded source
+// spelling ret(*)(params) (frozen type-table contract) — the op local's
+// VarDecl carries type i32(*)(i32,i32).
+i32 Add(i32 a, i32 b) {
+    return a + b;
+}
+
+i32 main() {
+    i32(*)(i32,i32) op = &Add;
+    return op(5, 6);
+}

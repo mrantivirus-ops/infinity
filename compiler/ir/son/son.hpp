@@ -53,11 +53,18 @@ enum class SOp : std::uint16_t {
                   // result is a pointer to the member type. Pure address
                   // computation (§31.7: the accesses, not the address,
                   // carry the memory effect).
+    FnAddr,       // v0.3: address of a named function as a value (§16.10).
+                  // callee is set; the result type is the function-pointer
+                  // type. Pure data computation: code identity, no memory
+                  // access, no effect-token edge (same class as GlobalAddr).
     // Value merges (§31.6)
     Phi,          // value merge at control merges
     // Memory (§31.7)
     Load, Store,  // Store records base/address, size, alignment, domain
-    // Calls (§31.8)
+    // Calls (§31.8). A direct call sets callee; an indirect call through a
+    // function-pointer value (v0.3, §16.10) leaves callee Invalid and
+    // passes the target value as data[0]. Both forms conservatively
+    // consume+advance Mem, Allocation, and External (§31.8).
     Call,
     // Effect merges (§31.6): loop-carried effect-phi per domain
     EffectPhi,

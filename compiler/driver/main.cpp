@@ -1,6 +1,6 @@
 // infc command-line entry point.
 // Contract basis: compiler/driver/driver.hpp and compiler/driver/cli.hpp.
-// Exit-code conventions are recorded in docs/reports/wave1-driver.md.
+// Exit-code conventions are recorded in docs/decisions.md.
 #include <cstdio>
 #include <fstream>
 #include <iostream>

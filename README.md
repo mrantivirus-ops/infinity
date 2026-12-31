@@ -1,34 +1,32 @@
-
-
 # INFINITY Programming Language & Compiler
 
-**Document Version:** 0.4 (Programmer-Control and Language-Power Expansion)  
+**Document Version:** 0.4 (programmer-control and language-power expansion)  
 **Status:** Active Design & Initial Implementation  
 **Implementation Language:** C++  
 **Primary Objective:** Maximum expressive power and developer control, without requiring a particular programming paradigm or abstraction style.
 
 ## Vision
 
-INFINITY is a general-purpose, multi-paradigm programming language designed to give developers broad control over program structure, abstraction, execution, memory, and compilation. 
+INFINITY is a general purpose, multiparadigm programming language designed to give developers broad control over program structure, abstraction, execution, memory, and compilation.
 
-The central principle is: *The programmer chooses the model. The language provides the machinery.* INFINITY does not force a memory-management discipline, programming paradigm, or abstraction style onto the developer. It seamlessly supports procedural, object-oriented, functional, generic, declarative, metaprogramming-oriented, and low-level systems programming within a single codebase.
+The central principle is: *The programmer chooses the model. The language provides the machinery.* INFINITY does not force a memory management discipline, programming paradigm, or abstraction style onto the developer. It supports procedural, object oriented, functional, generic, declarative, metaprogramming, and systems programming styles within a single codebase.
 
 ## Key Features
 
-- **Paradigm Neutrality:** Mix and match programming styles. The compiler does not mandate OOP, functional, or procedural architecture.
+- **Paradigm Neutrality:** Mix and match programming styles. The compiler does not mandate object oriented, functional, or procedural architecture.
 - **Manual Memory Foundation:** Explicit `Malloc` / `Free` interface. No mandatory garbage collection, borrow checker, ownership system, lifetime tracking, or bounds checking.
-- **Type-First Syntax:** Clean, C-family syntax with explicit types. Variables are mutable by default; `const` opts into immutability. No `var` or `let` keywords. Pointer types use postfix asterisks (e.g., `u8*`).
-- **Direct Machine Control:** First-class inline assembly, target-specific intrinsics, explicit register constraints, and fine-grained optimizer contracts (aliasing, arithmetic overflow, floating-point semantics).
-- **Advanced Compile-Time Programming:** Powerful `comptime` evaluation, compile-time reflection, AST transformations, and versioned compiler extension APIs.
-- **Zero-Mandatory-Overhead Policy:** You only pay for what you use. Dynamic dispatch, runtime type metadata, exceptions, and JIT infrastructure are strictly opt-in.
+- **Type First Syntax:** C family syntax with explicit types. Variables are mutable by default; `const` opts into immutability. No `var` or `let` keywords. Pointer types use postfix asterisks (for example `u8*`).
+- **Direct Machine Control:** First class inline assembly, target specific intrinsics, explicit register constraints, and detailed optimizer contracts (aliasing, arithmetic overflow, floating point semantics).
+- **Advanced Compile Time Programming:** `comptime` evaluation, compile time reflection, abstract syntax tree (AST) transformations, and versioned compiler extension APIs.
+- **Zero Mandatory Overhead Policy:** You pay only for what you use. Dynamic dispatch, runtime type metadata, exceptions, and just in time (JIT) infrastructure are strictly opt in.
 - **Runtime Independence:** Supports `hosted`, `freestanding`, and `no-runtime` execution profiles.
 
 ## Language Syntax Preview
 
-INFINITY uses a familiar, readable C-family syntax with type-first declarations and postfix pointer notation.
+The following preview shows the design syntax of the language. The implemented subset of the current milestone is smaller; see Implementation Status.
 
 ```infinity
-// Type-first declarations, mutable by default
+// Type first declarations, mutable by default
 i32 count = 100;
 u8* memory = Malloc(1024);
 
@@ -53,65 +51,94 @@ i32 main() {
 
 ## Compiler Architecture
 
-The INFINITY compiler is implemented in C++ and features a rigorously defined, multi-stage Intermediate Representation (IR) pipeline to balance high-level abstraction with low-level machine control.
+The INFINITY compiler is implemented in C++23 and uses the five canonical Intermediate Representation (IR) stages defined by the design document, in the locked order, balancing high level abstraction with low level machine control.
 
-### The 5-Stage IR Pipeline
-1. **Logical IR:** Semantic program model retaining source-level types, declarations, and generic relationships.
-2. **High-Level IR (HIR):** Typed, region-based, structured control flow ideal for high-level optimization and specialization.
-3. **Effect-Typed Sea of Nodes (SoN):** Dependency-oriented graph exposing data, control, and typed effect-token dependencies for safe, aggressive reordering.
-4. **SSA CFG Medium IR (MIR):** Target-independent, explicit control-flow graph using block-parameter SSA form.
-5. **Low-Level IR (LIR):** Target-specific machine operations, virtual registers, and frame objects, ready for instruction selection and register allocation.
+### The IR Pipeline of Five Stages
 
-*Note: Instruction-selection and register-allocation algorithms are deliberately reserved for the project owner to choose and iterate upon.*
+1. **Logical IR:** The semantic program model retaining source level types, declarations, and generic relationships.
+2. **HIR (High Level IR):** Typed, region based, structured control flow for high level optimization and specialization.
+3. **SoN (Effect Typed Sea of Nodes):** A dependency oriented graph exposing data, control, and typed effect token dependencies for safe reordering.
+4. **MIR (SSA CFG Medium IR):** Target independent, explicit control flow graph using block parameter static single assignment (SSA) form.
+5. **LIR (Low Level IR):** Target specific machine operations, virtual registers, and frame objects, ready for instruction selection and register allocation.
+
+*Note: The instruction selection and register allocation algorithms are deliberately reserved for the project owner to choose and iterate upon.*
 
 ### Execution Modes
-- **AOT-Only:** Traditional ahead-of-time compilation to native executables with zero runtime JIT overhead.
-- **AOT-First Hybrid:** Begins execution in AOT code. Hot loops may be transferred to JIT-compiled optimized code via On-Stack Replacement (OSR). If JIT assumptions fail, deoptimization safely reconstructs the AOT state and resumes execution.
+
+- **AOT Only:** Traditional compilation ahead of time (AOT) to native executables, with no JIT machinery in the runtime.
+- **AOT First Hybrid:** Begins execution in AOT code. Hot loops may transfer to JIT compiled optimized code via on stack replacement (OSR). If JIT assumptions fail, deoptimization safely reconstructs the AOT state and resumes execution.
+
+## Implementation Status
+
+The repository implements the v0.3 milestone (advanced type system, Design §25 Phase 3) on top of the completed v0.1 and v0.2 milestones:
+
+- Front end: source manager, diagnostics, lexer, parser, and AST.
+- Semantic analysis with the v0.3 advanced type system: type aliases, distinct types, generic functions and generic structs (monomorphized at the AST level), function pointer types, function values with indirect calls, and function overloading.
+- Five IR stages, each with a structural verifier, in the locked order: Logical IR, HIR, SoN, MIR, and LIR. The pipeline ends at verified pre-RA LIR.
+- The native backend is deliberately reserved to the project owner: instruction selection and register allocation exist as interfaces and contracts only, so no native executable is produced yet.
+- The interpreter (`--interpret`) is a conformance test vehicle, not a production execution path. The AOT and hybrid execution choices of the design remain in force and untouched.
+- Formal verification is a separate offline workflow under `verification/`. No obligation is PROVED; no release is certified. See `verification/obligations.json` and `verification/ledger.md`.
 
 ## Development Roadmap
 
-The project follows a dependency-aware, phased implementation strategy:
+The project follows a dependency aware, phased implementation strategy:
 
 | Phase | Focus Area |
 | :--- | :--- |
 | **Phase 0** | Ratify language core syntax, types, memory semantics, and IR interfaces. |
-| **Phase 1** | Minimal front-end (lexer, parser, AST, diagnostics) and basic AOT execution. |
-| **Phase 2** | Systems foundations (pointers, arrays, `Malloc`/`Free`, C ABI interop). |
+| **Phase 1** | Minimal front end (lexer, parser, AST, diagnostics) and basic AOT execution. |
+| **Phase 2** | Systems foundations (pointers, arrays, `Malloc`/`Free`, external C functions). |
 | **Phase 3** | Advanced type system (generics, constraints, closures, operator overloading). |
 | **Phase 4** | Object model (classes, traits, virtual dispatch, pattern matching). |
-| **Phase 5** | Compile-time programming (`comptime` functions, reflection, macros). |
+| **Phase 5** | Compile time programming (`comptime` functions, reflection, macros). |
 | **Phase 6** | Concurrency and standard library (threads, atomics, tasks, collections). |
 | **Phase 7** | Advanced optimization and hybrid runtime (JIT, OSR, deoptimization). |
-| **Phase 8** | Ecosystem maturity (package manager, LSP, debugger, cross-compilation). |
-| **Phase 9** | Self-hosting: Reimplement the INFINITY compiler in INFINITY. |
+| **Phase 8** | Ecosystem maturity (package manager, language server, debugger, cross compilation). |
+| **Phase 9** | Self hosting: reimplement the INFINITY compiler in INFINITY. |
 
 ## Building the Compiler
 
-*Note: Exact build instructions will be finalized as the C++ codebase matures. The project uses CMake.*
+The build system is the tracked Makefile (GNU Make, g++ 14.2, C++23, strict diagnostics with `-Werror`):
 
 ```bash
 # Clone the repository
-git clone https://github.com/infinity-lang/infinity.git
+git clone https://github.com/mrantivirus-ops/infinity.git
 cd infinity
 
-# Create a build directory
-mkdir build && cd build
+# Strict development build
+make
 
-# Configure with CMake
-cmake .. -DCMAKE_BUILD_TYPE=Release
+# Validation build with AddressSanitizer and UndefinedBehaviorSanitizer
+make SAN=1
 
-# Build the compiler
-cmake --build . --target infinity-compiler
+# Header check, build, unit tests, golden suite, and lexer fuzz
+make test
+
+# Standalone header compile check (IC23-PX §15.3)
+make verify-headers
+
+# Remove build artifacts
+make clean
 ```
+
+## Governing Documents
+
+- `INFINITY_Design_Document_v0.4.md` (language design and compiler architecture)
+- `cpp standard.md` (IC23-PX Edition 5.2; the C++23 engineering standard for the compiler implementation)
+- `doc standard.md` (DOC-001; the documentation standard)
+- `skills/` (operating guides for AI contributions; entry point `AGENTS.md`)
+- `docs/decisions.md` (implementation decision ledger per milestone)
+- `verification/` (offline verification workflow and obligation registry)
 
 ## Design Document Status
 
 Features and syntax are tagged with specific authority levels:
-- **LOCKED:** Established project decisions (e.g., no `var`/`let`, manual memory, postfix pointers).
+
+- **LOCKED:** Established project decisions (for example no `var` or `let`, manual memory, postfix pointers).
 - **PROPOSED:** Concrete design recommendations currently under review.
 - **OPEN:** Requires explicit design decisions before stabilization.
 - **LATER:** Intentionally outside the first implementation milestone.
 
 ## Contributing
 
-INFINITY is an ambitious, meticulously specified project. Contributions to design discussions, conformance test suites, and the C++ compiler implementation are welcome. Please review the `specification/` directory and open an issue to discuss OPEN or PROPOSED features before submitting large pull requests.
+Contributions to design discussions, conformance test suites, and the C++ compiler implementation are welcome. Review the governing documents listed above and open an issue to discuss OPEN or PROPOSED features before submitting large changes. AI contributions follow `AGENTS.md` and `skills/`.

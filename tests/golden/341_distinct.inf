@@ -1,0 +1,20 @@
+// v0.3 distinct type (Design §16.8): AccountID is a nominal identity over
+// u64; values cross between the two only through explicit `as`, and
+// arithmetic happens on the representation after conversion.
+extern "C" i32 puts(u8* text);
+
+distinct type AccountID = u64;
+
+i32 main() {
+    u64 raw = 41;
+    AccountID a = raw as AccountID;
+    u64 back = a as u64;
+    back = back + 1;
+    AccountID b = back as AccountID;
+    u64 check = b as u64;
+    if (check == 42) {
+        puts("distinct ok");
+        return 7;
+    }
+    return 1;
+}

@@ -1,0 +1,6 @@
+// v0.3 dump: the distinct type declaration is a DistinctTypeDecl AST node.
+distinct type AccountID = u64;
+
+i32 main() {
+    return 0;
+}

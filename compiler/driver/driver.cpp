@@ -21,6 +21,7 @@
 #include "compiler/ir/lir/lir.hpp"
 #include "compiler/ir/mir/mir.hpp"
 #include "compiler/ir/son/son.hpp"
+#include "compiler/semantic/generics.hpp"
 #include "compiler/semantic/semantic.hpp"
 #include "compiler/target/target_model.hpp"
 
@@ -38,7 +39,7 @@ namespace lir = ir::lir;
 
 namespace {
 
-// Exit-code convention (recorded in docs/reports/wave1-driver.md):
+// Exit-code convention (recorded in docs/decisions.md):
 //   0 success, 1 source diagnostics, 2 usage error, 3 compiler defect,
 //   4 interpreter trap. IR-lowering/verifier codes (4000+) are the compiler
 //   defect class per diagnostics.hpp, so any such error maps to 3.
@@ -103,6 +104,16 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
         return result;
     }
     const frontend::TranslationUnit& unit = *parsed.unit;
+
+    // v0.3 generic expansion (Design §16.9, PROPOSED; recorded in the v0.3
+    // ledger): monomorphize generic functions/structs and rewrite their
+    // instantiation sites before semantic analysis proper. Purely syntactic
+    // (no TypeTable, no IR); on error the pipeline stops so the already-
+    // reported diagnostics surface.
+    if (!semantic::expandGenerics(*parsed.unit, diags)) {
+        result.exitCode = exitFor(diags);
+        return result;
+    }
 
     // Semantic analysis.
     std::unique_ptr<semantic::AnalysisResult> analysis =

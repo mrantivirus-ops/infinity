@@ -1,0 +1,12 @@
+// Negative: generic call sites must carry explicit type arguments
+// (`Maximum<i32>`); deduction from argument types is deferred (§16.9).
+T Maximum<T>(T a, T b) {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+i32 main() {
+    return Maximum(3, 9);
+}

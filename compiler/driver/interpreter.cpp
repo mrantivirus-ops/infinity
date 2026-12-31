@@ -10,11 +10,16 @@
 // Realloc / Free contracts), §4.4 (pointer arithmetic, null pointers, void*
 // assignment), §29.5 (place/value evaluation order), §29.6 (argument order),
 // §29.7 (conversion records are explicit), §32.7 (wrapping integer
-// arithmetic), §38.8 (entry point and exit status).
+// arithmetic), §38.8 (entry point and exit status); v0.3 adds §16.8
+// (distinct types: the vehicle sizes, classifies, and converts by the
+// underlying representation while values carry the declared distinct
+// TypeId) and §16.10 (function types: fn-ptr values and indirect calls),
+// plus the v0.3 interpreter rows of docs/decisions.md.
 //
 // Status conventions (driver.cpp depends on these exactly):
 //   -1  runtime trap of the interpreted program, reported as
-//       Severity::Error with DiagCode::InterpRuntimeTrap (E6001); the driver
+//       Severity::Error with DiagCode::InterpRuntimeTrap (E6001; the v0.3
+//       function-pointer trap InterpBadFunctionValue is E6002); the driver
 //       maps this to its exit code 4.
 //   -2  interpreter-internal defect (a guarded impossible state), reported
 //       as Severity::Ice; the driver maps this to exit code 3.
@@ -30,6 +35,8 @@
 //   compound assignment  target place, load of the old value, then the
 //                        operand, then the store
 //   call arguments §29.6 left to right
+//   indirect calls     callee value first (§16.10), then the arguments
+//                     left to right (documented vehicle order)
 //   index / deref        base, then index
 //   declarations         cell allocation, then the initializer, then binding
 //                        (matching the semantic layer, which checks the
@@ -48,6 +55,10 @@
 //   [+8 MiB, +16MiB) bump heap for Malloc/Realloc; never reused, so a freed
 //                   block can never be reallocated
 //
+// Function values (§16.10) are NOT arena addresses: a fn-ptr cell holds the
+// raw function index (the ir::FunctionId value) as its 64-bit pattern; see
+// fnPtrValue below for the full statement of that convention.
+//
 // Implementation choices for OPEN design points (recorded here honestly,
 // not silently): pointer arithmetic is element-scaled (§4.4) and computed in
 // the 64-bit unsigned address domain (wrapping; every load/store is
@@ -62,8 +73,14 @@
 // a non-void function returns a deterministic zero (no missing-return
 // diagnostic exists in the v0.1 semantic layer); Malloc(0) returns a distinct
 // non-null pointer (one byte of arena slop keeps zero-size blocks distinct).
-// The interpreter never mutates the type table: every type it touches was
-// interned by the semantic layer.
+// v0.3: distinct-typed values (§16.8) behave exactly like their
+// representation — sizes, value kinds, signedness, and conversions below
+// unwrap Distinct through TypeTable::unwrapDistinct (identity for
+// non-distinct types) while every Value keeps its DECLARED TypeId; an
+// explicit `as` between a distinct type and its representation reinterprets
+// the representation bits, and no implicit distinct mixing is emulated
+// (semantic analysis already rejected it). The interpreter never mutates
+// the type table: every type it touches was interned by the semantic layer.
 #include "compiler/driver/driver.hpp"
 
 #include <bit>
@@ -206,6 +223,8 @@ private:
     };
 
     // ---- diagnostics and budget -----------------------------------------
+    void trapWithCode(source::SourceSpan span, diag::DiagCode code,
+                      const std::string& message);
     void trap(source::SourceSpan span, const std::string& message);
     void defect(source::SourceSpan span, const std::string& message);
     [[nodiscard]] bool spendStep(source::SourceSpan span);
@@ -218,6 +237,7 @@ private:
     [[nodiscard]] VKind kindOf(ir::TypeId t) const;
     [[nodiscard]] std::uint64_t widthBytes(ir::TypeId t) const;
     [[nodiscard]] std::uint64_t elemSizeOf(ir::TypeId pointerType) const;
+    [[nodiscard]] ir::TypeId pointeeOf(ir::TypeId pointerType) const;
     [[nodiscard]] std::uint64_t sizeOfType(ir::TypeId type) const;
     [[nodiscard]] std::uint64_t memberOffsetOf(ir::TypeId composite,
                                                std::int64_t index) const;
@@ -227,6 +247,7 @@ private:
     [[nodiscard]] std::uint64_t intAsU64(const Value& v) const;
     [[nodiscard]] Value zeroValue(ir::TypeId t) const;
     [[nodiscard]] Value boolValue(bool b) const;
+    [[nodiscard]] Value fnPtrValue(ir::FunctionId id, ir::TypeId t) const;
 
     // ---- simulated memory --------------------------------------------------
     [[nodiscard]] bool checkAccess(std::uint64_t address, std::uint64_t length,
@@ -258,6 +279,8 @@ private:
     [[nodiscard]] Value evalCompoundAssign(const CompoundAssign& node);
     [[nodiscard]] Value evalIndex(const Index& node);
     [[nodiscard]] Value evalCall(const Call& node);
+    [[nodiscard]] const semantic::FuncInfo* functionForIndirectTarget(
+        const Value& callee, source::SourceSpan span);
     [[nodiscard]] Value applyConversion(const Value& v, ir::TypeId from, ir::TypeId to,
                                        source::SourceSpan span);
     [[nodiscard]] Value pointerDifference(const Value& lhs, const Value& rhs,
@@ -284,7 +307,7 @@ private:
                                    const std::vector<Value>& args,
                                    source::SourceSpan span);
     [[nodiscard]] std::string readCString(std::uint64_t address,
-                                          source::SourceSpan span) const;
+                                          source::SourceSpan span);
 
     // ---- state -------------------------------------------------------------------
     const frontend::TranslationUnit& unit_;
@@ -316,14 +339,18 @@ private:
 
 // ---- diagnostics and budget -----------------------------------------------------
 
-void TreeInterpreter::trap(source::SourceSpan span, const std::string& message) {
+void TreeInterpreter::trapWithCode(source::SourceSpan span, diag::DiagCode code,
+                                   const std::string& message) {
     if (halted_) {
         return;
     }
-    engine_.report(diag::Severity::Error, diag::DiagCode::InterpRuntimeTrap, span,
-                   "runtime trap: " + message);
+    engine_.report(diag::Severity::Error, code, span, "runtime trap: " + message);
     halted_ = true;
     haltStatus_ = -1;
+}
+
+void TreeInterpreter::trap(source::SourceSpan span, const std::string& message) {
+    trapWithCode(span, diag::DiagCode::InterpRuntimeTrap, message);
 }
 
 void TreeInterpreter::defect(source::SourceSpan span, const std::string& message) {
@@ -367,27 +394,31 @@ ir::TypeId TreeInterpreter::typeOf(const AstNode& node) {
 }
 
 VKind TreeInterpreter::kindOf(ir::TypeId t) const {
-    if (types_.isPointer(t)) {
+    // v0.3 §16.8: a distinct type is classified by its representation.
+    const ir::TypeId repr = types_.unwrapDistinct(t);
+    if (types_.isPointer(repr)) {
         return VKind::Ptr;
     }
-    if (types_.isFloat(t)) {
+    if (types_.isFloat(repr)) {
         return VKind::Float;
     }
-    if (types_.isVoid(t)) {
+    if (types_.isVoid(repr)) {
         return VKind::Void;
     }
-    return VKind::Int;  // bool and the integral families
+    return VKind::Int;  // bool and the integral families (enums included)
 }
 
 std::uint64_t TreeInterpreter::widthBytes(ir::TypeId t) const {
-    if (types_.isPointer(t)) {
+    // v0.3 §16.8: a distinct type's width is its representation's width.
+    const ir::TypeId repr = types_.unwrapDistinct(t);
+    if (types_.isPointer(repr)) {
         return 8;  // 64-bit logical address model (TypeTable::scalarBits)
     }
-    return (static_cast<std::uint64_t>(types_.scalarBits(t)) + 7ULL) / 8ULL;
+    return (static_cast<std::uint64_t>(types_.scalarBits(repr)) + 7ULL) / 8ULL;
 }
 
 std::uint64_t TreeInterpreter::elemSizeOf(ir::TypeId pointerType) const {
-    const ir::TypeRecord& record = types_.info(pointerType);
+    const ir::TypeRecord& record = types_.info(types_.unwrapDistinct(pointerType));
     if (record.kind != ir::TypeKind::Pointer) {
         return 0;
     }
@@ -397,15 +428,25 @@ std::uint64_t TreeInterpreter::elemSizeOf(ir::TypeId pointerType) const {
     return sizeOfType(record.pointee);
 }
 
+ir::TypeId TreeInterpreter::pointeeOf(ir::TypeId pointerType) const {
+    // Pointee of the pointer REPRESENTATION (v0.3 §16.8: a distinct over T*
+    // dereferences as T*; §16.10: a fn-ptr's pointee is the Function record).
+    return types_.info(types_.unwrapDistinct(pointerType)).pointee;
+}
+
 // v0.2: aggregate layout through the reference profile's layout service
 // (§34.3/§36.3-36.5); enums report their recorded i32 representation.
 std::uint64_t TreeInterpreter::sizeOfType(ir::TypeId type) const {
-    return machine_.layoutOfType(type, types_).sizeBytes;
+    // v0.3 §16.8: a distinct type's storage size is its representation's
+    // (layout unwraps; the declared TypeId only rides along on values).
+    return machine_.layoutOfType(types_.unwrapDistinct(type), types_).sizeBytes;
 }
 
 std::uint64_t TreeInterpreter::memberOffsetOf(ir::TypeId composite,
                                               std::int64_t index) const {
-    const target::TypeLayout layout = machine_.layoutOfType(composite, types_);
+    // v0.3 §16.8: field offsets come from the representation's layout.
+    const target::TypeLayout layout =
+        machine_.layoutOfType(types_.unwrapDistinct(composite), types_);
     if (index < 0 || index >= static_cast<std::int64_t>(layout.fields.size())) {
         return 0;
     }
@@ -451,7 +492,10 @@ std::uint64_t TreeInterpreter::intAsU64(const Value& v) const {
     // Index/offset operand widened to the full 64-bit pattern: sign-extend
     // for signed operand types (a negative index becomes the two's-complement
     // 64-bit pattern the unsigned address arithmetic below consumes).
-    return types_.isSigned(v.type) ? signExtendBits(v.bits, widthBytes(v.type)) : v.bits;
+    // v0.3 §16.8: a distinct type's signedness is its representation's.
+    return types_.isSigned(types_.unwrapDistinct(v.type))
+               ? signExtendBits(v.bits, widthBytes(v.type))
+               : v.bits;
 }
 
 Value TreeInterpreter::zeroValue(ir::TypeId t) const {
@@ -470,6 +514,17 @@ Value TreeInterpreter::zeroValue(ir::TypeId t) const {
 
 Value TreeInterpreter::boolValue(bool b) const {
     return Value{VKind::Int, types_.prim(ir::PrimKind::Bool), b ? 1ULL : 0ULL, 0.0};
+}
+
+Value TreeInterpreter::fnPtrValue(ir::FunctionId id, ir::TypeId t) const {
+    // v0.3 §16.10 CONVENTION — the only function-identity representation in
+    // this vehicle: a function-pointer value carries the raw FUNCTION INDEX
+    // (the ir::FunctionId value widened to the 64-bit cell pattern) with no
+    // +1 bias and no arena address (the vehicle materializes no code). This
+    // is where such values are born (`&f`, a bare function-value Ident);
+    // loads/stores/argument passing are plain 8-byte cell copies of the same
+    // bits, and the indirect-call resolver below consumes them.
+    return Value{VKind::Ptr, t, static_cast<std::uint64_t>(id), 0.0};
 }
 
 // ---- simulated memory --------------------------------------------------------------
@@ -519,17 +574,20 @@ Value TreeInterpreter::loadScalar(std::uint64_t address, ir::TypeId t,
         return {};
     }
     const std::uint64_t bits = readLE(address, width);
-    if (types_.isPointer(t)) {
+    // v0.3 §16.8: a distinct type loads as its representation; the value
+    // keeps the declared TypeId.
+    const ir::TypeId repr = types_.unwrapDistinct(t);
+    if (types_.isPointer(repr)) {
         return Value{VKind::Ptr, t, bits, 0.0};
     }
-    if (types_.isFloat(t)) {
-        if (types_.info(t).prim == ir::PrimKind::F32) {
+    if (types_.isFloat(repr)) {
+        if (types_.info(repr).prim == ir::PrimKind::F32) {
             const float f = std::bit_cast<float>(static_cast<std::uint32_t>(bits));
             return Value{VKind::Float, t, 0, static_cast<double>(f)};
         }
         return Value{VKind::Float, t, 0, std::bit_cast<double>(bits)};
     }
-    if (types_.isVoid(t)) {
+    if (types_.isVoid(repr)) {
         return Value{};
     }
     return Value{VKind::Int, t, bits, 0.0};
@@ -548,7 +606,8 @@ void TreeInterpreter::storeScalar(std::uint64_t address, ir::TypeId t, const Val
     }
     std::uint64_t bits = 0;
     if (expected == VKind::Float) {
-        if (types_.info(t).prim == ir::PrimKind::F32) {
+        // v0.3 §16.8: the float shape and width come from the representation.
+        if (types_.info(types_.unwrapDistinct(t)).prim == ir::PrimKind::F32) {
             bits = std::bit_cast<std::uint32_t>(static_cast<float>(v.dbl));
         } else {
             bits = std::bit_cast<std::uint64_t>(v.dbl);
@@ -697,7 +756,9 @@ Value TreeInterpreter::evalRaw(const AstNode& node) {
                 defect(node.span, "malformed member expression");
                 return {};
             }
-            const ir::TypeId baseType = typeOf(*member.base);
+            // v0.3 §16.8: member lookup runs on the representation (a
+            // distinct over a struct/union reads fields like its repr).
+            const ir::TypeId baseType = types_.unwrapDistinct(typeOf(*member.base));
             const std::int64_t index = types_.memberIndex(baseType, member.member);
             if (index < 0) {
                 defect(node.span, "member '" + member.member +
@@ -710,7 +771,8 @@ Value TreeInterpreter::evalRaw(const AstNode& node) {
             if (halted_) {
                 return {};
             }
-            if (types_.isArray(memberType)) {
+            if (types_.isArray(types_.unwrapDistinct(memberType))) {
+                // v0.3: a distinct over an array member decays the same way.
                 return Value{VKind::Ptr, memberType, address, 0.0};
             }
             return loadScalar(address, memberType, node.span);
@@ -727,19 +789,28 @@ Value TreeInterpreter::evalRaw(const AstNode& node) {
                 }
             }
             const FoundCell cell = findCell(ident.name);
-            if (!cell.found) {
-                defect(node.span, "name '" + ident.name + "' was not resolved at runtime");
-                return {};
+            if (cell.found) {
+                if (types_.isArray(types_.unwrapDistinct(cell.type))) {
+                    // An array place read as a value is its address; the §4.4
+                    // ArrayToPointer conversion shapes it at the evalExpr
+                    // wrapper. (Enums are composite KINDS but scalar VALUES:
+                    // they load normally. Struct rvalues are rejected by the
+                    // semantic layer.) v0.3: a distinct over an array decays
+                    // the same way (representation semantics).
+                    return Value{VKind::Ptr, cell.type, cell.address, 0.0};
+                }
+                return loadScalar(cell.address, cell.type, node.span);
             }
-            if (types_.isArray(cell.type)) {
-                // An array place read as a value is its address; the §4.4
-                // ArrayToPointer conversion shapes it at the evalExpr
-                // wrapper. (Enums are composite KINDS but scalar VALUES:
-                // they load normally. Struct rvalues are rejected by the
-                // semantic layer.)
-                return Value{VKind::Ptr, cell.type, cell.address, 0.0};
+            // v0.3 §16.10: a function-name Ident with no cell is a FUNCTION
+            // VALUE (AnalysisResult.functionValues: the `&f` operand, an
+            // overload-set reference, or a call target); the value follows
+            // the one fn-ptr convention stated at fnPtrValue.
+            const auto fnValue = analysis_.functionValues.find(&node);
+            if (fnValue != analysis_.functionValues.end()) {
+                return fnPtrValue(fnValue->second, typeOf(node));
             }
-            return loadScalar(cell.address, cell.type, node.span);
+            defect(node.span, "name '" + ident.name + "' was not resolved at runtime");
+            return {};
         }
         case AstKind::Paren: {
             const auto& paren = static_cast<const Paren&>(node);
@@ -790,7 +861,7 @@ Value TreeInterpreter::evalUnary(const Unary& node) {
                 return {};
             }
             if (v.kind == VKind::Int) {
-                if (!types_.isSigned(t)) {
+                if (!types_.isSigned(types_.unwrapDistinct(t))) {
                     defect(node.span, "negation of an unsigned operand");
                     return {};
                 }
@@ -799,7 +870,7 @@ Value TreeInterpreter::evalUnary(const Unary& node) {
             }
             if (v.kind == VKind::Float) {
                 double d = -v.dbl;
-                if (types_.info(t).prim == ir::PrimKind::F32) {
+                if (types_.info(types_.unwrapDistinct(t)).prim == ir::PrimKind::F32) {
                     d = static_cast<double>(static_cast<float>(d));
                 }
                 return Value{VKind::Float, t, 0, d};
@@ -838,15 +909,38 @@ Value TreeInterpreter::evalUnary(const Unary& node) {
                 defect(node.span, "dereference of a non-pointer operand");
                 return {};
             }
-            const ir::TypeId pointee = types_.info(v.type).pointee;
-            if (types_.isArray(pointee)) {
+            const ir::TypeId pointee = pointeeOf(v.type);
+            if (types_.isFunctionType(pointee)) {
+                // v0.3 §16.10: `*p` on a function pointer is the function
+                // pointer itself (the C rule), so `(*p)(args)` calls
+                // through p's own value; the bits pass through unchanged.
+                return Value{VKind::Ptr, t, v.bits, 0.0};
+            }
+            if (types_.isArray(types_.unwrapDistinct(pointee))) {
                 // *p where p points to an array (a row): the value is the
                 // row's address (the §4.4 decay shapes it at the wrapper).
+                // v0.3: a distinct over an array row decays the same way.
                 return Value{VKind::Ptr, pointee, v.bits, 0.0};
             }
             return loadScalar(v.bits, pointee, node.span);
         }
         case UnaryOp::AddrOf: {
+            // v0.3 §16.10: `&f` on a function name is a function-pointer
+            // VALUE, not a place address — semantic analysis records the
+            // referenced function in AnalysisResult.functionValues (a plain
+            // Ident, parentheses transparent like placeAddress below), and
+            // the value follows the one fn-ptr convention stated at
+            // fnPtrValue (functions have no cells in the vehicle).
+            const AstNode* operand = node.operand.get();
+            while (operand != nullptr && operand->kind == AstKind::Paren) {
+                operand = static_cast<const Paren*>(operand)->inner.get();
+            }
+            if (operand != nullptr && operand->kind == AstKind::Ident) {
+                const auto fnValue = analysis_.functionValues.find(operand);
+                if (fnValue != analysis_.functionValues.end()) {
+                    return fnPtrValue(fnValue->second, t);
+                }
+            }
             // The operand is a place (§29.5); its address is the value.
             const std::uint64_t address = placeAddress(*node.operand);
             if (halted_) {
@@ -956,7 +1050,8 @@ Value TreeInterpreter::evalBinary(const Binary& node) {
 Value TreeInterpreter::evalIntBinary(BinaryOp op, ir::TypeId t, std::uint64_t a,
                                       std::uint64_t b, source::SourceSpan span) {
     const std::uint64_t width = widthBytes(t);
-    const bool signedType = types_.isSigned(t);
+    // v0.3 §16.8: a distinct type's signedness is its representation's.
+    const bool signedType = types_.isSigned(types_.unwrapDistinct(t));
     const auto intResult = [&](std::uint64_t bits) {
         return Value{VKind::Int, t, truncateBits(bits, width), 0.0};
     };
@@ -1066,7 +1161,9 @@ Value TreeInterpreter::evalIntBinary(BinaryOp op, ir::TypeId t, std::uint64_t a,
 
 Value TreeInterpreter::evalFloatBinary(BinaryOp op, ir::TypeId t, double a, double b,
                                        source::SourceSpan span) {
-    const bool isF32 = types_.info(t).prim == ir::PrimKind::F32;
+    // v0.3 §16.8: the float shape comes from the representation.
+    const bool isF32 =
+        types_.info(types_.unwrapDistinct(t)).prim == ir::PrimKind::F32;
     const auto floatResult = [&](double d) {
         if (isF32) {
             d = static_cast<double>(static_cast<float>(d));  // single rounding
@@ -1212,28 +1309,55 @@ Value TreeInterpreter::evalIndex(const Index& node) {
         defect(node.span, "indexing requires a pointer base and an integral index");
         return {};
     }
-    const ir::TypeId pointee = types_.info(base.type).pointee;
+    const ir::TypeId pointee = pointeeOf(base.type);
     // p[i] is pointer-plus-index dereference, element-scaled by the
     // pointee's full layout size (§4.4; composites scale by their size).
     const std::uint64_t address = base.bits + intAsU64(index) * sizeOfType(pointee);
-    if (types_.isArray(pointee)) {
+    if (types_.isArray(types_.unwrapDistinct(pointee))) {
         // A row of a multi-dimensional array: the value is the row's
-        // address (the §4.4 decay shapes it at the wrapper).
+        // address (the §4.4 decay shapes it at the wrapper). v0.3: a
+        // distinct over an array row decays the same way.
         return Value{VKind::Ptr, pointee, address, 0.0};
     }
     return loadScalar(address, pointee, node.span);
 }
 
 Value TreeInterpreter::evalCall(const Call& node) {
+    // v0.3 §16.10: a Call semantic analysis did NOT record in
+    // resolvedCalls is an INDIRECT call — the callee expression evaluates
+    // to a function-pointer value (`p(args)`, `(*p)(args)`, or a bare
+    // function-name target) and is invoked through the same call machinery
+    // (frames, the 4096-depth limit, extern emulation, traps). Every direct
+    // call — overloads, generic instances, builtins — was resolved by
+    // semantic analysis before the vehicle runs.
     const auto resolved = analysis_.resolvedCalls.find(&node);
-    if (resolved == analysis_.resolvedCalls.end()) {
-        defect(node.span, "call was not resolved by semantic analysis");
-        return {};
-    }
-    const semantic::FuncInfo* fn = analysis_.findFunction(resolved->second);
-    if (fn == nullptr) {
-        defect(node.span, "resolved function is missing from the function table");
-        return {};
+    const semantic::FuncInfo* fn = nullptr;
+    if (resolved != analysis_.resolvedCalls.end()) {
+        fn = analysis_.findFunction(resolved->second);
+        if (fn == nullptr) {
+            defect(node.span, "resolved function is missing from the function table");
+            return {};
+        }
+    } else {
+        if (node.callee == nullptr) {
+            defect(node.span, "malformed indirect call");
+            return {};
+        }
+        // Deterministic order (documented in the file header): the callee
+        // value first, then the target resolution, then the arguments.
+        const Value callee = evalExpr(*node.callee);
+        if (halted_) {
+            return {};
+        }
+        if (callee.kind != VKind::Ptr ||
+            !types_.isFnPtr(types_.unwrapDistinct(callee.type))) {
+            defect(node.span, "indirect call target is not a function-pointer value");
+            return {};
+        }
+        fn = functionForIndirectTarget(callee, node.span);
+        if (halted_) {
+            return {};
+        }
     }
     // Arguments evaluate left to right (§29.6).
     std::vector<Value> args;
@@ -1254,6 +1378,28 @@ Value TreeInterpreter::evalCall(const Call& node) {
     return callUser(*fn, args, node.span);
 }
 
+const semantic::FuncInfo* TreeInterpreter::functionForIndirectTarget(
+    const Value& callee, source::SourceSpan span) {
+    // v0.3 §16.10: resolve the function index a fn-ptr value carries (the
+    // convention stated at fnPtrValue — the raw ir::FunctionId, no arena
+    // address). An uninitialized fn-ptr cell reads the deterministic zero
+    // (FunctionId 0 is Invalid), and a garbage value can name no function:
+    // both are the E6002 InterpBadFunctionValue trap — the only new trap
+    // code; every other runtime failure keeps E6001.
+    const semantic::FuncInfo* fn = nullptr;
+    if (callee.bits <= std::numeric_limits<std::uint32_t>::max()) {
+        fn = analysis_.findFunction(
+            ir::FunctionId(static_cast<std::uint32_t>(callee.bits)));
+    }
+    if (fn == nullptr) {
+        trapWithCode(span, diag::DiagCode::InterpBadFunctionValue,
+                     "indirect call through function-pointer value " +
+                         std::to_string(callee.bits) +
+                         " which does not name a declared function");
+    }
+    return fn;
+}
+
 Value TreeInterpreter::applyConversion(const Value& v, ir::TypeId from, ir::TypeId to,
                                        source::SourceSpan span) {
     if (v.type != from) {
@@ -1263,19 +1409,29 @@ Value TreeInterpreter::applyConversion(const Value& v, ir::TypeId from, ir::Type
     if (from == to) {
         return v;
     }
+    // v0.3 §16.8: a distinct type and its representation convert by
+    // reinterpreting the representation bits (the integer value or float
+    // passes through); no implicit distinct<->repr mixing is emulated —
+    // semantic analysis already rejected it. Classification below works on
+    // the unwrapped representations while values keep their DECLARED
+    // (possibly distinct) types.
+    const ir::TypeId fromRepr = types_.unwrapDistinct(from);
+    const ir::TypeId toRepr = types_.unwrapDistinct(to);
     // v0.2 §4.4: array place -> element pointer (the address is the value).
-    if (types_.isArray(from) && types_.isPointer(to)) {
+    if (types_.isArray(fromRepr) && types_.isPointer(toRepr)) {
         return Value{VKind::Ptr, to, v.bits, 0.0};
     }
-    const bool fromPtr = types_.isPointer(from);
-    const bool toPtr = types_.isPointer(to);
+    const bool fromPtr = types_.isPointer(fromRepr);
+    const bool toPtr = types_.isPointer(toRepr);
     if (fromPtr && toPtr) {
         // Representation-preserving pointer move (VoidPtrToObjPtr,
-        // Qualification, Identity per §29.7 and §4.4).
+        // Qualification, Identity per §29.7 and §4.4; v0.3 also the fn-ptr
+        // move, which re-types the signature identity while carrying the
+        // same function index).
         return Value{VKind::Ptr, to, v.bits, 0.0};
     }
-    const ir::TypeRecord& fromRecord = types_.info(from);
-    const ir::TypeRecord& toRecord = types_.info(to);
+    const ir::TypeRecord& fromRecord = types_.info(fromRepr);
+    const ir::TypeRecord& toRecord = types_.info(toRepr);
     const bool fromUintptr =
         fromRecord.kind == ir::TypeKind::Prim && fromRecord.prim == ir::PrimKind::Uintptr;
     const bool toUintptr =
@@ -1290,20 +1446,20 @@ Value TreeInterpreter::applyConversion(const Value& v, ir::TypeId from, ir::Type
         defect(span, "unsupported pointer conversion pair");
         return v;
     }
-    const bool fromFloat = types_.isFloat(from);
-    const bool toFloat = types_.isFloat(to);
+    const bool fromFloat = types_.isFloat(fromRepr);
+    const bool toFloat = types_.isFloat(toRepr);
     const bool toF32 = toRecord.kind == ir::TypeKind::Prim &&
                        toRecord.prim == ir::PrimKind::F32;
     if (!fromFloat && !toFloat) {
         // integral <-> integral: sign- or zero-extend from the source width,
         // then truncate to the target width (wrapping, §32.7).
         const std::uint64_t raw =
-            types_.isSigned(from) ? signExtendBits(v.bits, widthBytes(from)) : v.bits;
+            types_.isSigned(fromRepr) ? signExtendBits(v.bits, widthBytes(from)) : v.bits;
         return Value{VKind::Int, to, truncateBits(raw, widthBytes(to)), 0.0};
     }
     if (!fromFloat && toFloat) {
         double d = 0.0;
-        if (types_.isSigned(from)) {
+        if (types_.isSigned(fromRepr)) {
             d = static_cast<double>(
                 static_cast<std::int64_t>(signExtendBits(v.bits, widthBytes(from))));
         } else {
@@ -1411,7 +1567,8 @@ std::uint64_t TreeInterpreter::placeAddress(const AstNode& node) {
                 defect(place->span, "malformed member place");
                 return 0;
             }
-            const ir::TypeId baseType = typeOf(*member.base);
+            // v0.3 §16.8: field lookup and offsets run on the representation.
+            const ir::TypeId baseType = types_.unwrapDistinct(typeOf(*member.base));
             if (!types_.isStruct(baseType) && !types_.isUnion(baseType)) {
                 defect(place->span, "member place base is not a struct or union");
                 return 0;
@@ -1840,23 +1997,22 @@ Value TreeInterpreter::callExtern(const semantic::FuncInfo& fn,
 }
 
 std::string TreeInterpreter::readCString(std::uint64_t address,
-                                          source::SourceSpan span) const {
+                                          source::SourceSpan span) {
     // Reads until the terminating NUL; the arena is a fixed vector, so the
     // scan is bounds-checked against its size (never reads past the end).
+    // The first byte goes through the same E6001 trap taxonomy as every
+    // other memory read (null / reserved / out-of-arena); the callers
+    // observe the trap through the halted flag.
     std::string out;
     const std::uint64_t size = static_cast<std::uint64_t>(mem_.size());
-    std::uint64_t cursor = address;
-    if (cursor < kNullZone || cursor >= size) {
-        // Reported by the caller through the halted flag; the const method
-        // cannot trap directly, so surface it as an empty string and let
-        // the caller's access check catch it.
-        return out;
+    if (!checkAccess(address, 1, span)) {
+        return out;  // trapped (null, reserved, or out-of-arena address)
     }
+    std::uint64_t cursor = address;
     while (cursor < size && mem_[static_cast<std::size_t>(cursor)] != 0) {
         out.push_back(static_cast<char>(mem_[static_cast<std::size_t>(cursor)]));
         ++cursor;
     }
-    (void)span;
     return out;
 }
 

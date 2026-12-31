@@ -1,0 +1,11 @@
+// Negative: bare composite tags are not accepted in v0.3 named type
+// references; the elaborated form `struct Point` is required (recorded).
+struct Point {
+    i32 x;
+};
+
+i32 main() {
+    Point p;
+    p.x = 1;
+    return p.x;
+}

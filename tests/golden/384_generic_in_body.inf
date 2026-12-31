@@ -1,0 +1,11 @@
+// Negative: a generic function declaration inside a function body
+// (Design §16.9): declarations are top-level only — the statement grammar
+// has no nested generic declaration form, so `T Id<T>(...)` in a body is a
+// syntax error (the local declaration `T Id` cannot carry a parameter
+// list).
+i32 main() {
+    T Id<T>(T v) {
+        return v;
+    }
+    return 0;
+}
