@@ -1,6 +1,6 @@
 # INFINITY Programming Language & Compiler
 
-**Document Version:** 0.4 (programmer-control and language-power expansion)  
+**Document Version:** 0.5 (additive capability expansion)  
 **Status:** Active Design & Initial Implementation  
 **Implementation Language:** C++  
 **Primary Objective:** Maximum expressive power and developer control, without requiring a particular programming paradigm or abstraction style.
