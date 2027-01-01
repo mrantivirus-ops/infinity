@@ -158,6 +158,12 @@ struct LInstr {
     ir::VRegId result{ir::VRegId::Invalid};
     RegClass resultClass{RegClass::GPR64};
     mir::CmpKind cmpKind{mir::CmpKind::Eq};  // relation carried from MIR Cmp
+    // v0.4 additive: operand signedness of the compared values (the MIR
+    // Cmp relation is signedness-agnostic; the semantic operand types
+    // decide — interpreter/wave-3 399_signed_compare). false = unsigned or
+    // unknown; the encoders signed setcc forms require it. Not printed by
+    // the dump (the dump format stays pinned by the goldens).
+    bool cmpSigned{false};
     ir::FunctionId callee{ir::FunctionId::Invalid};  // direct-call callee
     // §33.9: calls reference their ABISignature (index into
     // LFunction::abiSignatures) so caller and callee lower from one record.

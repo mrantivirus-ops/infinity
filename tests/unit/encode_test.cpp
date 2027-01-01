@@ -1,0 +1,679 @@
+// Wave 1 x86_64 encoder unit tests (v0.4 native backend, integrated machine
+// code encoder; docs/decisions.md "v0.4 milestone": x86_64-sysv-elf profile,
+// ELF64 relocatable objects, static non-PIE link model, 32-bit relative
+// branches, no rel8 sizing pass).
+// Contract basis: INFINITY Design Document v0.5 §33.12 (documented pseudo
+// expansion of vocabulary forms into encodings at final encoding), §38.4
+// (relocations: R_X86_64_64/R_X86_64_PLT32 forms), §27.3.6 (provenance),
+// §44.4 (instruction-selection output contract tests), and the shared data
+// contract compiler/codegen/object_model.hpp (FinalModule/FFunction/FInstr/
+// FOperand/FMemRef with the per-LOp operand conventions: results are
+// physical registers recorded as the FIRST operand; Store is
+// [value, MemRef]; Call carries calleeSymbol/stackArgBytes).
+//
+// Every expected byte sequence below was verified against the Intel
+// instruction-set encoding rules (opcode/ModRM/SIB/REX derivation cited per
+// case) and cross-checked by assembling the same instruction with GNU as
+// (binutils 2.44) and reading the machine code back — the strongest
+// available machine-code golden evidence short of hardware execution.
+//
+// Component header under construction by a parallel agent
+// (compiler/codegen/encoding/x86_64_encoder.hpp); this file codes exactly
+// the interface recorded in the v0.4 wave plan.
+#include "compiler/diagnostics/diagnostics.hpp"
+
+#include "compiler/ir/lir/lir.hpp"
+#include "compiler/target/target_model.hpp"
+
+// The shared contract header object_model.hpp references the ir::lir and
+// ir::mir namespaces unqualified inside namespace infinity::codegen, so
+// they must be visible at global scope when it parses (a standalone-include
+// defect of the existing header — reported for wave 2; qualified references
+// will compile identically under this order).
+using namespace infinity::ir;
+
+#include "compiler/codegen/object_model.hpp"
+#include "compiler/codegen/encoding/x86_64_encoder.hpp"
+#include "test_framework.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace infinity;
+using codegen::FinalModule;
+using codegen::FFunction;
+using codegen::FInstr;
+using codegen::FOperand;
+using codegen::ObjModule;
+using codegen::ObjReloc;
+using codegen::ObjRelocKind;
+using codegen::ObjSection;
+using codegen::ObjSymbol;
+
+namespace {
+
+const target::TargetMachine& machine() { return target::referenceTarget(); }
+
+ir::RegisterId regOf(const char* name) { return machine().registerByName(name); }
+
+// FOperand factories following object_model.hpp.
+FOperand phys(const char* name) {
+    FOperand op;
+    op.kind = FOperand::Kind::PhysReg;
+    op.reg = regOf(name);
+    return op;
+}
+FOperand intImm(std::int64_t value) {
+    FOperand op;
+    op.kind = FOperand::Kind::IntImm;
+    op.intImm = value;
+    return op;
+}
+FOperand fpImm(double value) {
+    FOperand op;
+    op.kind = FOperand::Kind::FpImm;
+    op.fpImm = value;
+    return op;
+}
+FOperand blockLabel(std::uint32_t ordinal) {
+    FOperand op;
+    op.kind = FOperand::Kind::BlockLabel;
+    op.blockLabel = ordinal;
+    return op;
+}
+FOperand memRef(const char* base, std::int32_t disp, std::uint32_t accessSize) {
+    FOperand op;
+    op.kind = FOperand::Kind::MemRef;
+    op.mem.base = regOf(base);
+    op.mem.disp = disp;
+    op.mem.accessSize = accessSize;
+    return op;
+}
+
+FInstr instr(lir::LOp op, std::vector<FOperand> operands,
+             mir::CmpKind cmpKind = mir::CmpKind::Eq) {
+    FInstr out;
+    out.op = op;
+    out.operands = std::move(operands);
+    out.cmpKind = cmpKind;
+    return out;
+}
+
+// A one-function FinalModule whose single function carries `body`; the
+// function symbol entry is pre-created (the shared symbol table is
+// finalization's output contract) at index 0. `appendRet` controls the
+// trailing terminator (an Unreachable-terminated body takes none).
+struct EncModule {
+    FinalModule fm;
+    explicit EncModule(std::vector<FInstr> body, bool appendRet = true) {
+        fm.entrySymbol = "main";
+        ObjSymbol mainSym;
+        mainSym.name = "main";
+        mainSym.kind = ObjSymbol::Kind::Function;
+        mainSym.defined = true;
+        mainSym.section = ObjSection::Text;
+        mainSym.alignment = 16;  // x86_64 code alignment
+        fm.symbols.push_back(mainSym);
+        FFunction fn;
+        fn.name = "main";
+        fn.symbolIndex = 0;
+        fn.blockCount = 1;
+        if (appendRet) {
+            body.push_back(instr(lir::LOp::Ret, {}));
+        }
+        fn.instrs = std::move(body);
+        fm.functions.push_back(std::move(fn));
+    }
+    void addExternal(const std::string& name) {
+        ObjSymbol ext;
+        ext.name = name;
+        ext.kind = ObjSymbol::Kind::External;
+        ext.defined = false;
+        fm.symbols.push_back(ext);
+    }
+};
+
+// Byte-golden comparison with a hex dump of the actual bytes on failure.
+void expectBytes(const std::vector<std::uint8_t>& got,
+                 const std::vector<std::uint8_t>& expected, const char* what) {
+    ++inf_test::checks();
+    if (got == expected) {
+        return;
+    }
+    ++inf_test::failures();
+    std::fprintf(stderr, "BYTE MISMATCH (%s):\n  expected:", what);
+    for (std::uint8_t b : expected) {
+        std::fprintf(stderr, " %02X", static_cast<unsigned>(b));
+    }
+    std::fprintf(stderr, "\n  actual:  ");
+    for (std::uint8_t b : got) {
+        std::fprintf(stderr, " %02X", static_cast<unsigned>(b));
+    }
+    std::fprintf(stderr, "\n  (lengths %zu vs %zu)\n", got.size(), expected.size());
+}
+
+std::unique_ptr<ObjModule> encode(FinalModule& fm, diag::DiagnosticEngine& engine) {
+    return codegen::encodeX86_64(fm, machine(), engine);
+}
+
+// Deep ObjModule equality for the determinism case.
+bool objModulesEqual(const ObjModule& a, const ObjModule& b) {
+    if (a.text != b.text || a.rodata != b.rodata || a.data != b.data ||
+        a.bssSize != b.bssSize || a.entrySymbol != b.entrySymbol ||
+        a.symbols.size() != b.symbols.size() || a.relocs.size() != b.relocs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.symbols.size(); ++i) {
+        const ObjSymbol& sa = a.symbols[i];
+        const ObjSymbol& sb = b.symbols[i];
+        if (sa.name != sb.name || sa.kind != sb.kind || sa.defined != sb.defined ||
+            sa.section != sb.section || sa.offset != sb.offset ||
+            sa.size != sb.size || sa.alignment != sb.alignment) {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < a.relocs.size(); ++i) {
+        const ObjReloc& ra = a.relocs[i];
+        const ObjReloc& rb = b.relocs[i];
+        if (ra.section != rb.section || ra.offset != rb.offset ||
+            ra.symbolIndex != rb.symbolIndex || ra.kind != rb.kind ||
+            ra.addend != rb.addend) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+// (1) mov rax, rcx == 48 89 C8.
+// MOV r/m64, r64 is REX.W + 89 /r with reg = source, rm = destination:
+// REX = 0x48; ModRM = mod(11) | reg(rcx=001) | rm(rax=000) = 0xC8.
+INF_TEST(encode_mov_reg_to_reg) {
+    // Convention: Mov = [result, source].
+    EncModule mod({instr(lir::LOp::Mov, {phys("rax"), phys("rcx")})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0x48, 0x89, 0xC8, 0xC3}, "mov rax, rcx; ret");
+}
+
+// (2) mov rax, 42 == 48 C7 C0 2A 00 00 00 (MOV r64, imm32 sign-extended:
+// REX.W + C7 /0 id, ModRM = 11 000 000 = C0, imm32 little-endian) and
+// mov rax, 0x123456789 == 48 B8 89 67 45 23 01 00 00 00 (MOV r64, imm64
+// "movabs": REX.W + B8+rd io with the little-endian 64-bit immediate).
+INF_TEST(encode_mov_imm32_and_movabs) {
+    {
+        EncModule mod({instr(lir::LOp::MovImm, {phys("rax"), intImm(42)})});
+        diag::DiagnosticEngine engine;
+        auto obj = encode(mod.fm, engine);
+        INF_CHECK(obj != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (obj != nullptr) {
+            expectBytes(obj->text,
+                         {0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0xC3},
+                         "mov rax, 42; ret");
+        }
+    }
+    {
+        // 0x123456789 does not fit a signed int32, so the encoder must take
+        // the imm64 form: LE bytes 89 67 45 23 01 00 00 00.
+        EncModule mod({instr(lir::LOp::MovImm, {phys("rax"), intImm(0x123456789)})});
+        diag::DiagnosticEngine engine;
+        auto obj = encode(mod.fm, engine);
+        INF_CHECK(obj != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (obj != nullptr) {
+            expectBytes(obj->text,
+                         {0x48, 0xB8, 0x89, 0x67, 0x45, 0x23, 0x01, 0x00, 0x00,
+                          0x00, 0xC3},
+                         "movabs rax, 0x123456789; ret");
+        }
+    }
+}
+
+// (3) add rbx, rax == 48 01 C3.
+// ADD r/m64, r64 is REX.W + 01 /r with reg = source(rax=000), rm = dest
+// (rbx=011): ModRM = 11 000 011 = 0xC3.
+INF_TEST(encode_add_reg_reg) {
+    // Convention: binary arithmetic = [result, lhs, rhs]; the two-address
+    // form has result == lhs.
+    EncModule mod({instr(lir::LOp::Add, {phys("rbx"), phys("rbx"), phys("rax")})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0x48, 0x01, 0xC3, 0xC3}, "add rbx, rax; ret");
+}
+
+// (4) SUB r64, r64 = REX.W + 29 /r. Both extension bit derivations are
+// pinned:
+//   sub r9, rax == 49 29 C1 — destination r9 needs REX.B (rm field
+//     low bits 001 with REX.B=1 -> r9); reg = rax(000); ModRM = 11 000 001
+//     = 0xC1; REX = W|B = 0x49.
+//   sub rax, r9 == 4C 29 C8 — source r9 needs REX.R (reg field low bits
+//     001 with REX.R=1 -> r9); rm = rax(000); ModRM = 11 001 000 = 0xC8;
+//     REX = W|R = 0x4C.
+// Verified against the Intel table and GNU as (`subq %rax,%r9` / `subq
+// %r9,%rax`): both assembler outputs match these bytes exactly.
+INF_TEST(encode_sub_rex_b_and_rex_r) {
+    {
+        EncModule mod({instr(lir::LOp::Sub, {phys("r9"), phys("r9"), phys("rax")})});
+        diag::DiagnosticEngine engine;
+        auto obj = encode(mod.fm, engine);
+        INF_CHECK(obj != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (obj != nullptr) {
+            expectBytes(obj->text, {0x49, 0x29, 0xC1, 0xC3}, "sub r9, rax; ret");
+        }
+    }
+    {
+        EncModule mod({instr(lir::LOp::Sub, {phys("rax"), phys("rax"), phys("r9")})});
+        diag::DiagnosticEngine engine;
+        auto obj = encode(mod.fm, engine);
+        INF_CHECK(obj != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (obj != nullptr) {
+            expectBytes(obj->text, {0x4C, 0x29, 0xC8, 0xC3}, "sub rax, r9; ret");
+        }
+    }
+}
+
+// (5) imul rbx, rcx == 48 0F AF D9.
+// IMUL r64, r/m64 is REX.W + 0F AF /r with reg = destination(rbx=011),
+// rm = source(rcx=001): ModRM = 11 011 001 = 0xD9.
+INF_TEST(encode_imul_reg_reg) {
+    EncModule mod({instr(lir::LOp::Mul, {phys("rbx"), phys("rbx"), phys("rcx")})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0x48, 0x0F, 0xAF, 0xD9, 0xC3}, "imul rbx, rcx; ret");
+}
+
+// (6) shl rax, 3 == 48 C1 E0 03.
+// SAL/SHL r64, imm8 is REX.W + C1 /4 ib: ModRM = 11 100 000 = 0xE0
+// (reg field 4 is the /4 extension, rm = rax), imm8 = 0x03.
+INF_TEST(encode_shl_imm8) {
+    // Convention: Shl = [result, value, amount]; the amount may be an
+    // IntImm operand ("width decided at encoding" -> imm8 form).
+    EncModule mod({instr(lir::LOp::Shl, {phys("rax"), phys("rax"), intImm(3)})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0x48, 0xC1, 0xE0, 0x03, 0xC3}, "shl rax, 3; ret");
+}
+
+// (7) Signed division path: DivS quotient rax, dividend rcx, divisor rcx
+// expands to
+//   mov rax, rcx    == 48 89 C8  (dividend into rax, MOV r/m64,r64)
+//   cqo             == 48 99      (REX.W + 99: sign-extend rax into rdx:rax)
+//   idiv rcx        == 48 F7 F9   (REX.W + F7 /7: ModRM = 11 111 001)
+// per the §33.12 final-encoding expansion of the documented divs pseudo
+// (§33.8 descriptor: dividend/divisor explicit, quotient result, rax/rdx
+// implicit).
+INF_TEST(encode_divs_expansion) {
+    EncModule mod({instr(lir::LOp::DivS, {phys("rax"), phys("rcx"), phys("rcx")})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x89, 0xC8, 0x48, 0x99, 0x48, 0xF7, 0xF9, 0xC3},
+                "mov rax, rcx; cqo; idiv rcx; ret");
+}
+
+// (8) Direct call rel32: E8 + rel32 placeholder (not pinned — the
+// displacement is unknown at encode time and patched by the linker),
+// carrying a PltRel32 relocation (R_X86_64_PLT32, the external-call form
+// of the static link model) with addend -4 recorded at the displacement
+// field's offset (call at text offset 0 -> reloc place 0+1).
+INF_TEST(encode_call_plt32_reloc) {
+    EncModule mod({instr(lir::LOp::Call, {})});
+    mod.fm.functions[0].instrs[0].calleeSymbol = 1;  // Malloc, external
+    mod.addExternal("Malloc");
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    // E8 rel32 is 5 bytes; the trailing Ret adds one more.
+    INF_CHECK_EQ(obj->text.size(), std::size_t{6});
+    if (obj->text.size() >= std::size_t{5}) {
+        INF_CHECK_EQ(obj->text[0], std::uint8_t{0xE8});
+    }
+    INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
+    if (obj->relocs.size() == std::size_t{1}) {
+        const ObjReloc& reloc = obj->relocs[0];
+        INF_CHECK(reloc.section == ObjSection::Text);
+        INF_CHECK_EQ(reloc.offset, std::uint64_t{1});
+        INF_CHECK_EQ(reloc.symbolIndex, std::uint32_t{1});
+        INF_CHECK(reloc.kind == ObjRelocKind::PltRel32);
+        INF_CHECK_EQ(reloc.addend, std::int64_t{-4});
+    }
+    // The external symbol survives into the object module (§38.3).
+    INF_CHECK(obj->symbols.size() >= std::size_t{2});
+    if (obj->symbols.size() >= std::size_t{2}) {
+        INF_CHECK(obj->symbols[1].name == "Malloc");
+        INF_CHECK(obj->symbols[1].kind == ObjSymbol::Kind::External);
+        INF_CHECK(!obj->symbols[1].defined);
+    }
+}
+
+// (9) jmp rel32 == E9 + disp32 with a computed intra-function target:
+// blocks [Br ->2], [Unreachable], [Ret]. The branch (5 bytes, offset 0)
+// targets block 2 which starts at offset 7, so disp = 7 - (0+5) = 2:
+// E9 02 00 00 00, then ud2 (0F 0B), then ret (C3). 32-bit relative
+// branches only per the recorded v0.4 branch policy (no rel8 pass).
+INF_TEST(encode_jmp_rel32) {
+    std::vector<FInstr> body;
+    body.push_back(instr(lir::LOp::Br, {blockLabel(2)}));
+    body.push_back(instr(lir::LOp::Unreachable, {}));
+    EncModule mod(std::move(body));
+    mod.fm.functions[0].blockCount = 3;
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0xE9, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B, 0xC3},
+                "jmp +2; ud2; ret");
+}
+
+// (10) ret == C3 and ud2 == 0F 0B.
+INF_TEST(encode_ret_and_ud2) {
+    {
+        EncModule mod({});
+        diag::DiagnosticEngine engine;
+        auto obj = encode(mod.fm, engine);
+        INF_CHECK(obj != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (obj != nullptr) {
+            expectBytes(obj->text, {0xC3}, "ret");
+        }
+    }
+    {
+        std::vector<FInstr> body;
+        body.push_back(instr(lir::LOp::Unreachable, {}));
+        EncModule mod(std::move(body), false);  // no trailing Ret after ud2
+        diag::DiagnosticEngine engine;
+        auto obj = encode(mod.fm, engine);
+        INF_CHECK(obj != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (obj != nullptr) {
+            expectBytes(obj->text, {0x0F, 0x0B}, "ud2");
+        }
+    }
+}
+
+// (11) Compare materialization (object_model.hpp: Cmp = [result, lhs,
+// rhs] with cmpKind; the result is the byte/word materialization target
+// of the emitted sequence). Cmp.Eq result eax, lhs rax, rhs rcx emits:
+//   cmp rax, rcx   == 48 39 C8   (REX.W + 39 /r; reg = rcx(001),
+//                                  rm = rax(000) -> ModRM C8)
+//   sete al        == 0F 94 C0   (SETE r/m8: 0F 94 /0; rm = al low byte
+//                                  view of the result register -> ModRM C0)
+//   movzx eax, al  == 0F B6 C0   (MOVZX r32, r/m8: 0F B6 /r; reg = eax
+//                                  (000), rm = al (000) -> ModRM C0)
+// pinning all three goldens as one deterministic sequence.
+INF_TEST(encode_cmp_materialization) {
+    std::vector<FInstr> body;
+    body.push_back(instr(lir::LOp::Cmp,
+                         {phys("eax"), phys("rax"), phys("rcx")},
+                         mir::CmpKind::Eq));
+    EncModule mod(std::move(body));
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x39, 0xC8, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+                "cmp rax, rcx; sete al; movzx eax, al; ret");
+}
+
+// (12) movsd xmm0, [rsp+16] == F2 0F 10 44 24 10.
+// MOVSD xmm, m64 is F2 0F 10 /r with ModRM mod=01 (disp8), reg = xmm0,
+// rm = 100 (SIB follows) -> 0x44; SIB = scale(00) index(none=100)
+// base(rsp=100) = 0x24; disp8 = 0x10. The no-index SIB form is required
+// because rsp cannot be a bare rm.
+INF_TEST(encode_load_movsd_rsp_disp) {
+    // Convention: Load = [result, MemRef source].
+    EncModule mod({instr(lir::LOp::Load, {phys("xmm0"), memRef("rsp", 16, 8)})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0xF2, 0x0F, 0x10, 0x44, 0x24, 0x10, 0xC3},
+                "movsd xmm0, [rsp+16]; ret");
+}
+
+// (13) mov [rsp+8], rbx == 48 89 5C 24 08.
+// MOV r/m64, r64 is REX.W + 89 /r with reg = rbx(011), rm = [rsp+disp8]
+// (mod=01, rm=100 -> SIB): ModRM = 0x5C, SIB = 0x24, disp8 = 0x08.
+INF_TEST(encode_store_rsp_disp) {
+    // Convention: Store = [value, MemRef].
+    EncModule mod({instr(lir::LOp::Store, {phys("rbx"), memRef("rsp", 8, 8)})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0x48, 0x89, 0x5C, 0x24, 0x08, 0xC3},
+                "mov [rsp+8], rbx; ret");
+}
+
+// (14) addsd xmm1, xmm0 == F2 0F 58 C8.
+// ADDSD xmm, xmm is F2 0F 58 /r with reg = destination xmm1(001),
+// rm = source xmm0(000): ModRM = 11 001 000 = 0xC8. No REX (both XMM
+// registers are in the low 8).
+INF_TEST(encode_addsd_reg_reg) {
+    // Convention: FAdd = [result, lhs, rhs].
+    EncModule mod({instr(lir::LOp::FAdd, {phys("xmm1"), phys("xmm1"), phys("xmm0")})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text, {0xF2, 0x0F, 0x58, 0xC8, 0xC3}, "addsd xmm1, xmm0; ret");
+}
+
+// (15) Full-function smoke: two immediate loads, one add, ret — the text
+// is the exact concatenation and the function symbol's offset/size are
+// set by the encoder.
+//   mov rax, 42 == 48 C7 C0 2A 00 00 00
+//   mov rcx, 5  == 48 C7 C1 05 00 00 00  (ModRM rm = rcx(001) -> C1)
+//   add rax, rcx == 48 01 C8             (reg = rcx, rm = rax -> C8)
+//   ret == C3
+INF_TEST(encode_full_function_smoke) {
+    std::vector<FInstr> body;
+    body.push_back(instr(lir::LOp::MovImm, {phys("rax"), intImm(42)}));
+    body.push_back(instr(lir::LOp::MovImm, {phys("rcx"), intImm(5)}));
+    body.push_back(instr(lir::LOp::Add, {phys("rax"), phys("rax"), phys("rcx")}));
+    EncModule mod(std::move(body));
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0x48, 0xC7, 0xC1,
+                 0x05, 0x00, 0x00, 0x00, 0x48, 0x01, 0xC8, 0xC3},
+                "entry + add + ret");
+    INF_CHECK_EQ(obj->entrySymbol, "main");
+    INF_CHECK(obj->symbols.size() >= std::size_t{1});
+    if (!obj->symbols.empty()) {
+        const ObjSymbol& mainSym = obj->symbols[0];
+        INF_CHECK(mainSym.name == "main");
+        INF_CHECK(mainSym.kind == ObjSymbol::Kind::Function);
+        INF_CHECK(mainSym.defined);
+        INF_CHECK(mainSym.section == ObjSection::Text);
+        INF_CHECK_EQ(mainSym.offset, std::uint64_t{0});
+        INF_CHECK_EQ(mainSym.size, std::uint64_t{18});
+    }
+}
+
+// Rodata: a string constant (§28.6; the u8[len+1] object adds the NUL)
+// is appended to ObjModule::rodata.
+INF_TEST(encode_rodata_string_constant) {
+    EncModule mod({});
+    mod.fm.stringData.emplace_back(std::uint32_t{1}, "hi\n");
+    ObjSymbol strSym;
+    strSym.name = "strlit0";
+    strSym.kind = ObjSymbol::Kind::Object;
+    strSym.defined = true;
+    strSym.section = ObjSection::Rodata;
+    strSym.size = 4;  // content + terminating NUL
+    strSym.alignment = 1;
+    mod.fm.symbols.push_back(strSym);
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->rodata, {'h', 'i', '\n', '\0'}, "rodata string constant");
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{4});
+}
+
+// Rodata: floating immediates are materialized through rodata
+// (object_model.hpp FpImm comment) as 8-byte little-endian doubles.
+// 1.5 = 0x3FF8000000000000 -> LE bytes 00 00 00 00 00 00 F8 3F.
+INF_TEST(encode_rodata_fp_constant) {
+    EncModule mod({instr(lir::LOp::MovImm, {phys("xmm0"), fpImm(1.5)})});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{8});
+    expectBytes(obj->rodata, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F},
+                "rodata double 1.5");
+}
+
+// BSS accounting: two 8-byte/8-aligned zero-initialized globals occupy
+// exactly 16 BSS bytes with sequential symbol offsets (recorded v0.4
+// ledger decision: zero initialized BSS symbols).
+INF_TEST(encode_bss_size_accounting) {
+    EncModule mod({});
+    for (const char* name : {"g0", "g1"}) {
+        codegen::FinalModule::GlobalObject global;
+        global.symbolIndex = static_cast<std::uint32_t>(mod.fm.symbols.size());
+        global.size = 8;
+        global.alignment = 8;
+        mod.fm.globals.push_back(global);
+        ObjSymbol sym;
+        sym.name = name;
+        sym.kind = ObjSymbol::Kind::Object;
+        sym.defined = true;
+        sym.section = ObjSection::Bss;
+        sym.alignment = 8;
+        mod.fm.symbols.push_back(sym);
+    }
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    INF_CHECK_EQ(obj->bssSize, std::uint64_t{16});
+    INF_CHECK(obj->symbols.size() >= std::size_t{3});
+    if (obj->symbols.size() >= std::size_t{3}) {
+        const ObjSymbol& g0 = obj->symbols[1];
+        const ObjSymbol& g1 = obj->symbols[2];
+        INF_CHECK(g0.section == ObjSection::Bss);
+        INF_CHECK(g1.section == ObjSection::Bss);
+        INF_CHECK(g0.kind == ObjSymbol::Kind::Object);
+        INF_CHECK(g1.kind == ObjSymbol::Kind::Object);
+        INF_CHECK_EQ(g0.offset, std::uint64_t{0});
+        INF_CHECK_EQ(g1.offset, std::uint64_t{8});
+        INF_CHECK_EQ(g0.size, std::uint64_t{8});
+        INF_CHECK_EQ(g1.size, std::uint64_t{8});
+        INF_CHECK_EQ(g0.alignment, std::uint32_t{8});
+        INF_CHECK_EQ(g1.alignment, std::uint32_t{8});
+    }
+}
+
+// Relocation order and determinism: two external calls emit their
+// R_X86_64_PLT32 relocations in emission order (call at offset 0 ->
+// place 1; call at offset 5 -> place 6), and encoding the same module
+// twice produces field-by-field identical ObjModules.
+INF_TEST(encode_deterministic_output_and_reloc_order) {
+    auto build = []() {
+        EncModule mod({instr(lir::LOp::Call, {}), instr(lir::LOp::Call, {})});
+        mod.fm.functions[0].instrs[0].calleeSymbol = 1;
+        mod.fm.functions[0].instrs[1].calleeSymbol = 2;
+        mod.addExternal("Malloc");
+        mod.addExternal("Free");
+        return mod;
+    };
+    EncModule modA = build();
+    EncModule modB = build();
+    diag::DiagnosticEngine engineA;
+    diag::DiagnosticEngine engineB;
+    auto objA = encode(modA.fm, engineA);
+    auto objB = encode(modB.fm, engineB);
+    INF_CHECK(objA != nullptr);
+    INF_CHECK(objB != nullptr);
+    INF_CHECK(!engineA.hasErrors());
+    INF_CHECK(!engineB.hasErrors());
+    if (objA == nullptr || objB == nullptr) {
+        return;
+    }
+    INF_CHECK_EQ(objA->relocs.size(), std::size_t{2});
+    if (objA->relocs.size() == std::size_t{2}) {
+        INF_CHECK_EQ(objA->relocs[0].offset, std::uint64_t{1});
+        INF_CHECK_EQ(objA->relocs[0].symbolIndex, std::uint32_t{1});
+        INF_CHECK(objA->relocs[0].kind == ObjRelocKind::PltRel32);
+        INF_CHECK_EQ(objA->relocs[0].addend, std::int64_t{-4});
+        INF_CHECK_EQ(objA->relocs[1].offset, std::uint64_t{6});
+        INF_CHECK_EQ(objA->relocs[1].symbolIndex, std::uint32_t{2});
+        INF_CHECK(objA->relocs[1].kind == ObjRelocKind::PltRel32);
+        INF_CHECK_EQ(objA->relocs[1].addend, std::int64_t{-4});
+    }
+    INF_CHECK_EQ(objA->text.size(), std::size_t{11});  // 2 calls + ret
+    INF_CHECK(objModulesEqual(*objA, *objB));
+    // Non-vacuous witness: both sides carry content.
+    INF_CHECK(!objA->text.empty());
+    INF_CHECK(!objA->relocs.empty());
+}

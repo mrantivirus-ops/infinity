@@ -17,11 +17,31 @@ constexpr DumpFlag kDumpFlags[] = {
     {"--dump-lir", DumpStage::LIR},
 };
 
+// Default ELF64 object path for --compile/--build: the input stem (file
+// name minus its last extension, directory part kept) plus ".o" —
+// "src/main.inf" -> "src/main.o"; a name without an extension gains only
+// the suffix; a leading-dot name keeps its dot (".hidden" ->
+// ".hidden.o"). Deterministic: the same input always yields the same path.
+[[nodiscard]] std::string inputStemObject(const std::string& file) {
+    const std::size_t slash = file.find_last_of('/');
+    const std::size_t dot = file.find_last_of('.');
+    const bool hasStemDot = dot != std::string::npos &&
+                            (slash == std::string::npos ? dot > 0
+                                                        : dot > slash + 1);
+    return (hasStemDot ? file.substr(0, dot) : file) + ".o";
+}
+
 }  // namespace
 
 Invocation parse(int argc, char** argv) {
     Invocation inv;
     const char* firstDump = nullptr;
+    // Native-mode parse state: the -o value is kept aside until the whole
+    // argv is known because its meaning depends on the mode (-o names the
+    // object under --compile and the executable under --build).
+    bool sawCompileFlag = false;
+    bool runtimeObjGiven = false;
+    std::string outputArg;
     const auto fail = [&inv](std::string message) {
         inv.usageError = true;
         inv.errorMessage = std::move(message);
@@ -54,6 +74,44 @@ Invocation parse(int argc, char** argv) {
             inv.options.interpret = true;
         } else if (arg == "--machine-diagnostics") {
             inv.options.machineDiagnostics = true;
+        } else if (arg == "--compile") {
+            inv.options.nativeCompile = true;
+            sawCompileFlag = true;
+        } else if (arg == "--build") {
+            inv.options.nativeCompile = true;
+            inv.options.linkExecutable = true;
+        } else if (arg == "-o") {
+            if (i + 1 >= argc) {
+                return fail("option '-o' requires an output path argument");
+            }
+            const std::string value =
+                (argv[i + 1] != nullptr) ? argv[i + 1] : "";
+            ++i;  // consume the -o value
+            if (value.empty()) {
+                return fail("option '-o' requires a non-empty output path");
+            }
+            if (!outputArg.empty()) {
+                return fail("multiple output paths given ('" + outputArg +
+                            "' and '" + value + "')");
+            }
+            outputArg = value;
+        } else if (arg == "--runtime-obj") {
+            if (i + 1 >= argc) {
+                return fail("option '--runtime-obj' requires a path argument");
+            }
+            const std::string value =
+                (argv[i + 1] != nullptr) ? argv[i + 1] : "";
+            ++i;  // consume the --runtime-obj value
+            if (value.empty()) {
+                return fail("option '--runtime-obj' requires a non-empty path");
+            }
+            if (runtimeObjGiven) {
+                return fail("multiple runtime object paths given ('" +
+                            inv.options.runtimeObjectPath + "' and '" +
+                            value + "')");
+            }
+            inv.options.runtimeObjectPath = value;
+            runtimeObjGiven = true;
         } else if (arg == "--help") {
             inv.help = true;
         } else if (arg == "--version") {
@@ -68,8 +126,38 @@ Invocation parse(int argc, char** argv) {
             inv.inputFile = arg;
         }
     }
-    if (!inv.usageError && !inv.help && !inv.version && inv.inputFile.empty()) {
-        return fail("no input file");
+    if (!inv.usageError && !inv.help && !inv.version) {
+        // Native-mode validation: the modes are mutually exclusive with the
+        // interpreter and with each other's redundant spellings, and the
+        // output-path options must name their consuming mode.
+        if (inv.options.interpret && inv.options.nativeCompile) {
+            return fail("'--interpret' cannot be combined with '--compile' or "
+                        "'--build'");
+        }
+        if (sawCompileFlag && inv.options.linkExecutable) {
+            return fail("'--build' implies '--compile'; pass only one");
+        }
+        if (!outputArg.empty() && !inv.options.nativeCompile) {
+            return fail("'-o' requires '--compile' or '--build'");
+        }
+        if (runtimeObjGiven && !inv.options.linkExecutable) {
+            return fail("'--runtime-obj' requires '--build'");
+        }
+        if (inv.inputFile.empty()) {
+            return fail("no input file");
+        }
+        // Native output-path defaults (v0.4, docs/decisions.md):
+        // --compile writes the input stem + ".o" (-o overrides); --build
+        // links "a.out" (-o overrides the executable; the object stays at
+        // the stem default).
+        if (inv.options.linkExecutable) {
+            inv.options.objectPath = inputStemObject(inv.inputFile);
+            inv.options.outputPath =
+                outputArg.empty() ? "a.out" : outputArg;
+        } else if (inv.options.nativeCompile) {
+            inv.options.objectPath =
+                outputArg.empty() ? inputStemObject(inv.inputFile) : outputArg;
+        }
     }
     return inv;
 }
@@ -81,10 +169,24 @@ const char* usageText() {
            "  --dump-tokens          Dump the token stream after lexing, then stop.\n"
            "  --dump-ast             Dump the parsed AST after parsing, then stop.\n"
            "  --dump-logical         Dump LogicalIR after semantic analysis.\n"
-           "  --dump-hir             Dump HIR.\n"
-           "  --dump-son             Dump the effect-typed Sea of Nodes.\n"
+           "  --dump-hir              Dump HIR.\n"
+           "  --dump-son              Dump the effect-typed Sea of Nodes.\n"
            "  --dump-mir             Dump SSA CFG MIR.\n"
-           "  --dump-lir             Dump pre-RA LIR (owner-reserved backend not run).\n"
+           "  --dump-lir             Dump pre-RA LIR.\n"
+           "  --compile              Run the native backend chain (owner-selected\n"
+           "                         instruction selection and register\n"
+           "                         allocation, machine finalization, x86_64\n"
+           "                         encoding) and write an ELF64 object file\n"
+           "                         (default: the input stem + \".o\"; -o\n"
+           "                         overrides). Dump flags print their\n"
+           "                         artifact first and the chain still runs.\n"
+           "  --build                --compile plus linking of an executable\n"
+           "                         through the documented linker driver with\n"
+           "                         the runtime shim object (default: a.out).\n"
+           "  -o <path>              Output path: the object file with --compile,\n"
+           "                         the executable with --build.\n"
+           "  --runtime-obj <path>   Runtime shim object linked by --build\n"
+           "                         (default: bin/runtime.o).\n"
            "  --no-verify            Skip per-stage IR verification (default: on,\n"
            "                         Design §27.3.2).\n"
            "  --interpret            Execute on the AST-level interpreter (conformance\n"
@@ -95,7 +197,8 @@ const char* usageText() {
            "\n"
            "Exit codes:\n"
            "  0  success (all reached stages verified; interpreted program returned 0)\n"
-           "  1  source program rejected (diagnostics reported)\n"
+           "  1  source program rejected (diagnostics reported); a linker failure\n"
+           "     under --build is reported as a diagnostic\n"
            "  2  usage error\n"
            "  3  internal compiler error (IR verification/lowering defect)\n"
            "  4  interpreter runtime trap (E6001/E6002); with --interpret the exit\n"
@@ -103,7 +206,7 @@ const char* usageText() {
 }
 
 const char* versionText() {
-    return "infc 0.3 (reference target profile x86_64-sysv-elf)\n";
+    return "infc 0.4 (reference target profile x86_64-sysv-elf)\n";
 }
 
 }  // namespace infinity::driver::cli

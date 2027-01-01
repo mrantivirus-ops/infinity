@@ -70,13 +70,14 @@ The INFINITY compiler is implemented in C++23 and uses the five canonical Interm
 
 ## Implementation Status
 
-The repository implements the v0.3 milestone (advanced type system, Design §25 Phase 3) on top of the completed v0.1 and v0.2 milestones:
+The repository implements the v0.4 milestone (native backend, Design §45 Phase H) on top of the completed v0.1 through v0.3 milestones:
 
 - Front end: source manager, diagnostics, lexer, parser, and AST.
 - Semantic analysis with the v0.3 advanced type system: type aliases, distinct types, generic functions and generic structs (monomorphized at the AST level), function pointer types, function values with indirect calls, and function overloading.
-- Five IR stages, each with a structural verifier, in the locked order: Logical IR, HIR, SoN, MIR, and LIR. The pipeline ends at verified pre-RA LIR.
-- The native backend is deliberately reserved to the project owner: instruction selection and register allocation exist as interfaces and contracts only, so no native executable is produced yet.
-- The interpreter (`--interpret`) is a conformance test vehicle, not a production execution path. The AOT and hybrid execution choices of the design remain in force and untouched.
+- Five IR stages, each with a structural verifier, in the locked order: Logical IR, HIR, SoN, MIR, and LIR.
+- The owner has selected the two reserved backend algorithms (docs/decisions.md, "v0.4 milestone"): instruction selection is bidirectional (an upward cost pass and a downward minimum-cost emission over a pattern table, composed with the delegated legalization core), and register allocation is iterated register coalescing.
+- The native chain is implemented for the x86_64-sysv-elf reference profile: bidirectional selection, IRC allocation, machine finalization (frame lowering, prologue/epilogue, callee-saved saves), an integrated x86-64 machine-code encoder, an ELF64 object writer, and a documented linker driver that invokes the platform linker with the runtime shim (Malloc/Realloc/Free). `--compile` emits a relocatable object; `--build` also links an executable.
+- The interpreter (`--interpret`) remains the conformance test vehicle; `tests/run_native.py` runs the executable golden programs through the native path and compares them against the interpreter and the recorded expectations.
 - Formal verification is a separate offline workflow under `verification/`. No obligation is PROVED; no release is certified. See `verification/obligations.json` and `verification/ledger.md`.
 
 ## Development Roadmap
@@ -113,6 +114,11 @@ make SAN=1
 
 # Header check, build, unit tests, golden suite, and lexer fuzz
 make test
+
+# Native-path gate: runtime shim object + end-to-end native suite
+# (requires a platform cc; compiles, links, runs, and compares each
+# executable golden program against the interpreter)
+make native
 
 # Standalone header compile check (IC23-PX §15.3)
 make verify-headers

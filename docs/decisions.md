@@ -344,3 +344,155 @@ choices, and owner-reserved backend algorithms are untouched. The lead
 read the complete revision-0.5 delta at integration; reference updates
 (README, skills, this ledger) are recorded above. The v0.3 milestone
 scope is unaffected; sections 57-62 remain unimplemented proposals.
+
+## v0.4 milestone: owner backend algorithm selection (2027-01-01)
+
+The project owner exercised the two §46.1/§46.2 reserved decisions:
+
+1. **Instruction selection: bidirectional selection.** A table driven
+   selection scheme with an upward cost accumulation pass over the
+   operation patterns of each MIR expression tree, followed by a downward
+   emission pass that applies the minimum cost cover. The pattern table
+   carries multiple alternatives per operation (fused address forms,
+   immediate width forms, branch relation forms) so the two directions
+   select among real alternatives.
+2. **Register allocation: iterated register coalescing.** Graph coloring
+   over the interference graph with move coalescing under conservative
+   Briggs and George tests, simplify, freeze, select, and spill phases,
+   iterated until every virtual register has a legal location.
+
+Milestone scope (Design §45 Phase H, first target and object emission).
+The following implementation decisions are recorded for owner
+ratification:
+
+- Target profile: x86_64-sysv-elf, the repository reference profile
+  (§35.14). This answers §46.6 for this milestone.
+- Object format: ELF64 relocatable objects with an integrated machine code
+  encoder; no external assembler (§46.8, §46.9 integrated writer).
+- Linker: the platform linker invoked through a documented driver
+  interface (§38.6 step 1); the driver records linker identity in its
+  command report (IC23-PX §9.9 manifest lite for development builds).
+- Link model: static style, non position independent executable where the
+  platform linker supports it (§38.5). Symbol addressing uses absolute
+  64 bit forms; external calls use PLT form relocations.
+- Branch policy: 32 bit relative branches only; no rel8 sizing pass in
+  this milestone (correctness first; code size is not a declared
+  performance objective for a development conformance vehicle).
+- Frame policy: caller frame pointer omitted; rsp relative addressing
+  after a fixed frame size; callee saved registers are saved and restored
+  through memory slots inside the frame (one slot per distinct register;
+  the recorded implementation form of the push/pop concept, recorded in
+  the wave records below); the outgoing argument area rounds to the 16
+  byte call boundary (closes the wave 3 deferred ABI rounding item).
+- Runtime boundary: the language builtin interface (print, Malloc,
+  Realloc, Free) and platform libc symbols (puts) resolve as external C
+  ABI symbols from a documented runtime shim linked by the driver
+  (§6.2, §21.1, §38.8 platform startup contract). The interpreter remains
+  the conformance vehicle; `--compile` drives the native path.
+- Globals: zero initialized BSS symbols; global initializer expressions
+  remain the pre-existing v0.1 HIR contract gap (recorded above), unchanged
+  and still owner reported.
+- The wave 1 implementation was produced by ten agents that read the
+  governing documents first; wave 2 is the all-code standards review wave
+  per the owner's two-wave process, iterated to conformance.
+
+## v0.4 milestone wave records
+
+### Wave 1: implementation record (owner-selected algorithms)
+
+Ten implementation agents plus the lead produced the native chain per the
+recorded scope: instruction selection
+(compiler/passes/instruction_selection/, the owner's bidirectional scheme
+composed of the delegated legalization core lir::lowerToLIR plus a
+cost-annotated upward pass and a downward min-cost rewrite pass over a
+27-entry pattern table), register allocation
+(compiler/passes/register_allocation/irc, iterated register coalescing),
+machine finalization (frame lowering, prologue/epilogue, symbol table),
+the integrated x86_64 encoder, the ELF64 object writer, the linker
+driver plus runtime shim (Malloc/Realloc/Free), the driver/CLI wiring
+(--compile object emission, --build executable link), the unit tests,
+and tests/run_native.py. The lead wrote the IRC allocator and integrated
+the wave after subagent infrastructure failures.
+
+Implementation decisions now in force (each a recorded deviation the code
+documents at its site):
+
+- Post-RA operand convention: operand VRegIds remain in the LIR;
+  verifyPostRA reads VRegInfo::assignedPhys and machine finalization maps
+  every vreg through the assignment. No LModule operand is rewritten to
+  a RegisterId variant.
+- Callee-saved registers save through memory slots at [rsp+off] created
+  by finalization; CalleeSaveRecord::slot stays Invalid from the
+  allocator by contract. One record per distinct register (dedup).
+- Branch policy: every BrCond emits its true and false edges explicitly
+  (test/jne + jmp rel32) so block layout order cannot change semantics.
+- Machine finalization carries per-instruction semantic widths
+  (FInstr::srcWidthBits/dstWidthBits) and comparison signedness
+  (cmpSigned, plumbed from the MIR operand types through lir::LInstr)
+  because the register roots carry no width/signedness of their own.
+- The string-const globals (semantic __str.N) intern into Rodata with
+  their bytes; they are skipped by both BSS passes so .bss is not
+  inflated and rodata symbol offsets are not clobbered.
+- Overload symbols disambiguate as name.<FunctionId> for the second and
+  later overloads of one name (minimal v0.4 form of §35.13 mangling).
+- Caller-side result recovery copies the ABI result register into the
+  allocated home after every call (direct and indirect).
+- IRC specifics recorded: FPR roots queried at their 128-bit bank width;
+  call arguments (consumed at the transfer) take no caller-clobber
+  interference; live-through values and non-call implicit-register
+  operands do; the spill worklist pushes one metric-lowest node per
+  stall round with priority (uses + 2*defs) / (degree + 1); rounds are
+  bounded at 32 with a fail-closed diagnostic; the freeze policy pushes
+  low-degree move-related nodes in a second sweep; coalescing rejects
+  endpoints that interfere directly and merges into precolored endpoints
+  only when no different precolored node of the same register constrains
+  the source; merges redirect the merged node's edges to the survivor;
+  def-vs-use edges within one instruction are not interference (a copy
+  source dies at its copy).
+- Encoder specifics recorded: semantic widths select compare, division,
+  shift and conversion sizes; two-address hazards resolve via xchg
+  (integer), operand-role swap (commutative float), and an eight-byte
+  stack-scratch window (FSub/FDiv); the dynamic-count shift preserves the
+  count (push/pop rcx) and fails closed when the destination itself is
+  rcx; shift counts mask to the value's semantic width; FpImm constants
+  materialize through .rodata .fpconst symbols; branch targets are
+  per-function labels patched after a fixed-size pass.
+
+### Wave 2: all-code standards review record (2027-01-01)
+
+Ten review agents read every component against the governing documents.
+Confirmed defects and their fixes (all applied and re-verified):
+FPR color set queried at 64 bits (f64 programs hung; now the 128-bit
+root width); call arguments received caller-clobber interference (a
+six-GP-argument call was uncolorable; now only live-through values and
+non-call implicit operands do); the recorded spill metric was not
+implemented and stall rounds pushed every remaining node (now one
+metric-lowest node per round); tied moves were wiped by the per-round
+move collection (now collected with the moves); duplicate callee-save
+records (now deduplicated); module globals double-counted string
+constants into BSS and clobbered rodata symbol offsets (now skipped in
+both passes); Div/Shift/IntToFp used the 64-bit register-view width for
+i32 values (now the semantic width: i32 division and literal shift
+masking verified against the interpreter); the FP two-address hazard was
+unhandled (now handled for all four ops); the dynamic-count shift could
+destroy its count (now preserved; the degenerate rcx-destination shape
+fails closed); the isel offset accumulation risked signed-overflow UB
+(now checked and abandoned); run_native misclassified programmatic
+interpreter exits 2/3/4 as usage/ICE/trap (now requires an error
+diagnostic on stderr).
+
+Deferred items recorded for later waves or owner decision: the fp-const
+rodata placement dependency between .fpconst and string symbol offsets
+(observed benign; producer-shaped regression test pending); frame and
+object offsets cast to int32 without a pre-check at their source;
+earlyClobber/lateUse/subregOf constraint inputs are not yet consumed by
+the allocator (latent: the v0.1-v0.3 front end emits no such vregs);
+tied pairs beyond fixed-register conflicts are merged as moves rather
+than as hard constraints; O(V*E) scans in the allocator's hot paths
+(measured optimization deferred per Directive 001); the isel pattern
+table's immediate-slot predicate and cost entries for the shift
+decomposition need alignment with the recorded table description; the
+native path's observable deviations from the interpreter remain: SIGFPE
+on integer division by zero, #DE on INT64_MIN/-1, and cvttsd2si
+saturation at |d| >= 2^63 (each recorded here; the interpreter is the
+conformance vehicle and the native path is the AOT execution vehicle).

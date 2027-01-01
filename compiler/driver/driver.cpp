@@ -1,11 +1,15 @@
-// Compiler driver: full v0.1 pipeline wiring and stage orchestration.
+// Compiler driver: full pipeline wiring and stage orchestration.
 // Contract basis: compiler/driver/driver.hpp (primary contract), INFINITY
-// Design Document v0.4 §10.3 (IR pipeline coordinator), §27.3.2 (every stage
+// Design Document v0.5 §10.3 (IR pipeline coordinator), §27.3.2 (every stage
 // is verifiable; verification default on), §27.3.3 (explicit target
-// selection; the reference profile is the only v0.1 profile), §27.4 (complete
-// compilation pipeline), §27.6 (stage-transition contracts). The pipeline
-// stops at verified pre-RA LIR: instruction selection and register allocation
-// are owner-reserved (§27.2, §46) and are reported, not claimed.
+// selection; the reference profile is the only implemented profile), §27.4
+// (complete compilation pipeline), §27.6 (stage-transition contracts), and —
+// for the v0.4 native chain under --compile/--build — §38.1-§38.8 (objects,
+// relocation, linking, process entry) and §45 Phase H per docs/decisions.md
+// v0.4. The default pipeline stops at verified pre-RA LIR and reports the
+// backend boundary state honestly; the native chain invokes the
+// owner-selected algorithms (bidirectional instruction selection; iterated
+// register coalescing) through their recorded interfaces.
 #include "compiler/driver/driver.hpp"
 
 #include <iostream>
@@ -14,6 +18,11 @@
 #include <utility>
 
 #include "compiler/abi/abi.hpp"
+#include "compiler/codegen/backend.hpp"
+#include "compiler/codegen/encoding/x86_64_encoder.hpp"
+#include "compiler/codegen/linker_driver/linker_driver.hpp"
+#include "compiler/codegen/object_model.hpp"
+#include "compiler/codegen/object_writer/elf64.hpp"
 #include "compiler/frontend/ast.hpp"
 #include "compiler/frontend/token.hpp"
 #include "compiler/ir/hir/hir.hpp"
@@ -21,6 +30,9 @@
 #include "compiler/ir/lir/lir.hpp"
 #include "compiler/ir/mir/mir.hpp"
 #include "compiler/ir/son/son.hpp"
+#include "compiler/passes/instruction_selection/isel.hpp"
+#include "compiler/passes/machine_finalization/finalize.hpp"
+#include "compiler/passes/register_allocation/irc.hpp"
 #include "compiler/semantic/generics.hpp"
 #include "compiler/semantic/semantic.hpp"
 #include "compiler/target/target_model.hpp"
@@ -70,6 +82,21 @@ namespace {
     return false;
 }
 
+// Fail-closed guard for the v0.4 native chain (IC23-PX §16.4): every
+// native component signals failure through the diagnostic engine. A
+// boolean failure carrying no Error/Ice is itself a compiler defect; the
+// driver reports it so a failed native compilation can never exit 0
+// claiming an artifact that was not produced.
+void reportSilentFailure(diag::DiagnosticEngine& diags, const char* stage) {
+    if (diags.hasErrors()) {
+        return;
+    }
+    diags.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+                 source::SourceSpan{},
+                 std::string("native chain stage failed without a diagnostic: ") +
+                     stage);
+}
+
 }  // namespace
 
 PipelineResult run(const std::string& fileName, const std::string& fileContents,
@@ -84,8 +111,14 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
         for (const frontend::Token& token : lexed.tokens) {
             std::cout << frontend::tokenDebugText(token) << '\n';
         }
-        result.exitCode = exitFor(diags);
-        return result;
+        // Under --compile/--build a dump flag prints its artifact first and
+        // the native chain still runs afterwards (v0.4); without the native
+        // flags the documented dump-then-stop behavior is unchanged. The
+        // same rule applies to every later dump stage below.
+        if (!opts.nativeCompile) {
+            result.exitCode = exitFor(diags);
+            return result;
+        }
     }
     if (lexed.hasErrors || diags.hasErrors()) {
         result.exitCode = exitFor(diags);
@@ -99,8 +132,10 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
         if (parsed.unit) {
             std::cout << frontend::dumpAst(*parsed.unit, sources);
         }
-        result.exitCode = exitFor(diags);
-        return result;
+        if (!opts.nativeCompile) {
+            result.exitCode = exitFor(diags);
+            return result;
+        }
     }
     if (parsed.hasErrors || diags.hasErrors()) {
         result.exitCode = exitFor(diags);
@@ -127,7 +162,8 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     }
 
     // A dump stage stops the pipeline once its artifact is dumped (unless an
-    // interpretation is requested, which requires the full pipeline).
+    // interpretation is requested, which requires the full pipeline; under
+    // --compile/--build the dump prints and the native chain still runs).
     const bool interpret = opts.interpret;
 
     // LogicalIR.
@@ -152,8 +188,10 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     }
     if (opts.dumpStage == DumpStage::LogicalIR && !interpret) {
         std::cout << logical::dump(*result.logical, types);
-        result.exitCode = exitFor(diags);
-        return result;
+        if (!opts.nativeCompile) {
+            result.exitCode = exitFor(diags);
+            return result;
+        }
     }
 
     // HIR.
@@ -174,8 +212,10 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     }
     if (opts.dumpStage == DumpStage::HIR && !interpret) {
         std::cout << hir::dump(*result.hir, types);
-        result.exitCode = exitFor(diags);
-        return result;
+        if (!opts.nativeCompile) {
+            result.exitCode = exitFor(diags);
+            return result;
+        }
     }
 
     // SoN.
@@ -195,8 +235,10 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     }
     if (opts.dumpStage == DumpStage::SoN && !interpret) {
         std::cout << son::dump(*result.son, types);
-        result.exitCode = exitFor(diags);
-        return result;
+        if (!opts.nativeCompile) {
+            result.exitCode = exitFor(diags);
+            return result;
+        }
     }
 
     // MIR.
@@ -216,8 +258,10 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
     }
     if (opts.dumpStage == DumpStage::MIR && !interpret) {
         std::cout << mir::dump(*result.mir, types);
-        result.exitCode = exitFor(diags);
-        return result;
+        if (!opts.nativeCompile) {
+            result.exitCode = exitFor(diags);
+            return result;
+        }
     }
 
     // ABI classification for every function (single source of truth, §35.6).
@@ -244,8 +288,162 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
         std::cout << lir::dump(*result.lir, types);
     }
 
-    // Report the owner-reserved backend boundary honestly (§27.2, §46; the
-    // driver never claims code generation that does not exist).
+    // ---- v0.4 native chain (docs/decisions.md v0.4; Design §27.4, §45
+    // Phase H) ----------------------------------------------------------
+    // Runs ONLY under --compile/--build; every pre-existing path above is
+    // untouched when the native flags are absent. Wiring order follows the
+    // stage-transition contracts (§27.6): instruction selection (owner-
+    // selected: bidirectional selection) -> verified selected pre-RA LIR ->
+    // register allocation (owner-selected: iterated register coalescing) ->
+    // verified allocated post-RA LIR -> machine finalization -> x86_64
+    // encoding -> ELF64 object writing -> (--build) platform linking via
+    // the documented linker driver. Every stage failure takes the standard
+    // diagnostic exit path (fail closed, IC23-PX §16.4); the object file is
+    // written only after all in-memory stages succeeded, so a failed
+    // compilation leaves no partial artifact.
+    if (opts.nativeCompile) {
+        // No implicit target assumptions (§27.3.3): the reference profile is
+        // the only implemented native target; the driver refuses to claim
+        // native output for any other triple instead of guessing.
+        if (machine.triple != "x86_64-sysv-elf") {
+            diags.report(diag::Severity::Error,
+                         diag::DiagCode::IrLoweringError,
+                         source::SourceSpan{},
+                         "native output is not implemented for target '" +
+                             machine.triple +
+                             "' (the reference profile is x86_64-sysv-elf)");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+        if (opts.objectPath.empty()) {
+            // The CLI layer resolves the output paths (driver.hpp Options);
+            // an empty path here is a driver wiring defect, never a write
+            // to an unnamed file.
+            diags.report(diag::Severity::Error,
+                         diag::DiagCode::IrLoweringError,
+                         source::SourceSpan{},
+                         "native object path is empty (driver wiring defect)");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+
+        // Instruction selection (MIR -> selected pre-RA LIR).
+        std::unique_ptr<codegen::InstructionSelector> selector =
+            codegen::makeBidirectionalSelector();
+        if (selector == nullptr) {
+            reportSilentFailure(diags, "instruction selector construction");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+        std::unique_ptr<lir::LModule> selected =
+            selector->select(*result.mir, *analysis, types, machine, diags);
+        if (selected == nullptr) {
+            reportSilentFailure(diags, "instruction selection");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+        if (opts.verifyAllStages) {
+            if (!verified(lir::verifyPreRA(*selected, machine, types),
+                          "selected pre-RA LIR", source::SourceSpan{}, diags)) {
+                result.exitCode = exitFor(diags);
+                return result;
+            }
+        }
+
+        // Register allocation (selected pre-RA LIR -> allocated post-RA LIR).
+        std::unique_ptr<codegen::RegisterAllocator> allocator =
+            codegen::makeIrcAllocator();
+        if (allocator == nullptr) {
+            reportSilentFailure(diags, "register allocator construction");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+        std::unique_ptr<lir::LModule> allocated =
+            allocator->allocate(*selected, machine, diags);
+        if (allocated == nullptr) {
+            reportSilentFailure(diags, "register allocation");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+        if (opts.verifyAllStages) {
+            if (!verified(lir::verifyPostRA(*allocated, machine),
+                          "allocated post-RA LIR", source::SourceSpan{},
+                          diags)) {
+                result.exitCode = exitFor(diags);
+                return result;
+            }
+        }
+
+        // Machine finalization (§27.4): frame offsets, prologue/epilogue,
+        // final pseudo expansion (post-RA LIR -> FinalModule).
+        std::unique_ptr<codegen::FinalModule> finalized =
+            codegen::finalizeModule(*allocated, *analysis, types, machine,
+                                    diags);
+        if (finalized == nullptr) {
+            reportSilentFailure(diags, "machine finalization");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+
+        // x86_64 machine-code encoding (FinalModule -> ObjModule); the
+        // integrated writer per the recorded §46.8/§46.9 decision.
+        std::unique_ptr<codegen::ObjModule> object =
+            codegen::encodeX86_64(*finalized, machine, diags);
+        if (object == nullptr) {
+            reportSilentFailure(diags, "x86_64 encoding");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+
+        // ELF64 relocatable object (§38.1/§38.2): written only now, after
+        // every in-memory stage succeeded — no partial artifacts.
+        if (!codegen::writeElf64Object(*object, opts.objectPath, diags)) {
+            reportSilentFailure(diags, "ELF64 object writing");
+            result.exitCode = exitFor(diags);
+            return result;
+        }
+
+        if (opts.linkExecutable) {
+            // Platform linker through the documented driver interface
+            // (§38.6 step 1); the runtime shim object supplies the
+            // language/platform boundary symbols (§38.8). The recorded
+            // command is reported as a NOTE for visible provenance (IC23-PX
+            // §9.9 manifest lite for development builds).
+            std::string linkCommand;
+            const codegen::LinkRequest linkRequest{
+                .objectPath = opts.objectPath,
+                .outputPath = opts.outputPath,
+                .runtimeObjectPath = opts.runtimeObjectPath};
+            if (!codegen::linkExecutable(linkRequest, diags, &linkCommand)) {
+                // Recorded exit convention: a linker failure is a
+                // diagnostic with exit 1 (the platform linker is an
+                // external tool; its failure is not a compiler defect).
+                // Fail closed if the linker driver failed without
+                // reporting anything.
+                if (!diags.hasErrors()) {
+                    diags.report(diag::Severity::Error,
+                                 diag::DiagCode::IrLoweringError,
+                                 source::SourceSpan{},
+                                 "linking the executable failed");
+                }
+                result.exitCode = 1;
+                return result;
+            }
+            diags.report(diag::Severity::Note,
+                         diag::DiagCode::BackendOwnerReserved,
+                         source::SourceSpan{},
+                         "linker command: " + linkCommand);
+        }
+        result.ok = !diags.hasErrors();
+        result.exitCode = exitFor(diags);
+        return result;
+    }
+
+    // Report the backend boundary state honestly (§27.2, §46; the driver
+    // never claims code generation that does not exist). v0.4: the
+    // owner-selected algorithms are implemented for the reference profile;
+    // without --compile/--build the pipeline still stops at the verified
+    // pre-RA LIR boundary, and the note points at the native flags.
     if (opts.dumpStage == DumpStage::None || opts.dumpStage == DumpStage::LIR ||
         interpret) {
         source::SourceSpan span{};
@@ -257,7 +455,10 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
                      diag::DiagCode::BackendOwnerReserved, span,
                      "pipeline completed through verified pre-RA LIR; "
                      "instruction selection and register allocation are "
-                     "owner-reserved and not implemented in v0.1");
+                     "owner-selected (bidirectional selection; iterated "
+                     "register coalescing) and implemented for the "
+                     "x86_64-sysv-elf reference profile; pass --compile or "
+                     "--build to emit native code");
     }
     result.ok = !diags.hasErrors();
 

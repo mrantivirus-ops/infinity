@@ -1,12 +1,16 @@
-# INFINITY compiler build (v0.3 advanced-type-system milestone).
+# INFINITY compiler build (v0.4 native-backend milestone).
 # Toolchain: g++ 14.2, GNU Make. C++23 per the locked implementation-language
-# decision (INFINITY Design Document v0.4 §1.2) under IC23-PX §0.
+# decision (INFINITY Design Document v0.5 §1.2) under IC23-PX §0.
 #
 # Modes:
 #   make                development build (strict diagnostics, -Werror)
 #   make SAN=1           validation build with ASan+UBSan (IC23-PX §12.3)
 #   make test            unit tests + golden/integration + lexer fuzz
 #                        (header check first, then build, then unit tests)
+#   make native          v0.4 native-path gate: runtime shim object + infc +
+#                        tests/run_native.py (requires a platform cc to build
+#                        bin/runtime.o and a platform linker for infc --build
+#                        via the documented linker driver)
 #   make verify-headers  standalone compile of every compiler/ header
 #   make clean
 #
@@ -14,8 +18,13 @@
 # manifest; this development Makefile is not a release configuration.
 
 CXX ?= g++
+# Platform C compiler for the runtime shim object (cc; overridable).
+CC ?= cc
 rwildcard = $(wildcard $1$2) $(foreach d,$(wildcard $1*/),$(call rwildcard,$d,$2))
 
+# Sources are auto-discovered by rwildcard: the v0.4 native-backend
+# components (compiler/passes/*, compiler/codegen/*) are picked up
+# automatically once they exist; no source list is maintained by hand.
 COMPILER_SRC := $(call rwildcard,compiler/,*.cpp)
 # The unit-test binary links the compiler sources except the driver's own
 # entry point; tests/unit/test_main.cpp provides main().
@@ -38,7 +47,7 @@ CXXFLAGS := $(BASE) $(OPT) $(WARNINGS) -I.
 
 BIN := bin
 
-.PHONY: all test verify-headers clean
+.PHONY: all test verify-headers clean native
 
 all: $(BIN)/infc $(BIN)/unit_tests
 
@@ -53,6 +62,17 @@ $(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC) \
                 $(call rwildcard,tests/unit/,*.hpp)
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) $(UNIT_SRC) -o $@ $(LDFLAGS)
+
+# Runtime shim object (v0.4 runtime boundary, docs/decisions.md; Design
+# §38.8 platform startup contract): the language builtin interface
+# (print/Malloc/Realloc/Free) and platform libc symbols resolve as external
+# C-ABI symbols from this object. Compiled with the platform cc as C99 under
+# the strict warning set (the rule documented in runtime/README.md);
+# consumed by infc --build through the documented linker driver
+# (bin/runtime.o is the --runtime-obj default).
+$(BIN)/runtime.o: runtime/infinity_runtime.c
+	@mkdir -p $(BIN)
+	$(CC) -std=c99 -Wall -Wextra -Werror -c runtime/infinity_runtime.c -o $(BIN)/runtime.o
 
 # Header self-containment check (v0.3 wave requirement; IC23-PX §15.3
 # "headers and modules MUST minimize unnecessary dependencies"): every
@@ -71,6 +91,14 @@ test: all
 	$(BIN)/unit_tests
 	python3 tests/run_tests.py ./$(BIN)/infc
 	python3 tests/fuzz_lexer.py ./$(BIN)/infc
+
+# v0.4 native-path gate (Design §45 Phase H): build the runtime shim object
+# and the compiler, then run the native-path harness (tests/run_native.py is
+# a v0.4 deliverable of this wave). Requires a platform cc (runtime shim)
+# and a platform linker (infc --build invokes it through the linker driver).
+# The `test` regression gate above is unchanged and needs neither.
+native: $(BIN)/runtime.o $(BIN)/infc
+	python3 tests/run_native.py ./$(BIN)/infc
 
 clean:
 	rm -rf $(BIN)

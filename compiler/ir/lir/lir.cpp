@@ -840,6 +840,11 @@ private:
         li.result = result;
         li.resultClass = classFor(instr.type);
         li.cmpKind = instr.cmpKind;  // relation carried from MIR Cmp
+        // v0.4: the compared values' signedness (semantic operand type;
+        // interpreter semantics for 399_signed_compare) — additive record,
+        // the dump format stays unchanged.
+        const ir::TypeId lhsType = typeOfValue(instr.operands[0]);
+        li.cmpSigned = ir::valid(lhsType) && types_.isSigned(effectiveType(lhsType));
     }
 
     // Cast legalization by (from, to) widths and banks (§32.7/§32.9): the

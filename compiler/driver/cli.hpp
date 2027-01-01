@@ -1,9 +1,13 @@
 // Driver-internal command-line parsing. Not part of the tracked contract
 // driver.hpp; it exists so the CLI surface is unit-testable without linking
 // the whole pipeline (see docs/decisions.md).
-// Contract basis: INFINITY Design Document v0.4 §10.3 (driver subsystem),
+// Contract basis: INFINITY Design Document v0.5 §10.3 (driver subsystem),
 // §27.3.2 (verification default: every stage verified), §24.1 (stable
-// machine-readable diagnostics). Exit-code conventions are defined by this
+// machine-readable diagnostics), and — for the v0.4 native options
+// --compile/--build/-o/--runtime-obj — §27.4/§45 Phase H and §38.6/§38.8
+// (docs/decisions.md v0.4: object emission and platform linking). This layer
+// also resolves the native output-path defaults (input stem + ".o", "a.out",
+// "bin/runtime.o") recorded there. Exit-code conventions are defined by this
 // driver and recorded in docs/decisions.md.
 #pragma once
 

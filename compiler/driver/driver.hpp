@@ -1,11 +1,15 @@
 // Compiler driver and pipeline coordinator.
-// Contract basis: INFINITY Design Document v0.4 §10.3 (driver, IR pipeline
+// Contract basis: INFINITY Design Document v0.5 §10.3 (driver, IR pipeline
 // coordinator: stage ordering and transformation invocation) and §27.4
-// (complete compilation pipeline). The v0.1 driver runs: lex -> parse ->
+// (complete compilation pipeline). The default driver runs: lex -> parse ->
 // semantic -> LogicalIR -> verify -> HIR -> verify -> SoN -> verify -> MIR ->
-// verify -> LIR(pre-RA) -> verify, then stops at the owner-reserved backend
-// boundary and reports that status honestly (AGENTS.md: never claim
-// release-readiness that does not exist).
+// verify -> LIR(pre-RA) -> verify, then stops at the backend boundary and
+// reports that state honestly (AGENTS.md: never claim release-readiness that
+// does not exist). Under --compile/--build the v0.4 native chain continues
+// after the verified pre-RA LIR stage (docs/decisions.md v0.4; Design §45
+// Phase H): owner-selected instruction selection and register allocation,
+// machine finalization, x86_64 encoding, ELF64 object writing, and (--build)
+// platform linking through the documented linker driver (§38.6, §38.8).
 #pragma once
 
 #include <cstdint>
@@ -33,6 +37,17 @@ struct Options {
     bool verifyAllStages{true};   // §27.3.2: every stage is verifiable
     bool interpret{false};        // conformance test vehicle (docs/decisions.md)
     bool machineDiagnostics{false};
+    // v0.4 native backend (docs/decisions.md v0.4; Design §27.4/§45 Phase H).
+    // The CLI layer (driver/cli.cpp) resolves the output paths before the
+    // driver sees them: objectPath defaults to the input stem + ".o"
+    // (explicit -o overrides), outputPath defaults to "a.out" (-o overrides
+    // under --build), and the runtime shim object defaults to
+    // "bin/runtime.o" (§38.8 platform startup contract).
+    bool nativeCompile{false};     // --compile or --build: run the native chain
+    bool linkExecutable{false};   // --build: additionally link an executable
+    std::string objectPath;       // ELF64 object output path
+    std::string outputPath;       // linked executable output path (--build)
+    std::string runtimeObjectPath{"bin/runtime.o"};  // link input shim
 };
 
 struct PipelineResult {
