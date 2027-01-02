@@ -1,0 +1,12 @@
+// v0.4 wave 3 regression: a seven-argument call (six GP registers plus
+// one stack argument; the outgoing area rounds to the 16-byte boundary)
+// with a value live across the call.
+i64 Sum7(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g) {
+    return a + b + c + d + e + f + g;
+}
+
+i32 main() {
+    i64 live = 11;
+    i64 r = Sum7(1, 2, 3, 4, 5, 6, 7);  // 28
+    return (r + live) as i32;            // 39
+}

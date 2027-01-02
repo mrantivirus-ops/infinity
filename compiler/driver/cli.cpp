@@ -158,6 +158,38 @@ Invocation parse(int argc, char** argv) {
             inv.options.objectPath =
                 outputArg.empty() ? inputStemObject(inv.inputFile) : outputArg;
         }
+        // Output-path collision guard (wave 3), AFTER the defaults are
+        // resolved: the object writer truncates its output and the linker
+        // writes over its own inputs, so a path naming an input file would
+        // silently destroy the source (or the runtime shim) while the
+        // compilation reports success; --build's object==output self-
+        // collision makes the linker write over its own input.
+        if (inv.options.nativeCompile) {
+            const bool links = inv.options.linkExecutable;
+            if (inv.options.objectPath == inv.inputFile ||
+                (links && inv.options.outputPath == inv.inputFile)) {
+                return fail("output path '" + inv.options.objectPath +
+                            "' collides with the input file '" + inv.inputFile +
+                            "' (the writer truncates its output)");
+            }
+            if (inv.options.runtimeObjectPath == inv.inputFile) {
+                return fail("--runtime-obj path collides with the input file '" +
+                            inv.inputFile + "'");
+            }
+            if (links && inv.options.objectPath == inv.options.outputPath) {
+                return fail("object path and output path are both '" +
+                            inv.options.outputPath +
+                            "' — the linker would write over its own input");
+            }
+            if (links && inv.options.runtimeObjectPath == inv.options.outputPath) {
+                return fail("--runtime-obj path collides with the output path '" +
+                            inv.options.outputPath + "'");
+            }
+            if (links && inv.options.runtimeObjectPath == inv.options.objectPath) {
+                return fail("--runtime-obj path collides with the object path '" +
+                            inv.options.objectPath + "'");
+            }
+        }
     }
     return inv;
 }

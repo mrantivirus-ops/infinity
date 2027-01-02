@@ -133,6 +133,16 @@ public:
         return static_cast<std::uint32_t>(fn_.abiSignatures.size() - 1u);
     }
 
+    // Wave 3: a callee signature carrying `paramCount` i64 parameters
+    // (the §33.9 call-operand-count check needs matching shapes).
+    std::uint32_t addCalleeSignatureN(ir::FunctionId callee, const char* name,
+                                       std::size_t paramCount) {
+        std::vector<ir::TypeId> params(paramCount, types_.prim(ir::PrimKind::I64));
+        fn_.abiSignatures.push_back(abi::classify(
+            callee, name, params, types_.prim(ir::PrimKind::I64), types_, machine_));
+        return static_cast<std::uint32_t>(fn_.abiSignatures.size() - 1u);
+    }
+
     void movImm(ir::VRegId result, std::int64_t value) {
         lir::LInstr& li = emit(lir::LOp::MovImm);
         li.operands.push_back(lir::LOperand{value});
@@ -167,6 +177,38 @@ public:
     void ret(ir::VRegId value) {
         lir::LInstr& li = emit(lir::LOp::Ret);
         li.operands.push_back(lir::LOperand{value});
+    }
+
+    // Wave-3 fixture extensions: a raw Call the test populates (argument
+    // vregs are inserted before the trailing regmask), the §33.6
+    // tied-operand relation, and the early-clobber constraint flag.
+    lir::LInstr& rawCall(ir::FunctionId callee, std::uint32_t signatureIndex,
+                         ir::VRegId result) {
+        lir::LInstr& li = emit(lir::LOp::Call);
+        li.callee = callee;
+        li.abiSignature = signatureIndex;
+        li.operands.push_back(
+            lir::LOperand{lir::RegMaskOperand{clobberMaskOf(machine_)}});
+        li.result = result;
+        li.resultClass = lir::RegClass::GPR64;
+        return li;
+    }
+    void setTied(ir::VRegId a, ir::VRegId b) {
+        for (lir::VRegInfo& info : fn_.vregs) {
+            if (info.id == a) {
+                info.tiedTo = b;
+            }
+            if (info.id == b) {
+                info.tiedTo = a;
+            }
+        }
+    }
+    void setEarlyClobber(ir::VRegId v) {
+        for (lir::VRegInfo& info : fn_.vregs) {
+            if (info.id == v) {
+                info.earlyClobber = true;
+            }
+        }
     }
 
     std::unique_ptr<lir::LModule> finish() {
@@ -733,5 +775,149 @@ INF_TEST(irc_callee_saved_recorded) {
             INF_CHECK(slot->size >= 8u);
             INF_CHECK(isPowerOfTwo(slot->alignment));
         }
+    }
+}
+
+// ---- wave 3 regression coverage (docs/decisions.md v0.4 wave records) ------
+// Fixture extension: FPR vregs and argument-carrying call sites.
+
+// (w3-irc-1) The recorded IRC specific (wave-2 fix, now regression-pinned):
+// a call's own RESULT takes no caller-clobber edges — it is recovered from
+// the ABI result register into its home, so a caller-clobbered color is
+// legal. With the pre-fix over-constraint, the result forced a callee-saved
+// color (a CalleeSaveRecord + prologue traffic for any call result).
+INF_TEST(irc_call_result_takes_no_clobber_edges) {
+    IrcFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    PreRAFn fn(FunctionId{1}, "main", fx.span, fx.types, machine);
+    const ir::VRegId result = fn.vreg();
+    const std::uint32_t calleeSig = fn.addCalleeSignature(FunctionId{2}, "get");
+    fn.call(FunctionId{2}, calleeSig, result);
+    fn.ret(result);
+    auto module = fn.finish();
+    INF_CHECK(lir::verifyPreRA(*module, machine, fx.types).ok);
+    diag::DiagnosticEngine engine;
+    auto out = codegen::makeIrcAllocator()->allocate(*module, machine, engine);
+    INF_CHECK(out != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    INF_CHECK(allAssignedLegal(out->functions.front(), machine));
+    // The crisp regression pin: the only post-call value is the result, so
+    // no callee-saved register is in use and no save record is emitted.
+    INF_CHECK(out->functions.front().calleeSaves.empty());
+}
+
+// (w3-irc-2) Six GP call arguments (consumed at the transfer — no
+// caller-clobber interference per the recorded rule) plus one live-through
+// value: the call stays colorable with no spill (the wave-2 fix, now
+// regression-pinned at the unit level).
+INF_TEST(irc_six_gp_call_arguments_colorable) {
+    IrcFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    PreRAFn fn(FunctionId{1}, "main", fx.span, fx.types, machine);
+    const ir::VRegId live = fn.vreg();
+    fn.movImm(live, 11);
+    const ir::VRegId a = fn.vreg();
+    const ir::VRegId b = fn.vreg();
+    const ir::VRegId c = fn.vreg();
+    const ir::VRegId d = fn.vreg();
+    const ir::VRegId e = fn.vreg();
+    const ir::VRegId f = fn.vreg();
+    fn.movImm(a, 1);
+    fn.movImm(b, 2);
+    fn.movImm(c, 3);
+    fn.movImm(d, 4);
+    fn.movImm(e, 5);
+    fn.movImm(f, 6);
+    const std::uint32_t calleeSig =
+        fn.addCalleeSignatureN(FunctionId{2}, "sum6", 6);
+    // A call carrying six argument vregs before the regmask, defining its
+    // recorded result (the verifier checks the result agreement).
+    const ir::VRegId sum = fn.vreg();
+    lir::LInstr& callInstr = fn.rawCall(FunctionId{2}, calleeSig, sum);
+    callInstr.operands.insert(callInstr.operands.begin(),
+                              {lir::LOperand{a}, lir::LOperand{b},
+                               lir::LOperand{c}, lir::LOperand{d},
+                               lir::LOperand{e}, lir::LOperand{f}});
+    const ir::VRegId total = fn.vreg();
+    fn.add(live, sum, total);
+    fn.ret(total);
+    auto module = fn.finish();
+    INF_CHECK(lir::verifyPreRA(*module, machine, fx.types).ok);
+    diag::DiagnosticEngine engine;
+    auto out = codegen::makeIrcAllocator()->allocate(*module, machine, engine);
+    INF_CHECK(out != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    INF_CHECK(allAssignedLegal(out->functions.front(), machine));
+    INF_CHECK(!hasSpillSlot(out->functions.front()));
+}
+
+// (w3-irc-3) Tied operands with CONFLICTING fixed registers fail the run
+// (IC23-PX §16.4: the diagnostic must actually stop the allocation — the
+// object must not be written).
+INF_TEST(irc_tied_conflicting_fixed_registers_fail_closed) {
+    IrcFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    PreRAFn fn(FunctionId{1}, "main", fx.span, fx.types, machine);
+    const ir::RegisterId r10 = machine.registerByName("r10");
+    const ir::RegisterId r11 = machine.registerByName("r11");
+    const ir::VRegId a = fn.vreg(r10);
+    const ir::VRegId b = fn.vreg(r11);
+    fn.setTied(a, b);
+    fn.movImm(a, 1);
+    fn.mov(b, a);
+    fn.ret(a);
+    auto module = fn.finish();
+    diag::DiagnosticEngine engine;
+    auto out = codegen::makeIrcAllocator()->allocate(*module, machine, engine);
+    INF_CHECK(out == nullptr);
+    INF_CHECK(engine.hasErrors());
+}
+
+// (w3-irc-4) The §33.15 constraint inputs the v0.4 allocator does not
+// consume are rejected at the trust boundary (recorded wave-3 decision).
+INF_TEST(irc_early_clobber_constraint_rejected) {
+    IrcFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    PreRAFn fn(FunctionId{1}, "main", fx.span, fx.types, machine);
+    const ir::VRegId a = fn.vreg();
+    fn.setEarlyClobber(a);
+    fn.movImm(a, 1);
+    fn.ret(a);
+    auto module = fn.finish();
+    diag::DiagnosticEngine engine;
+    auto out = codegen::makeIrcAllocator()->allocate(*module, machine, engine);
+    INF_CHECK(out == nullptr);
+    INF_CHECK(engine.hasErrors());
+}
+
+// (w3-irc-5) Callee-save dedup (the wave-2 fix, now regression-pinned):
+// two vregs pinned to the SAME callee-saved register over disjoint live
+// ranges produce exactly ONE save record.
+INF_TEST(irc_callee_save_record_dedup) {
+    IrcFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    PreRAFn fn(FunctionId{1}, "main", fx.span, fx.types, machine);
+    const ir::RegisterId rbx = machine.registerByName("rbx");
+    // Two vregs pinned to the same callee-saved register over DISJOINT
+    // live ranges: both color rbx, and the save record deduplicates.
+    const ir::VRegId a = fn.vreg(rbx);
+    const ir::VRegId r1 = fn.vreg();
+    fn.movImm(a, 1);
+    fn.add(a, a, r1);  // a dies here
+    const ir::VRegId b = fn.vreg(rbx);
+    const ir::VRegId r2 = fn.vreg();
+    fn.movImm(b, 2);
+    fn.add(b, b, r2);  // b dies here
+    fn.ret(r2);
+    auto module = fn.finish();
+    INF_CHECK(lir::verifyPreRA(*module, machine, fx.types).ok);
+    diag::DiagnosticEngine engine;
+    auto out = codegen::makeIrcAllocator()->allocate(*module, machine, engine);
+    INF_CHECK(out != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    INF_CHECK_EQ(out->functions.front().calleeSaves.size(), std::size_t{1});
+    if (!out->functions.front().calleeSaves.empty()) {
+        INF_CHECK(out->functions.front().calleeSaves[0].reg == rbx);
+        INF_CHECK(!ir::valid(out->functions.front().calleeSaves[0].slot));
     }
 }

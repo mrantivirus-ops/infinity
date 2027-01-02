@@ -1,0 +1,10 @@
+// v0.4 wave 3 regression: a dynamic (register-count) shift — the count
+// preservation path (push/pop rcx) and the dst==value==amount staging.
+i32 main() {
+    i64 v = 3;
+    i64 n = 5;
+    i64 r = v << n;          // 96
+    i64 s = r >> n;          // 3
+    i64 t = v * 2;           // 6
+    return (r + s + t) as i32;  // 96 + 3 + 6 = 105
+}

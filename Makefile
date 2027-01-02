@@ -65,11 +65,12 @@ $(BIN)/unit_tests: $(COMPILER_SRC) $(UNIT_SRC) \
 
 # Runtime shim object (v0.4 runtime boundary, docs/decisions.md; Design
 # §38.8 platform startup contract): the language builtin interface
-# (print/Malloc/Realloc/Free) and platform libc symbols resolve as external
-# C-ABI symbols from this object. Compiled with the platform cc as C99 under
-# the strict warning set (the rule documented in runtime/README.md);
-# consumed by infc --build through the documented linker driver
-# (bin/runtime.o is the --runtime-obj default).
+# (Malloc/Realloc/Free — §6.2 LOCKED builtins) resolves as external
+# C-ABI symbols from this object; program-declared platform libc symbols
+# (puts) resolve against the platform link. Compiled with the platform cc
+# as C99 under the strict warning set (the rule documented in
+# runtime/README.md); consumed by infc --build through the documented
+# linker driver (bin/runtime.o is the --runtime-obj default).
 $(BIN)/runtime.o: runtime/infinity_runtime.c
 	@mkdir -p $(BIN)
 	$(CC) -std=c99 -Wall -Wextra -Werror -c runtime/infinity_runtime.c -o $(BIN)/runtime.o

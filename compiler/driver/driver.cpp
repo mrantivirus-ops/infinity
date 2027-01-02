@@ -112,10 +112,13 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
             std::cout << frontend::tokenDebugText(token) << '\n';
         }
         // Under --compile/--build a dump flag prints its artifact first and
-        // the native chain still runs afterwards (v0.4); without the native
-        // flags the documented dump-then-stop behavior is unchanged. The
-        // same rule applies to every later dump stage below.
-        if (!opts.nativeCompile) {
+        // the native chain still runs afterwards (v0.4); under --interpret
+        // the full pipeline must run (an interpretation requires it — wave
+        // 3: the two early-return guards missed this and a dump+interpret
+        // combination silently produced no execution); without either, the
+        // documented dump-then-stop behavior is unchanged. The same rule
+        // applies to every later dump stage below.
+        if (!opts.nativeCompile && !opts.interpret) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -132,7 +135,7 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
         if (parsed.unit) {
             std::cout << frontend::dumpAst(*parsed.unit, sources);
         }
-        if (!opts.nativeCompile) {
+        if (!opts.nativeCompile && !opts.interpret) {
             result.exitCode = exitFor(diags);
             return result;
         }
@@ -173,15 +176,21 @@ PipelineResult run(const std::string& fileName, const std::string& fileContents,
         return result;
     }
     if (opts.verifyAllStages) {
+        // Root-span provenance is guarded BEFORE the verifier runs (wave 3):
+        // the nodes[root-1] access must not depend on the unverified input
+        // — an out-of-range root degrades to an empty span and the verifier
+        // itself rejects it one step later.
+        source::SourceSpan rootSpan = source::SourceSpan{};
+        if (result.logical->root != ir::NodeId::Invalid) {
+            const std::uint32_t rootIndex =
+                static_cast<std::uint32_t>(result.logical->root);
+            if (rootIndex >= 1u &&
+                static_cast<std::size_t>(rootIndex) <= result.logical->nodes.size()) {
+                rootSpan = result.logical->nodes[static_cast<std::size_t>(rootIndex) - 1u].span;
+            }
+        }
         if (!verified(logical::verify(*result.logical, *analysis, types),
-                      "LogicalIR", result.logical->root == ir::NodeId::Invalid
-                                      ? source::SourceSpan{}
-                                      : result.logical->nodes
-                                            [static_cast<std::size_t>(
-                                                 static_cast<std::uint32_t>(
-                                                     result.logical->root)) - 1]
-                                            .span,
-                      diags)) {
+                      "LogicalIR", rootSpan, diags)) {
             result.exitCode = exitFor(diags);
             return result;
         }

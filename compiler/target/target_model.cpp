@@ -132,9 +132,29 @@ std::vector<InstrDesc> buildInstrDescs() {
     simpleGpr2(LOp::And, "and");
     simpleGpr2(LOp::Or, "or");
     simpleGpr2(LOp::Xor, "xor");
-    simpleGpr2(LOp::Shl, "shl");
-    simpleGpr2(LOp::ShrS, "shrs");
-    simpleGpr2(LOp::ShrU, "shru");
+    {
+        // shl/shrs/shru: value/count explicit; the final-encoding expansion
+        // stages a DYNAMIC count through rcx (mov ecx, count, or the
+        // push/pop count-preservation sequence — x86's fixed count
+        // register; §33.8 implicit uses/defs). Declaring rcx lets the
+        // allocator keep live values out of it (wave 3: a live frame address
+        // colored into rcx across a dynamic shift was silently destroyed by
+        // the staging). Literal-count shifts take the C1 /ib form and never
+        // touch rcx — the declaration is the conservative worst case of the
+        // documented expansion.
+        for (LOp op : {LOp::Shl, LOp::ShrS, LOp::ShrU}) {
+            InstrDesc d;
+            d.mnemonic = (op == LOp::Shl) ? "shl"
+                        : (op == LOp::ShrS) ? "shrs"
+                                             : "shru";
+            d.resultBank = RegBank::GPR;
+            d.hasResult = true;
+            d.operands = {reg(RegBank::GPR, true), reg(RegBank::GPR, true)};
+            d.implicitUses = {ir::RegisterId{3}};  // rcx
+            d.implicitDefs = {ir::RegisterId{3}};  // rcx
+            add(op, d);
+        }
+    }
     {
         // divu/divs: dividend/divisor explicit; quotient is the result, the
         // remainder is an implicit def in rdx (§33.8 implicit defs). Pseudo

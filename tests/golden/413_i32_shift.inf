@@ -1,0 +1,12 @@
+// v0.4 wave 3 regression: i32 shifts at the SEMANTIC width (the encoder
+// previously used the 64-bit register view: ShrS on a negative i32 filled
+// from bit 63 and counts masked mod 64 instead of the interpreter's
+// mod 32).
+i32 main() {
+    i32 a = -8;
+    i32 b = a >> 2;          // -2 (sar at 32 bits)
+    u32 c = 4000000000;
+    u32 d = c >> 28;         // 14 (shr at 32 bits)
+    i32 e = 1 << 33;         // 2 (count masks to the 32-bit width)
+    return (b + 2) + (d as i32) + (e - 2);  // 0 + 14 + 0 = 14
+}

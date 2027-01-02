@@ -667,6 +667,8 @@ INF_TEST(finalize_string_and_global_symbols) {
 
     bool rodString = false;
     bool bssGlobal = false;
+    std::size_t rodObjects = 0;
+    std::size_t bssObjects = 0;
     for (const ObjSymbol& sym : final->symbols) {
         if (sym.section == codegen::ObjSection::Rodata && sym.kind == ObjSymbol::Kind::Object &&
             sym.defined && sym.size == std::uint64_t{4} &&
@@ -678,9 +680,20 @@ INF_TEST(finalize_string_and_global_symbols) {
             sym.alignment == std::uint32_t{8}) {
             bssGlobal = true;  // i64 zero-initialized global
         }
+        // Wave-3 strengthening (the wave-2 double-count regression): the
+        // string must NOT also appear as a Bss object inflating .bss, and
+        // each section carries exactly its own objects.
+        if (sym.section == codegen::ObjSection::Rodata && sym.defined) {
+            rodObjects += 1u;
+        }
+        if (sym.section == codegen::ObjSection::Bss && sym.defined) {
+            bssObjects += 1u;
+        }
     }
     INF_CHECK(rodString);
     INF_CHECK(bssGlobal);
+    INF_CHECK_EQ(rodObjects, std::size_t{1});
+    INF_CHECK_EQ(bssObjects, std::size_t{1});
 }
 
 // (6) Determinism: the same input module finalizes to a field-by-field
@@ -730,4 +743,247 @@ INF_TEST(finalize_rejects_unassigned_vreg) {
                                          engine);
     INF_CHECK(final == nullptr);
     INF_CHECK(engine.hasErrors());
+}
+
+// ---- wave 3 regression coverage (docs/decisions.md v0.4 wave records) ------
+
+// (w3-fin-1) CalleeSaveRecords WITHOUT a pre-paired slot (the allocator's
+// documented output: slot stays Invalid; finalization creates fresh slots):
+// one save Store and one restore Load per DISTINCT register, rsp-based,
+// distinct 8-byte-aligned displacements, save before body, restore after.
+INF_TEST(finalize_invalid_slot_callee_saves_created) {
+    FinFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    const RegisterId rbx = machine.registerByName("rbx");
+    const RegisterId r12 = machine.registerByName("r12");
+    const RegisterId rsp = machine.registerByName("rsp");
+    auto module = buildTinyPostRA(fx);
+    lir::LFunction& fn = module->functions.front();
+    fn.calleeSaves.push_back(lir::CalleeSaveRecord{rbx, FrameIndex::Invalid});
+    fn.calleeSaves.push_back(lir::CalleeSaveRecord{r12, FrameIndex::Invalid});
+
+    diag::DiagnosticEngine engine;
+    auto final = codegen::finalizeModule(*module, fx.analysis, fx.types, machine,
+                                         engine);
+    INF_CHECK(final != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (final == nullptr) {
+        return;
+    }
+    const std::vector<FInstr>& instrs = final->functions[0].instrs;
+    std::size_t rbxSaves = 0;
+    std::size_t r12Saves = 0;
+    std::size_t rbxLoads = 0;
+    std::size_t r12Loads = 0;
+    std::int64_t rbxSaveDisp = -1;
+    std::int64_t r12SaveDisp = -1;
+    for (const FInstr& instr : instrs) {
+        const auto slotOf = [&instr]() {
+            return instr.operands.size() == std::size_t{2} &&
+                           instr.operands[1].kind == FOperand::Kind::MemRef
+                       ? instr.operands[1].mem.disp
+                       : std::int64_t{-2};
+        };
+        if (instr.op == lir::LOp::Store &&
+            operandIsPhysReg(instr.operands[0], rbx)) {
+            rbxSaves += 1u;
+            rbxSaveDisp = instr.operands[1].mem.disp;
+        }
+        if (instr.op == lir::LOp::Store &&
+            operandIsPhysReg(instr.operands[0], r12)) {
+            r12Saves += 1u;
+            r12SaveDisp = instr.operands[1].mem.disp;
+        }
+        if (instr.op == lir::LOp::Load && firstOperandReg(instr, rbx) &&
+            instr.operands[1].kind == FOperand::Kind::MemRef &&
+            instr.operands[1].mem.base == rsp) {
+            rbxLoads += 1u;
+        }
+        if (instr.op == lir::LOp::Load && firstOperandReg(instr, r12) &&
+            instr.operands[1].kind == FOperand::Kind::MemRef &&
+            instr.operands[1].mem.base == rsp) {
+            r12Loads += 1u;
+        }
+        (void)slotOf;
+    }
+    INF_CHECK_EQ(rbxSaves, std::size_t{1});
+    INF_CHECK_EQ(r12Saves, std::size_t{1});
+    INF_CHECK_EQ(rbxLoads, std::size_t{1});
+    INF_CHECK_EQ(r12Loads, std::size_t{1});
+    if (rbxSaves == 1u && r12Saves == 1u) {
+        // Distinct 8-aligned fresh slots.
+        INF_CHECK(rbxSaveDisp != r12SaveDisp);
+        INF_CHECK(rbxSaveDisp >= 0);
+        INF_CHECK(r12SaveDisp >= 0);
+        INF_CHECK_EQ(rbxSaveDisp % 8, std::int64_t{0});
+        INF_CHECK_EQ(r12SaveDisp % 8, std::int64_t{0});
+    }
+}
+
+// (w3-fin-2) The 16-byte outgoing-area rounding at the boundary values
+// (the wave-2 fix closed the rounding; wave 3 pins the BOUNDARIES the old
+// single case missed): 7 params -> 8 bytes -> 16; 8 params -> 16 -> 16;
+// 5 params -> 0 -> 0.
+INF_TEST(finalize_outgoing_rounding_boundaries) {
+    for (const auto& [paramCount, areaBytes, expectedStackArgBytes] :
+         std::vector<std::tuple<std::size_t, std::uint32_t, std::uint32_t>>{
+             {7, 8, 16}, {8, 16, 16}, {5, 0, 0}}) {
+        FinFixture fx;
+        const target::TargetMachine& machine = target::referenceTarget();
+        // The external callee needs a semantic record (the extern sweep
+        // resolves by FunctionId; a missing record is a fixture error).
+        semantic::FuncInfo callee;
+        callee.id = FunctionId{2};
+        callee.name = "callee";
+        callee.returnType = fx.types.prim(PrimKind::I64);
+        for (std::size_t i = 0; i < paramCount; ++i) {
+            callee.paramTypes.push_back(fx.types.prim(PrimKind::I64));
+        }
+        callee.isExtern = true;
+        callee.span = fx.span;
+        fx.analysis.functions.push_back(callee);
+        auto module = std::make_unique<lir::LModule>();
+        module->isPostRA = true;
+        module->externFns.push_back(FunctionId{2});
+        lir::LFunction fn;
+        fn.function = FunctionId{1};
+        fn.name = "main";
+        fn.span = fx.span;
+        std::vector<ir::TypeId> params;
+        for (std::size_t i = 0; i < paramCount; ++i) {
+            params.push_back(fx.types.prim(PrimKind::I64));
+        }
+        fn.abiSignatures.push_back(abi::classify(
+            FunctionId{1}, "main", {}, fx.types.prim(PrimKind::I64), fx.types, machine));
+        fn.abiSignatures.push_back(abi::classify(
+            FunctionId{2}, "callee", params, fx.types.prim(PrimKind::I64),
+            fx.types, machine));
+        // Fixture sanity: the classifier's raw outgoing area.
+        INF_CHECK_EQ(fn.abiSignatures[1].outgoingArgAreaBytes, areaBytes);
+        // One argument vreg per parameter (registers are arbitrary — the
+        // shape is what finalization's call rewrite checks).
+        const char* argRegs[8] = {"r10", "r11", "rbx", "r9", "r8", "rcx", "rdx", "rsi"};
+        for (std::size_t i = 0; i < paramCount; ++i) {
+            fn.vregs.push_back(makeVReg(VRegId{static_cast<std::uint32_t>(i + 2)},
+                                        lir::RegClass::GPR64, 64,
+                                        machine.registerByName(argRegs[i]), fx.span));
+        }
+        lir::VRegInfo result = makeVReg(VRegId{1}, lir::RegClass::GPR64, 64,
+                                        machine.registerByName("rax"), fx.span);
+        result.fixedPhysReg = machine.intResultRegisterId();
+        fn.vregs.push_back(result);
+        lir::LBlock block;
+        block.id = ir::BlockId{1};
+        lir::LInstr call;
+        call.id = ir::InstructionId{1};
+        call.op = lir::LOp::Call;
+        call.callee = FunctionId{2};
+        call.abiSignature = 1;
+        for (std::size_t i = 0; i < paramCount; ++i) {
+            call.operands.push_back(
+                lir::LOperand{VRegId{static_cast<std::uint32_t>(i + 2)}});
+        }
+        call.operands.push_back(lir::LOperand{lir::RegMaskOperand{clobberMaskOf(machine)}});
+        call.result = VRegId{1};
+        call.resultClass = lir::RegClass::GPR64;
+        call.span = fx.span;
+        block.instrs.push_back(call);
+        lir::LInstr ret;
+        ret.id = ir::InstructionId{2};
+        ret.op = lir::LOp::Ret;
+        ret.span = fx.span;
+        block.instrs.push_back(ret);
+        fn.blocks.push_back(block);
+        module->functions.push_back(std::move(fn));
+
+        diag::DiagnosticEngine engine;
+        auto final = codegen::finalizeModule(*module, fx.analysis, fx.types,
+                                             machine, engine);
+        INF_CHECK(final != nullptr);
+        INF_CHECK(!engine.hasErrors());
+        if (final == nullptr) {
+            return;
+        }
+        bool foundCall = false;
+        for (const FInstr& instr : final->functions[0].instrs) {
+            if (instr.op != lir::LOp::Call) {
+                continue;
+            }
+            foundCall = true;
+            INF_CHECK_EQ(instr.stackArgBytes, expectedStackArgBytes);
+        }
+        INF_CHECK(foundCall);
+    }
+}
+
+// (w3-fin-3) Overload symbol disambiguation (recorded decision: the second
+// and later overloads of one name take name.<FunctionId>) and the wave-3
+// FFunction::name fix: the function's data-contract name IS the symbol.
+INF_TEST(finalize_overload_symbol_names) {
+    FinFixture fx;
+    const target::TargetMachine& machine = target::referenceTarget();
+    semantic::FuncInfo first;
+    first.id = FunctionId{1};
+    first.name = "Twice";
+    first.returnType = fx.types.prim(PrimKind::I64);
+    first.span = fx.span;
+    semantic::FuncInfo second;
+    second.id = FunctionId{2};
+    second.name = "Twice";
+    second.returnType = fx.types.prim(PrimKind::I64);
+    second.span = fx.span;
+    fx.analysis.functions.push_back(first);
+    fx.analysis.functions.push_back(second);
+
+    auto module = std::make_unique<lir::LModule>();
+    module->isPostRA = true;
+    for (std::uint32_t index = 0; index < 2u; ++index) {
+        lir::LFunction fn;
+        fn.function = FunctionId{index + 1u};
+        fn.name = "Twice";
+        fn.span = fx.span;
+        fn.abiSignatures.push_back(abi::classify(
+            FunctionId{index + 1u}, "Twice", {}, fx.types.prim(PrimKind::I64),
+            fx.types, machine));
+        lir::LBlock block;
+        block.id = ir::BlockId{1};
+        lir::LInstr ret;
+        ret.id = ir::InstructionId{1};
+        ret.op = lir::LOp::Ret;
+        ret.span = fx.span;
+        block.instrs.push_back(ret);
+        fn.blocks.push_back(block);
+        module->functions.push_back(std::move(fn));
+    }
+
+    diag::DiagnosticEngine engine;
+    auto final = codegen::finalizeModule(*module, fx.analysis, fx.types, machine,
+                                         engine);
+    INF_CHECK(final != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (final == nullptr) {
+        return;
+    }
+    // Exactly two Function symbols: "Twice" and the disambiguated
+    // "Twice.2" (FunctionId 2), and each FFunction names ITS symbol.
+    std::size_t functions = 0;
+    for (const ObjSymbol& sym : final->symbols) {
+        if (sym.kind == ObjSymbol::Kind::Function) {
+            functions += 1u;
+        }
+    }
+    INF_CHECK_EQ(final->symbols.size(), std::size_t{2});
+    INF_CHECK_EQ(functions, std::size_t{2});
+    if (final->symbols.size() == 2u) {
+        INF_CHECK(final->symbols[0].name == "Twice");
+        INF_CHECK(final->symbols[1].name == "Twice.2");
+        INF_CHECK(final->symbols[0].defined);
+        INF_CHECK(final->symbols[1].defined);
+    }
+    for (const FFunction& out : final->functions) {
+        INF_CHECK(out.symbolIndex < final->symbols.size());
+        if (out.symbolIndex < final->symbols.size()) {
+            INF_CHECK(out.name == final->symbols[out.symbolIndex].name);
+        }
+    }
 }

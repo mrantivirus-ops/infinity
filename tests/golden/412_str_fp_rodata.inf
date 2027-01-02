@@ -1,0 +1,15 @@
+// v0.4 wave 3 regression: the .rodata placement interplay between string
+// constants and .fpconst symbols (the deferred fpconst/string offset item):
+// both live in .rodata back to back with disjoint extents, a zero-initialized
+// global stays in .bss, and the fpconst dedups one bit pattern per constant.
+extern "C" i64 strlen(u8* text);
+
+i64 g;
+
+i32 main() {
+    u8* s = "hi";            // string constant interned into .rodata
+    f64 a = 1.5;             // .fpconst materialization
+    f64 b = a + 1.5;         // 3.0 (1.5 appears twice: one fpconst symbol)
+    i64 n = strlen(s);       // 2 (reads the string back through its symbol)
+    return (n as i32) + ((b - a) as i32) + (g as i32);  // 2 + 1 + 0 = 3
+}

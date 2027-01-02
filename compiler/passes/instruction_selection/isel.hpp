@@ -55,8 +55,11 @@
 //       imm32 — the imm8 class is a distinct table alternative — versus
 //       keeping the materialized register.
 //   (b) multiply by a small constant via MovImm: imul reg,imm32 versus a
-//       shift/lea decomposition when the constant is a power of two or a
-//       sum of two powers of two (Shl/AdrAdd forms).
+//       shift decomposition when the constant is a power of two (the
+//       sum-of-two-powers-of-two lea alternative is UNAVAILABLE in this
+//       vocabulary — the LOp set has no Lea op and AdrAdd is the
+//       address+immediate form, so the direct rule applies; recorded in
+//       the table as listed-unavailable).
 //   (c) single-use AdrAdd(x, const) feeding a Load/Store address: fold the
 //       constant into the memory operand displacement (MemOperand.byteOffset)
 //       versus keeping the explicit address add.
@@ -82,9 +85,12 @@
 // immediate-width rewrites of (a) and (b) are NOT representable in that
 // vocabulary: the Add/Sub/And/Or/Xor/Mul descriptors carry two Reg slots, so
 // an immediate operand in the right-hand slot is rejected by the pre-RA
-// verifier, and the integrated encoder's binary-int path
-// (compiler/codegen/encoding/x86_64_encoder.cpp, encodeBinaryInt/
-// encodeMul) likewise encodes register-form operands only. The pattern table
+// verifier. The integrated encoder's binary-int path (encodeBinaryInt/
+// encodeMul) DOES carry an immediate form for finalization-generated shapes
+// (frame adjustment, folded constants); the DORMANCY here is
+// descriptor-driven — rightHandSlotAcceptsImmediate queries the §33.8 slot
+// table at runtime and returns false for this profile's two-Reg descriptors,
+// so the rewrites never fire through the selection path. The pattern table
 // therefore records those alternatives with their real byte costs, and
 // their applicability predicates — which query the target's instruction
 // descriptors at runtime — keep them dormant on this profile: the DIRECT

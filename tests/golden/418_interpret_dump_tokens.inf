@@ -1,0 +1,7 @@
+// v0.4 wave 3 regression: --interpret combined with --dump-tokens runs
+// the FULL pipeline and interprets (the driver previously stopped after
+// the token dump: no execution, exit 0, no diagnostic). The token dump
+// still prints first; the program's own return value becomes the exit.
+i32 main() {
+    return 7;
+}

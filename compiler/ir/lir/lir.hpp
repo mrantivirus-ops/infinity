@@ -164,6 +164,12 @@ struct LInstr {
     // unknown; the encoders signed setcc forms require it. Not printed by
     // the dump (the dump format stays pinned by the goldens).
     bool cmpSigned{false};
+    // v0.4 wave 3 additive: operand signedness of the IntToFp source (the
+    // MIR conversion is signedness-agnostic; the semantic source type
+    // decides — the interpreter converts unsigned operands as u64/u32).
+    // false = signed or unknown. Not printed by the dump (the dump format
+    // stays pinned by the goldens).
+    bool srcUnsigned{false};
     ir::FunctionId callee{ir::FunctionId::Invalid};  // direct-call callee
     // §33.9: calls reference their ABISignature (index into
     // LFunction::abiSignatures) so caller and callee lower from one record.

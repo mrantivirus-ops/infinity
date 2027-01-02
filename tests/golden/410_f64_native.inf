@@ -1,0 +1,16 @@
+// v0.4 wave 3 regression: f64 arithmetic on the native path (the FPR
+// allocation + FP two-address hazards + .fpconst materialization + a
+// call with f64 argument and f64 result recovered from xmm0).
+f64 Scale(f64 x) {
+    return x * 2.0;
+}
+
+i32 main() {
+    f64 a = 1.5;
+    f64 b = a + 2.25;        // 3.75
+    f64 c = a - b;           // -2.25 (FSub hazard path)
+    f64 d = a * 4.0;         // 6.0
+    f64 e = d / 4.0;         // 1.5 (FDiv hazard path)
+    f64 s = Scale(a);        // 3.0 (f64 call argument + result)
+    return (b + c + d + e + s) as i32;  // 3.75 - 2.25 + 6 + 1.5 + 3 = 12
+}

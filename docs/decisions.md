@@ -384,11 +384,14 @@ ratification:
   the recorded implementation form of the push/pop concept, recorded in
   the wave records below); the outgoing argument area rounds to the 16
   byte call boundary (closes the wave 3 deferred ABI rounding item).
-- Runtime boundary: the language builtin interface (print, Malloc,
-  Realloc, Free) and platform libc symbols (puts) resolve as external C
-  ABI symbols from a documented runtime shim linked by the driver
-  (§6.2, §21.1, §38.8 platform startup contract). The interpreter remains
-  the conformance vehicle; `--compile` drives the native path.
+- Runtime boundary: the language builtin interface (Malloc, Realloc,
+  Free — §6.2 LOCKED builtins; wave 3 corrects this row's earlier `print`
+  mention: no print builtin exists in v0.4) and program-declared platform
+  libc symbols (puts) resolve as external C ABI symbols — the builtins from
+  the documented runtime shim linked by the driver, the libc symbols
+  against the platform link (§6.2, §21.1, §38.8 platform startup
+  contract). The interpreter remains the conformance vehicle; `--compile`
+  drives the native path.
 - Globals: zero initialized BSS symbols; global initializer expressions
   remain the pre-existing v0.1 HIR contract gap (recorded above), unchanged
   and still owner reported.
@@ -405,7 +408,8 @@ recorded scope: instruction selection
 (compiler/passes/instruction_selection/, the owner's bidirectional scheme
 composed of the delegated legalization core lir::lowerToLIR plus a
 cost-annotated upward pass and a downward min-cost rewrite pass over a
-27-entry pattern table), register allocation
+28-entry pattern table — wave 3 corrected the wave-1 record's 27),
+register allocation
 (compiler/passes/register_allocation/irc, iterated register coalescing),
 machine finalization (frame lowering, prologue/epilogue, symbol table),
 the integrated x86_64 encoder, the ELF64 object writer, the linker
@@ -496,3 +500,164 @@ native path's observable deviations from the interpreter remain: SIGFPE
 on integer division by zero, #DE on INT64_MIN/-1, and cvttsd2si
 saturation at |d| >= 2^63 (each recorded here; the interpreter is the
 conformance vehicle and the native path is the AOT execution vehicle).
+
+### Wave 3: all-code standards review record (2027-01-02)
+
+Ten review agents (instruction selection, IRC allocator, machine
+finalization, both halves of the x86_64 encoder, the ELF64 writer plus the
+producer contract, the linker driver/runtime shim/shared contracts, the
+driver/CLI/Makefile wiring, the unit suite, the native e2e harness/docs)
+read every v0.4 component against the governing documents and reported
+findings; the lead verified each one, applied every fix as the single
+writer, and re-ran the gates. No review agent edited a file. Twenty
+confirmed correctness/compliance defects were fixed:
+
+1. Encoder shifts ignored the semantic width (srcWidthBits): i32 shifts
+   executed as 64-bit — ShrS on a negative i32 sign-filled from bit 63 of
+   the zero-extended root and counts masked mod 64 instead of the
+   interpreter's mod 32. Fixed (32/64 operand forms; unsupported widths
+   fail closed). Goldens 413/414 pin the behavior.
+2. Dynamic-count shift with dst == value == amount never loaded cl (the
+   prep guard only ran when dst != value). Fixed (the staging now also
+   covers the count-in-destination shape).
+3. Sext/Zext of an 8-bit source in encodings 4..7 omitted the mandatory
+   REX (spl/bpl/sil/dil read as the unrelated ah/ch/dh/bh). Fixed with
+   the force term; byte-level unit goldens added.
+4. The f32 native chain was silently wrong: bare movss boundaries (raw
+   f32 bits zero-padded into an f64 register, addsd/comisd on garbage),
+   FpExt re-converting already-converted bits, FpTrunc leaving f32 bits
+   in the register. Fixed per the documented f64-register convention:
+   loads convert (movss + cvtss2sd), stores round once through the
+   convert-write-restore stack window, FpExt is the identity movaps,
+   FpTrunc is cvtsd2ss + cvtss2sd. Golden 411 pins arithmetic, the
+   boundary and the round-trip.
+5. Unsigned IntToFp converted the bit pattern as SIGNED (u32
+   3000000000 became -1294967296.0). The source signedness is now plumbed
+   from the semantic types through LInstr/FInstr (srcUnsigned, mirroring
+   cmpSigned); unsigned u32 converts exactly (cvtsi2sd e32 +
+   jns/addsd-2^32 against a .fpconst); unsigned u64 fails closed with a
+   diagnostic (recorded gap below). Golden 415 pins the u32 conversion.
+6. The allocator gave the call's own RESULT caller-clobber edges —
+   outside the recorded rule (live-through values and non-call implicit
+   operands only): every live FP call result was forced to spill (16 XMM
+   clobber edges = K) and every GPR result forced into a callee-saved
+   register. Fixed (defs are skipped in the clobber-edge walk). Unit
+   irc_call_result_takes_no_clobber_edges pins it.
+7. The tied-pair conflicting-fixed-register diagnostic did not fail the
+   run: collectMoves returned void and allocation completed with an Error
+   on the engine, so the object could be written. Fixed (the failure
+   propagates; allocate returns null). Unit test added.
+8. IRC hardening, all fail-closed or correctness guards: both-precolored
+   different-color merges can no longer silently override a pin; the
+   coalescing guard reads the CURRENT adjacency; pins resolve to
+   storage-unit ROOTS through the target model (§34.4 — a view pin never
+   matched the root-keyed tables); liveness rejects empty blocks (the
+   instrs.back() UB under --no-verify); vregClass reports unregistered
+   vregs instead of silently defaulting GPR64; §33.15 tied pairs verify
+   equal colors after coloring.
+9. earlyClobber/lateUse/subregOf allocator inputs are REJECTED at the
+   allocator's trust boundary with a diagnostic (the recorded latent
+   ignore becomes an explicit stop; full consumption remains deferred).
+10. The shift descriptors declared no implicit rcx: the encoder's
+    count staging clobbers rcx, and a live value the allocator colored
+    into rcx across a dynamic shift was silently destroyed (golden 413's
+    first native run segfaulted on exactly this). The descriptors now
+    record rcx as implicit use/def (the conservative worst case of the
+    documented §33.12 expansion; literal-count shifts never touch it).
+11. The entry parameter moves and the call-site argument placement are
+    PARALLEL copies; sequential emission in collection order destroyed
+    values in permutation cycles (a seven-argument call lost its fifth
+    argument; a callee's entry cycle lost the value staged in the
+    destination register). Finalization now lowers both groups
+    topologically with a save-all/restore-all stack window for the
+    remaining cycle, and stages an indirect call's target register when a
+    placement move writes it. Golden 416 pins the seven-argument call.
+12. --interpret with --dump-tokens/--dump-ast silently produced no
+    execution (exit 0, no diagnostic): the two early-return guards
+    missed the interpretation requirement. Fixed; golden 418 pins the
+    combination.
+13. The CLI now rejects output-path collisions (output naming the input
+    file, the runtime shim, or --build's object==output) — the object
+    writer truncates its output, so those combinations silently destroyed
+    sources. cli_test.cpp pins every class.
+14. Driver/encoder/ELF hardening: the LogicalIR root-span access is
+    guarded before the verifier runs (no unverified-input indexing);
+    the encoder's ALU-immediate form range-checks the imm32 field; the
+    label bookkeeping uses a never-defined sentinel; default opcode
+    switch arms fail closed; the division divisor-in-rax/rdx shape fails
+    closed; run_native recognizes the full E6001/E6002 trap family.
+15. finalize.cpp frameRefOf pre-checks the byte-offset operand before
+    the addition (the signed-overflow UB twin of the isel fix); the five
+    remaining frame-offset narrowing sites gained source-level
+    int32 pre-checks, and the call's outgoing-area cast gained a bound
+    check — the wave-2 deferred "frame and object offsets cast to int32
+    without a pre-check at their source" item is CLOSED for the
+    finalization and ELF writer sides (the encoder's three sites were
+    already checked; the writer's StringPool gained an overflow guard).
+16. FFunction::name now carries the interned SYMBOL name (the data
+    contract), so overloaded functions no longer expose an unmangled
+    name; unit-tested with the name.<FunctionId> disambiguation.
+17. ELF64 writer: the recomputed .bss symbol extent is cross-checked
+    against bssSize (divergence fails closed instead of silently
+    mismatching st_values with sh_size); relocation and defined-symbol
+    extents are validated; the stale "test pins goldens WITHOUT this +1"
+    comment is corrected (the tests pin the n+1 mapping).
+18. The linker driver rejects paths beginning with '-' (a leading-dash
+    positional argument is parsed as an option by the cc driver —
+    option injection through --runtime-obj) and drains the identity
+    probe's pipe to EOF (a verbose --version could otherwise deadlock
+    pclose on the link success path).
+19. The semantic layer now REJECTS aggregate declarations whose total
+    size overflows the u32 span model (dims product and, for
+    scalar-representation bases, byte size) — the target layout service
+    SATURATES to 0xFFFFFFFF, and a saturated GLOBAL array was silently
+    under-allocated in .bss. Aggregate bases whose byte size needs the
+    target layout service (struct/union elements) remain a recorded
+    residual gap.
+20. isel: the pass-2 consumed marking is now transitive (a folded-away
+    node's own consumed children die with it instead of surviving as
+    dead code on future profiles); the Load/Store fold charges the
+    terminal base/index covers symmetrically with the keep alternative;
+    the pattern-table record is corrected to its real 28 entries; the
+    isel.hpp vocabulary-boundary statements now match the implementation
+    (the encoder's immediate binary form exists for finalization shapes;
+    the sum-of-two-powers lea alternative is listed-unavailable).
+
+Deferred items closed this wave: the fp-const/string rodata regression
+test (golden 412 plus the strengthened finalize unit test — the placement
+arithmetic was verified correct, so the test is the pin); the isel
+pattern-table alignment (verified faithful; the two record corrections
+above); the frame/object offset pre-checks (item 15).
+
+Deferred items unchanged: the O(V*E)-class allocator scans (Directive
+001: measured optimization pending benchmarks); the recorded
+native/interpreter deviations (SIGFPE on integer division by zero, #DE
+on INT64_MIN/-1, cvttsd2si saturation at |d| >= 2^63).
+
+New records and owner-visible gaps from this wave: unsigned u64->f64
+fails closed with a diagnostic (the interpreter converts exactly; an
+exact split sequence is future work); 8/16-bit semantic widths fail
+closed at MovImm/Cmp/Div/IntToFp/shifts (the v0.4 native boundary —
+narrow loads/stores/Sext/Zext/Trunc ARE supported); the object model's
+symbol subset (no linkage/visibility field; every defined symbol binds
+STB_GLOBAL, .symtab sh_info = 1) is now recorded as the v0.4 subset of
+the §38.3 full model; the linker driver's failures borrow E4002 (a
+dedicated toolchain-failure diagnostic code is OPEN for the owner); an
+object-writer environment failure (unwritable output path) currently
+classifies as ICE exit 3 while the analogous linker environment failure
+exits 1 — a taxonomy decision for the owner; the #DE and cvttsd2si
+deviations have no deviation-shaped golden (the harness fail-louds on
+unexpected signals, which stays correct); run_native's own classification
+logic has no self-test; the elf writer's two file-artifact unit tests
+stage artifacts in the process CWD; the driver's command-report linker
+identity is not asserted by any gate; the aggregate span-model rejection
+does not cover aggregate (struct/union) element bases.
+
+Test extensions this wave: 9 golden cases (410 f64 native arithmetic and
+f64 call result; 411 the f32 boundary; 412 string/fpconst/rodata + BSS
+global; 413 i32 shifts at the semantic width; 414 dynamic-count shifts;
+415 unsigned u32->f64; 416 the seven-argument call; 417 i32/u32
+division; 418 interpret+dump-tokens) with the native RUNNABLE rows, a
+new tests/unit/cli_test.cpp (9 tests over the CLI surface), 12 encoder
+byte-golden tests, 5 IRC contract tests, 3 finalization tests and the
+strengthened string/BSS assertion.

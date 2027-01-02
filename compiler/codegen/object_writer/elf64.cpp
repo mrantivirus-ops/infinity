@@ -78,19 +78,25 @@ void emitU8(std::vector<std::uint8_t>& out, std::uint8_t v) { out.push_back(v); 
 
 void emitU16(std::vector<std::uint8_t>& out, std::uint16_t v) {
     for (std::size_t i = 0; i < 2; ++i) {
-        emitU8(out, static_cast<std::uint8_t>((v >> (8u * i)) & 0xFFu));
+        emitU8(out, static_cast<std::uint8_t>((static_cast<unsigned>(v) >>
+                                              (8u * static_cast<unsigned>(i))) & 0xFFu));
     }
 }
 
 void emitU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
     for (std::size_t i = 0; i < 4; ++i) {
-        emitU8(out, static_cast<std::uint8_t>((v >> (8u * i)) & 0xFFu));
+        emitU8(out, static_cast<std::uint8_t>((static_cast<unsigned>(v) >>
+                                              (8u * static_cast<unsigned>(i))) & 0xFFu));
     }
 }
 
 void emitU64(std::vector<std::uint8_t>& out, std::uint64_t v) {
     for (std::size_t i = 0; i < 8; ++i) {
-        emitU8(out, static_cast<std::uint8_t>((v >> (8u * i)) & 0xFFu));
+        // v is already uint64_t: shift and mask in full width (the
+        // unsigned cast of the 16/32-bit helpers exists because their v
+        // promotes to SIGNED int; casting here would truncate).
+        emitU8(out, static_cast<std::uint8_t>(
+                           (v >> (8u * static_cast<unsigned>(i))) & 0xFFu));
     }
 }
 
@@ -127,6 +133,14 @@ public:
                 return offset;
             }
         }
+        // st_name/sh_name offsets are Elf32 words: a pool beyond 4 GiB
+        // would silently alias name offsets, so the overflow is recorded
+        // here and fails the build closed below (unreachable at v0.4
+        // scale, but the cast is no longer unchecked — wave 3).
+        if (bytes_.size() > 0xFFFFFFFFull) {
+            overflowed_ = true;
+            return 0;
+        }
         const auto offset = static_cast<std::uint32_t>(bytes_.size());
         for (const char c : name) {
             bytes_.push_back(static_cast<std::uint8_t>(c));
@@ -136,6 +150,8 @@ public:
         return offset;
     }
 
+    [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+
     [[nodiscard]] const std::vector<std::uint8_t>& bytes() const noexcept {
         return bytes_;
     }
@@ -143,6 +159,7 @@ public:
 private:
     std::vector<std::uint8_t> bytes_;
     std::vector<std::pair<std::string, std::uint32_t>> entries_;
+    bool overflowed_{false};
 };
 
 // ---- planned section (the in-memory Elf64_Shdr plus its payload) ---------
@@ -315,6 +332,19 @@ std::vector<std::uint8_t> buildElf64Object(const ObjModule& module,
         if (reloc.section == ObjSection::Data && module.data.empty()) {
             fail("relocation at offset " + std::to_string(reloc.offset) +
                  " targets '.data', which is empty and therefore not emitted");
+            return {};
+        }
+        // Extent invariant (wave 3): the place of the relocation must lie
+        // within the target section (gABI r_offset is section-relative in
+        // ET_REL) and the relocated field must fit entirely.
+        const std::uint64_t width =
+            reloc.kind == ObjRelocKind::Abs64 ? 8ull : 4ull;
+        const std::uint64_t limit = reloc.section == ObjSection::Data
+                                       ? module.data.size()
+                                       : module.text.size();
+        if (reloc.offset > limit || limit - reloc.offset < width) {
+            fail("relocation offset " + std::to_string(reloc.offset) +
+                 " lies outside its target section's extent");
             return {};
         }
     }
@@ -524,8 +554,33 @@ std::vector<std::uint8_t> buildElf64Object(const ObjModule& module,
             stValue[i] = bssCursor;
             bssCursor += sym.size;
         } else {
+            // Extent invariant (wave 3): a defined symbol reaching past
+            // its section's bytes produces a mis-applied or rejected
+            // relocation downstream — fail closed here.
+            const std::uint64_t limit =
+                sym.section == ObjSection::Text ? module.text.size()
+                : sym.section == ObjSection::Rodata ? module.rodata.size()
+                : module.data.size();
+            if (sym.offset + sym.size > limit) {
+                fail("symbol '" + sym.name + "' extends past its section's "
+                     "extent");
+                return {};
+            }
             stValue[i] = sym.offset;
         }
+    }
+    // Cross-check (wave 3): this writer RECOMPUTES .bss offsets from the
+    // symbol table while sh_size comes from the encoder's own globals
+    // walk (ObjModule::bssSize); if the two walks ever diverge in set,
+    // order, alignment or size, the emitted st_values disagree with
+    // sh_size and a symbol extends into the next section's storage. The
+    // integrated chain keeps them arithmetically identical; the guard
+    // makes any divergence fail closed instead of silently mismatching.
+    if (bssCursor != module.bssSize) {
+        fail("recomputed .bss symbol extent (" + std::to_string(bssCursor) +
+             ") disagrees with the module bssSize (" +
+             std::to_string(module.bssSize) + ")");
+        return {};
     }
 
     // ---- .strtab and .symtab (gABI §Symbol Table; §38.3) ------------------
@@ -562,10 +617,8 @@ std::vector<std::uint8_t> buildElf64Object(const ObjModule& module,
         // .symtab is the reserved null symbol, and ObjReloc::symbolIndex
         // is documented (object_model.hpp) as an index into the shared
         // 0-based symbol table, so the referenced symbol's entry is
-        // symbolIndex + 1. [tests/unit/elf_test.cpp pins its golden r_info
-        // values WITHOUT this +1 — an off-by-one against the gABI for the
-        // fixture's own documented targets ("&counter", "call Malloc");
-        // the spec-correct mapping is implemented and reported.]
+        // symbolIndex + 1. tests/unit/elf_test.cpp pins these n+1 goldens
+        // (its fixture comments document the same reserved-entry shift).
         const std::uint64_t symbolEntry =
             static_cast<std::uint64_t>(reloc.symbolIndex) + 1ULL;
         const std::uint64_t rInfo =
@@ -604,6 +657,12 @@ std::vector<std::uint8_t> buildElf64Object(const ObjModule& module,
     StringPool shstrtabPool;
     for (SectionPlan& section : sections) {
         section.shName = shstrtabPool.intern(section.name);
+    }
+    // String-pool overflow guard (wave 3): st_name/sh_name offsets are
+    // Elf32 words; a pool beyond 4 GiB would silently alias names.
+    if (strtabPool.overflowed() || shstrtabPool.overflowed()) {
+        fail("string table exceeds the 32-bit name-offset field");
+        return {};
     }
     sections[shstrtabIndex].bytes = shstrtabPool.bytes();
     sections[shstrtabIndex].size = sections[shstrtabIndex].bytes.size();

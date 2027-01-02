@@ -8,10 +8,16 @@
 // store after def) and allocation restarts. Resource bounds are documented
 // per IC23-PX §32.5 and fail closed through the diagnostic engine.
 //
-// Complexity (IC23-PX §27.1): interference build O(P * L^2 / w) worst case
-// (P instructions, L values live per point, live-set word width w); each IRC
-// round O(V + E + M); spill rounds bounded by kMaxSpillRounds with the
-// diagnostic path closed.
+// Complexity (IC23-PX §27.1, wave 3 corrected): interference build walks
+// each instruction over the live set (std::set-based live sets, so each
+// membership/insert is logarithmic; O(P * L log L) with P instructions and
+// L values live at a point). Each IRC round is O(V + E + M) in the graph
+// phases EXCEPT the spill worklist, which calls countUsesDefs — an O(P)
+// scan of the whole instruction stream per remaining node — making a stall
+// round O(V * P); applyAssignments is O(V^2) worst case over the vreg
+// table. These scans are the recorded O(V*E)-class hot paths deferred per
+// Directive 001 (measured optimization pending benchmarks); spill rounds
+// stay bounded by kMaxSpillRounds with the diagnostic path closed.
 #include "compiler/passes/register_allocation/irc.hpp"
 
 #include <algorithm>
@@ -94,11 +100,20 @@ using VRegSet = std::set<ir::VRegId>;  // ordered: deterministic iteration
 // the block-entry set (liveIn, used to propagate across edges) and the
 // block-exit set (liveOut, the interference walk's starting state) are
 // computed to a fixpoint; the v0.1-v0.3 LIR has no block parameters, so
-// liveIn/liveOut differ only by the block's own uses and defs.
-bool computeLiveness(const ir::lir::LFunction& fn,
+// liveIn/liveOut differ only by the block's own uses and defs. Fails
+// closed through diags (empty block without a terminator, or the round
+// bound exceeded — the pre-RA verifier normally rejects both first, but
+// --no-verify must not reach UB).
+bool computeLiveness(const ir::lir::LFunction& fn, diag::DiagnosticEngine& diags,
                      std::map<ir::BlockId, VRegSet>& liveOut) {
     std::map<ir::BlockId, std::vector<ir::BlockId>> successors;
     for (const ir::lir::LBlock& block : fn.blocks) {
+        if (block.instrs.empty()) {
+            diags.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+                         source::SourceSpan{},
+                         "liveness input has an empty block (no terminator)");
+            return false;
+        }
         for (const ir::lir::LOperand& operand : block.instrs.back().operands) {
             if (const auto* target = std::get_if<ir::BlockId>(&operand)) {
                 successors[block.id].push_back(*target);
@@ -174,15 +189,54 @@ public:
         std::vector<ir::RegisterId> fprs = allocatable(Family::FPR);
         colors_[Family::GPR] = gprs;
         colors_[Family::FPR] = fprs;
+        // §33.15 constraint inputs the v0.4 allocator does not consume
+        // (recorded deferred item): reject them explicitly at the trust
+        // boundary instead of silently ignoring them (IC23-PX fail-closed;
+        // the v0.1-v0.3 front end emits none of them, so the guard is
+        // behavior-neutral today).
+        for (const VRegInfo& vreg : working_.vregs) {
+            if (vreg.earlyClobber || vreg.lateUse || valid(vreg.subregOf)) {
+                diags_.report(diag::Severity::Error,
+                              diag::DiagCode::IrLoweringError, vreg.span,
+                              "register-allocation constraint input is not "
+                              "implemented in the v0.4 allocator "
+                              "(earlyClobber/lateUse/subregOf)");
+                return false;
+            }
+        }
         for (report_.rounds = 1; report_.rounds <= kMaxSpillRounds;
              ++report_.rounds) {
-            buildNodes();
+            if (!buildNodes()) {
+                return false;
+            }
             if (!buildInterference()) {
                 return false;
             }
-            collectMoves();
+            if (!collectMoves()) {
+                return false;
+            }
             const std::vector<ir::VRegId> spilled = colorAll();
             if (spilled.empty()) {
+                // §33.15 required output: tied-operand pairs share one
+                // location. The pair merges as moves; a pair whose merge
+                // failed the conservative criteria would silently land in
+                // two registers, so verify the colors and fail closed.
+                for (const VRegInfo& vreg : working_.vregs) {
+                    if (!valid(vreg.tiedTo)) {
+                        continue;
+                    }
+                    const auto a = nodeByVReg_.find(raw(vreg.id));
+                    const auto b = nodeByVReg_.find(raw(vreg.tiedTo));
+                    if (a == nodeByVReg_.end() || b == nodeByVReg_.end() ||
+                        !valid(nodes_[a->second].color) ||
+                        nodes_[a->second].color != nodes_[b->second].color) {
+                        diags_.report(diag::Severity::Error,
+                                      diag::DiagCode::IrLoweringError, vreg.span,
+                                      "tied operands did not share one "
+                                      "physical register after coloring");
+                        return false;
+                    }
+                }
                 applyAssignments();
                 return true;
             }
@@ -211,7 +265,7 @@ private:
     std::vector<MoveOp> moves_;
     std::unordered_map<std::uint32_t, ir::FrameIndex> spillSlot_;
 
-    void buildNodes() {
+    bool buildNodes() {
         nodes_.clear();
         nodeByVReg_.clear();
         nodeByPhys_.clear();
@@ -222,7 +276,34 @@ private:
             node.family = familyOf(vreg.regClass);
             if (valid(vreg.fixedPhysReg)) {
                 node.precolored = true;
-                node.color = vreg.fixedPhysReg;
+                // §34.4 aliasing: the pin may name a register VIEW; the
+                // graph, the color sets and the interference edges are
+                // keyed by storage-unit ROOTS, so resolve the pin through
+                // the target model (a pin that does not resolve to an
+                // allocatable root of the vreg's family fails closed — a
+                // raw view id would silently never match the root-keyed
+                // tables and the pin would be ignored).
+                const target::PhysReg* pin = machine_.tryRegInfo(vreg.fixedPhysReg);
+                if (pin == nullptr) {
+                    diags_.report(diag::Severity::Error,
+                                  diag::DiagCode::IrLoweringError, vreg.span,
+                                  "fixed-register constraint names a register "
+                                  "that is not in the target model");
+                    return false;
+                }
+                const ir::RegisterId pinRoot = valid(pin->root)
+                                                   ? pin->root
+                                                   : vreg.fixedPhysReg;
+                const auto& regs = colors_.at(node.family);
+                if (std::find(regs.begin(), regs.end(), pinRoot) == regs.end()) {
+                    diags_.report(diag::Severity::Error,
+                                  diag::DiagCode::IrLoweringError, vreg.span,
+                                  "fixed-register constraint resolves to a "
+                                  "register outside the vreg's allocatable "
+                                  "bank");
+                    return false;
+                }
+                node.color = pinRoot;
             }
             nodes_.push_back(node);
             nodeByVReg_[raw(vreg.id)] = node.id;
@@ -243,6 +324,7 @@ private:
         // against everything that conflicts with either side plus a mandatory
         // same-color relation, enforced by merging during coalescing below
         // (the pair's moves are implicit).
+        return true;
     }
 
     std::vector<ir::RegisterId> allocatable(Family family) const {
@@ -267,19 +349,15 @@ private:
     bool buildInterference() {
         std::map<ir::BlockId, VRegSet> liveOut;
 
-        if (!computeLiveness(working_, liveOut)) {
-            diags_.report(diag::Severity::Error,
-                          diag::DiagCode::IrLoweringError,
-                          source::SourceSpan{},
-                          "liveness fixpoint exceeded the documented bound");
+        if (!computeLiveness(working_, diags_, liveOut)) {
             return false;
         }
-        std::vector<ir::RegisterId> calleeSaved =
-            machine_.calleeSavedRegisterIds();
         for (const ir::lir::LBlock& block : working_.blocks) {
-        VRegSet live = liveOut[block.id];
+            VRegSet live = liveOut[block.id];
             for (std::size_t i = block.instrs.size(); i-- > 0;) {
                 const LInstr& instr = block.instrs[i];
+                UseDef ud;
+                collectUseDef(instr, ud);
                 // §33.15: values live across a call must not be colored into
                 // caller-clobbered registers; §33.8 implicit uses/defs
                 // (div's rax:rdx) conflict with live values and with the
@@ -288,9 +366,21 @@ private:
                 for (const ir::RegisterId reg :
                      clobberedPhysOf(instr)) {
                     for (const ir::VRegId v : live) {
+                        // The instruction's own DEFINITIONS take no
+                        // caller-clobber edges: the recorded rule gives
+                        // edges to live-through values and non-call implicit
+                        // operands only (a call's result is recovered from
+                        // the ABI result register into its home, so any
+                        // register is legal — giving the result edges to all
+                        // 16 XMM nodes forces every live FP call result to
+                        // spill).
+                        if (std::find(ud.defs.begin(), ud.defs.end(), v) !=
+                            ud.defs.end()) {
+                            continue;
+                        }
                         addEdgeVRegPhys(v, reg);
                     }
-                    // The instruction's own operands conflict with its
+                    // The instruction's own operand uses conflict with its
                     // implicit registers (the encoder moves them through
                     // rax/rdx for division) — EXCEPT call arguments,
                     // which the call sequence consumes at or before the
@@ -299,15 +389,11 @@ private:
                     // every caller-clobbered register would make a legal
                     // six-GP-argument call uncolorable.
                     if (instr.op != ir::lir::LOp::Call) {
-                        UseDef ud;
-                        collectUseDef(instr, ud);
                         for (const ir::VRegId u : ud.uses) {
                             addEdgeVRegPhys(u, reg);
                         }
                     }
                 }
-                UseDef ud;
-                collectUseDef(instr, ud);
                 for (const ir::VRegId d : ud.defs) {
                     for (const ir::VRegId other : live) {
                         if (other != d) {
@@ -327,7 +413,6 @@ private:
                 }
             }
         }
-        (void)calleeSaved;
         return true;
     }
 
@@ -386,12 +471,18 @@ private:
         }
     }
 
-    RegClass vregClass(ir::VRegId v) const {
+    RegClass vregClass(ir::VRegId v) {
         for (const VRegInfo& info : working_.vregs) {
             if (info.id == v) {
                 return info.regClass;
             }
         }
+        // Unregistered vreg: fail closed through the diagnostic engine
+        // (the pre-RA verifier rejects this first; --no-verify must not
+        // reach a silent default family).
+        diags_.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+                      source::SourceSpan{},
+                      "register allocation references an unregistered vreg");
         return RegClass::GPR64;
     }
 
@@ -418,7 +509,11 @@ private:
         }
     }
 
-    void collectMoves() {
+    // Collects the coalescing moves. Returns false when the tied-pair
+    // fixed-register conflict fires (the run must fail, not continue —
+    // IC23-PX §16.4 fail-closed: the object must not be written while
+    // the engine carries an Error).
+    bool collectMoves() {
         moves_.clear();
         for (const ir::lir::LBlock& block : working_.blocks) {
             for (const LInstr& instr : block.instrs) {
@@ -459,10 +554,11 @@ private:
                               diag::DiagCode::IrLoweringError,
                               source::SourceSpan{},
                               "tied operands carry conflicting fixed registers");
-                return;
+                return false;
             }
             moves_.push_back(MoveOp{a->second, b->second});
         }
+        return true;
     }
 
     std::uint32_t kOf(std::uint32_t id) const {
@@ -561,6 +657,23 @@ private:
             for (MoveOp& move : moves) {
                 if (coalesced[move.dst] || coalesced[move.src] ||
                     move.dst == move.src) {
+                    continue;
+                }
+                // Current-adjacency guard (wave 3): an earlier merge in this
+                // round may have redirected a neighbor's edge so the two
+                // endpoints now interfere in adj even though the ORIGINAL
+                // graph (nodes_.neighbors) shows no edge — test the merged
+                // graph the published IRC rule operates on.
+                if (std::find(adj[move.dst].begin(), adj[move.dst].end(),
+                              move.src) != adj[move.dst].end()) {
+                    continue;
+                }
+                // Both endpoints precolored with DIFFERENT colors can never
+                // merge: the swap below only handles the one-sided case, so
+                // without this guard the source's pin would be silently
+                // overridden (§33.15 fixed-register constraints satisfied).
+                if (nodes_[move.dst].precolored && nodes_[move.src].precolored &&
+                    nodes_[move.dst].color != nodes_[move.src].color) {
                     continue;
                 }
                 // Direct-interference rejection (conservative): endpoints

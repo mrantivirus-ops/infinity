@@ -29,8 +29,11 @@
 // ModRM/SIB:
 //   mod from displacement presence: disp==0 -> mod=00 (no disp) EXCEPT the
 //   two quirks — a base whose low bits are 100 (rsp/r12) always takes a SIB
-//   and cannot use mod=00+SIB(base=100) (that form has no base), and a base
-//   whose low bits are 101 (rbp/r13) cannot use mod=00 (RIP-relative /
+//   (mod=00+SIB(base=100) IS the [rsp]/[r12] form, one byte shorter, but
+//   the encoder uniformly takes mod=01+disp8(0x00) so the mod selection
+//   needs no SIB-shape special case — one byte longer for [rsp+0]/[r12+0],
+//   correct and deterministic), and a base whose low bits are 101 (rbp/r13)
+//   cannot use mod=00 (RIP-relative /
 //   no-base forms); both therefore take mod=01 disp8 (0x00 for disp 0).
 //   -128<=disp<=127 -> disp8 (mod=01) else disp32 (mod=10). Index encodings
 //   4 (rsp/r12) are illegal as an index (SIB index=100 means "no index").
@@ -91,8 +94,9 @@
 //     the imm64 field (absolute symbol addressing per the code model).
 //   * Load/Store widths come from FMemRef::accessSize: 1 -> movzx load;
 //     2 -> movzx word; 4 -> mov r32 (zero-extends); 8 -> mov r64 (REX.W);
-//     FPR: 8 -> movsd, 4 -> movss (the f32 boundary; see the float
-//     convention below).
+//     FPR: 8 -> movsd, 4 -> the f32 boundary pair movss + cvtss2sd on
+//     loads (and the convert-write-restore sequence on stores; see the
+//     float convention below).
 //   * Sext is movsxd (63 /r, 64<-32). Zext (64<-32) is a plain 32-bit mov
 //     (x86 zero-extension). Trunc (32<-64) is a plain 32-bit mov (the
 //     implicit zero-extension is the IR's Trunc semantics). Widths other
@@ -100,20 +104,28 @@
 //     8/16-bit RegisterIds (narrow loads zero-extend at the memory boundary
 //     and narrow stores write the low bytes; signed widening is finalization's
 //     explicit Sext op, mirroring the interpreter's sign-extend-at-use).
-//   * Float register convention: FP register values are f64 (the FPR64 bank;
-//     mirroring the interpreter, which represents every float as a double
-//     and rounds once at f32 stores). f32 lives at memory boundaries via
-//     accessSize 4 (movss) and the FpExt/FpTrunc conversions
-//     (cvtss2sd/cvtsd2ss). IntToFp is cvtsi2sd at the source view width;
+//   * Float register convention (v0.4 wave 3): FP register values are f64
+//     (the FPR64 bank; mirroring the interpreter, which represents every
+//     float as a double and rounds once at f32 stores). The f32 boundary is
+//     fully converted: a 4-byte load emits movss + cvtss2sd (widen exactly,
+//     like the interpreter's load); a 4-byte store rounds once via
+//     cvtsd2ss performed in place through the 8-byte stack window and
+//     restores the value's f64 bits; FpExt is the identity (movaps — the
+//     source register already holds the exact double of its f32 value) and
+//     FpTrunc is cvtsd2ss + cvtss2sd (round once, re-widen). IntToFp is
+//     cvtsi2sd at the source view width for signed operands, an exact
+//     u32 fixup sequence for unsigned u32, and fail-closed for unsigned u64;
 //     FpToInt is cvttsd2si at the result ROOT width (see semantics notes).
 //
 // INTERPRETER SEMANTICS CROSS-CHECKED (compiler/driver/interpreter.cpp;
 // the native encoding must reproduce the interpreter's observable
 // semantics for the compiled subset — findings recorded):
 //   * Shift counts: the interpreter masks the count to the operand width
-//     (count & (width*8 - 1); interpreter.cpp Shl/Shr). x86 masks at runtime
-//     identically (mod operand width); the encoder additionally pre-masks
-//     the imm8 to (widthBits-1) so oversized/negative counts agree.
+//     (count & (width*8 - 1); interpreter.cpp Shl/Shr). The shift executes
+//     at the SEMANTIC source width (srcWidthBits: an i32 shift takes the
+//     32-bit operand form whose runtime mask is mod-32); the encoder
+//     additionally pre-masks the imm8 to (shiftW-1) so oversized/negative
+//     counts agree.
 //   * Wrap arithmetic: Add/Sub/Mul wrap at the operand width (interpreter
 //     truncateBits per width) — native register-width ops wrap identically.
 //   * Signed division: idiv reproduces C truncation toward zero and the
@@ -124,9 +136,11 @@
 //     diagnostic vs SIGFPE).
 //   * IntToFp: the interpreter converts the SIGN-EXTENDED integer to
 //     double (signed semantics) — cvtsi2sd at the source view width matches
-//     exactly. An unsigned u64->f64 conversion is not expressible in the
-//     FinalModel (physical registers carry no signedness) — recorded gap,
-//     reported in the wave report.
+//     exactly. UNSIGNED u32 converts exactly via the cvtsi2sd-e32 +
+//     jns/addsd-2^32 fixup (FInstr::srcUnsigned, wave 3). An unsigned
+//     u64->f64 conversion is not expressible without an exact split
+//     sequence and fails closed with a diagnostic — recorded gap in the
+//     ledger (docs/decisions.md v0.4 wave records).
 //   * FpToInt: the interpreter's documented rule (NaN converts to 0,
 //     otherwise clamp into the signed 64-bit range, truncate toward zero,
 //     per-width truncate). The encoder reproduces NaN->0 exactly (comisd
@@ -139,8 +153,9 @@
 //     doubles (NaN unordered: relationals and == false, != true) — encoded
 //     exactly per the Cmp convention above.
 //   * f32 arithmetic: the interpreter computes in double and rounds once
-//     (single rounding); the native convention (f64 registers + movss
-//     boundaries + FpExt/FpTrunc) preserves single rounding exactly.
+//     (single rounding); the native convention (f64 registers + converted
+//     movss boundaries + FpExt identity/FpTrunc round-once) preserves single
+//     rounding exactly (wave 3: the boundaries now convert).
 //
 // Complexity: emission is O(instructions) with O(1) per-instruction byte
 // work except the rodata constant pool (linear dedup scan, O(K^2) over K
@@ -478,7 +493,11 @@ public:
           relocs_(relocs),
           constBits_(constBits),
           fnSyms_(fnSyms) {
-        labelPos_.resize(fn.blockCount);
+        // Sentinel-initialized: an allocated-but-never-defined label
+        // fails in patchFixups instead of silently patching to offset 0
+        // (label 0 at the function start is a legitimate position, so 0
+        // cannot serve as the "never defined" marker).
+        labelPos_.resize(fn.blockCount, kNoLabel);
         nextLocalLabel_ = fn.blockCount;
     }
 
@@ -514,10 +533,14 @@ public:
     }
 
 private:
+    // "Never defined" sentinel for label bookkeeping (see the
+    // constructor).
+    static constexpr std::size_t kNoLabel = static_cast<std::size_t>(-1);
+
     // -- label bookkeeping (forward references patched after emission) -----
     void defineLabel(std::uint32_t label) {
         if (static_cast<std::size_t>(label) >= labelPos_.size()) {
-            labelPos_.resize(static_cast<std::size_t>(label) + 1);
+            labelPos_.resize(static_cast<std::size_t>(label) + 1, kNoLabel);
         }
         labelPos_[static_cast<std::size_t>(label)] = text_.size();
     }
@@ -525,7 +548,7 @@ private:
     std::uint32_t newLocalLabel() {
         const std::uint32_t id = nextLocalLabel_;
         ++nextLocalLabel_;
-        labelPos_.resize(labelPos_.size() + 1);
+        labelPos_.resize(labelPos_.size() + 1, kNoLabel);
         return id;
     }
 
@@ -542,10 +565,16 @@ private:
     bool patchFixups() {
         for (const Fixup& f : fixups_) {
             if (static_cast<std::size_t>(f.label) >= labelPos_.size()) {
-                ctx_.fail(fn_.span, "internal label was never defined");
+                ctx_.fail(fn_.span, "internal label was allocated beyond the table");
                 return false;
             }
-            const std::int64_t target = static_cast<std::int64_t>(labelPos_[f.label]);
+            if (labelPos_[f.label] == kNoLabel) {
+                ctx_.fail(fn_.span,
+                           "internal label was allocated but never defined");
+                return false;
+            }
+            const std::int64_t target =
+                static_cast<std::int64_t>(labelPos_[f.label]);
             const std::int64_t next = static_cast<std::int64_t>(f.dispPos) + 4;
             const std::int64_t disp = target - next;
             if (disp < static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min()) ||
@@ -802,8 +831,10 @@ private:
         return false;
     }
 
-    // movsd xmm, [rip+disp32] against a deduplicated rodata constant symbol.
-    bool emitFpConstantLoad(const FprView& dst, double value) {
+    // F2 0F <opcode> xmm, [rip+disp32] against a deduplicated rodata
+    // constant symbol (opcode 0x10 = movsd load for FpImm; 0x58 = addsd
+    // from memory for the u32 IntToFp fixup's 2^32 constant).
+    bool emitFpConstMemoryOp(std::uint8_t opcode, const FprView& dst, double value) {
         const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
         std::size_t index = constBits_.size();
         for (std::size_t i = 0; i < constBits_.size(); ++i) {
@@ -817,17 +848,23 @@ private:
         }
         const auto symbolIndex =
             static_cast<std::uint32_t>(fm_.symbols.size() + index);
-        // F2 0F 10 /r with mod=00, rm=101 (RIP-relative), disp32 placeholder.
+        // F2 [REX.R] 0F <opcode> /r with mod=00, rm=101 (RIP-relative),
+        // disp32 placeholder.
         emitByte(text_, 0xF2);
         emitRexIfAny(text_, false, dst.enc >= 8, false, false);
         emitByte(text_, 0x0F);
-        emitByte(text_, 0x10);
+        emitByte(text_, opcode);
         emitByte(text_, modrmByte(0, dst.enc, 5));
         const std::uint64_t dispPos = static_cast<std::uint64_t>(text_.size());
         emitLE32(text_, 0);
         relocs_.push_back(ObjReloc{ObjSection::Text, dispPos, symbolIndex,
                                    ObjRelocKind::PCRel32, -4});
         return true;
+    }
+
+    // movsd xmm, [rip+disp32] against a deduplicated rodata constant symbol.
+    bool emitFpConstantLoad(const FprView& dst, double value) {
+        return emitFpConstMemoryOp(0x10, dst, value);
     }
 
     bool encodeBinaryInt(const FInstr& instr) {
@@ -856,6 +893,15 @@ private:
             }
             const bool imm8 =
                 value >= -128 && value <= 127;
+            if (!imm8 && (value < static_cast<std::int64_t>(
+                              std::numeric_limits<std::int32_t>::min()) ||
+                          value > static_cast<std::int64_t>(
+                              std::numeric_limits<std::int32_t>::max()))) {
+                // Fail closed rather than silently truncating to the imm32
+                // field (the AdrAdd disp32 range check's twin).
+                ctx_.fail(instr.span, "ALU immediate exceeds the imm32 field");
+                return false;
+            }
             emitRexIfAny(text_, dst.widthBits == 64, false, false,
                          dst.enc >= 8);
             emitByte(text_, imm8 ? 0x83 : 0x81);
@@ -906,7 +952,10 @@ private:
             case ir::lir::LOp::And: opcode = 0x21; break;
             case ir::lir::LOp::Or: opcode = 0x09; break;
             case ir::lir::LOp::Xor: opcode = 0x31; break;
-            default: break;
+            default:
+                ctx_.fail(instr.span,
+                          "binary arithmetic encoding of a non-ALU opcode");
+                return false;
         }
         const std::uint32_t regEnc = hazard ? lhs.enc : rhs.enc;
         emitRexIfAny(text_, dst.widthBits == 64, regEnc >= 8, false, dst.enc >= 8);
@@ -978,6 +1027,22 @@ private:
         }
         const bool w = divW == 64u;
         const ir::RegisterId raxRoot = ctx_.machine.registerByName("rax");
+        const ir::RegisterId rdxRoot = ctx_.machine.registerByName("rdx");
+        // Fixed-register conflicts (mirroring the shift's rcx fail-closed):
+        // the dividend staging moves the dividend through rax and
+        // sign-extends/zeroes rdx BEFORE the division reads the divisor, so
+        // a divisor pinned to either is destroyed. The allocator's
+        // interference edges keep plain vreg divisors away from rax/rdx;
+        // this is the encoder-side defense for pinned or future shapes
+        // (the dividend==divisor==rax degenerate divide stays legal: no mov
+        // runs and idiv rax,rax is correct).
+        if ((divisor.root == raxRoot && dividend.root != raxRoot) ||
+            divisor.root == rdxRoot) {
+            ctx_.fail(instr.span,
+                      "division divisor is pinned to rax/rdx, which the "
+                      "dividend staging destroys");
+            return false;
+        }
         if (dividend.root != raxRoot) {
             // mov rax, dividend: 89 /r reg=dividend rm=rax.
             emitRexIfAny(text_, w, dividend.enc >= 8, false, false);
@@ -1023,12 +1088,25 @@ private:
             ctx_.fail(instr.span, "shift operand widths disagree");
             return false;
         }
+        // Semantic width (object_model.hpp srcWidthBits): the register views
+        // are 64-bit roots; an i32 shift must execute at 32 bits or ShrS
+        // sign-fills from bit 63 of the root and the hardware count mask
+        // becomes mod-64 instead of the interpreter's mod-32 (the recorded
+        // ledger rule: shift counts mask to the value's semantic width).
+        const std::uint32_t shiftW =
+            instr.srcWidthBits != 0u ? instr.srcWidthBits : dst.widthBits;
+        if (shiftW != 32u && shiftW != 64u) {
+            ctx_.fail(instr.span, "shift of an unsupported operand width");
+            return false;
+        }
         std::uint32_t ext = 4;
         switch (instr.op) {
             case ir::lir::LOp::Shl: ext = 4; break;
             case ir::lir::LOp::ShrU: ext = 5; break;
             case ir::lir::LOp::ShrS: ext = 7; break;
-            default: break;
+            default:
+                ctx_.fail(instr.span, "shift encoding of a non-shift opcode");
+                return false;
         }
         // Destructive prep with the count-preservation order: the value
         // move may target the register holding the dynamic count, so that
@@ -1039,6 +1117,9 @@ private:
         const bool amountIsReg =
             amount.kind == FOperand::Kind::PhysReg &&
             gprViewOf(ctx_, amount, amountReg, instr.span, "shift amount");
+        if (amount.kind == FOperand::Kind::PhysReg && !amountIsReg) {
+            return false;  // the view probe above already reported
+        }
         const bool countInDst = amountIsReg && amountReg.root == dst.root;
         if (amountIsReg && dst.root == ctx_.machine.registerByName("rcx")) {
             // Degenerate shape: the destination IS the fixed count register
@@ -1051,7 +1132,11 @@ private:
                       "not encodable in the v0.4 pipeline");
             return false;
         }
-        if (dst.root != value.root) {
+        // Prep guard (wave 3): the count staged in the DESTINATION register
+        // itself (dst == value == amount) still needs the push/pop staging —
+        // otherwise cl is never loaded and D3 reads a stale count. The
+        // dst==value mov inside the staging is a harmless no-op.
+        if (countInDst || dst.root != value.root) {
             if (countInDst) {
                 // push amount (the count), move the value into dst, pop
                 // the count into rcx (58 / 5B + 59).
@@ -1066,14 +1151,14 @@ private:
         }
         if (amount.kind == FOperand::Kind::IntImm) {
             // C1 /ext ib. The interpreter masks the count to the operand
-            // width (count & (width*8 - 1)); x86 masks at runtime identically
-            // (mod operand width). Pre-masking keeps oversized/negative
-            // counts in agreement.
+            // width (count & (width*8 - 1)); the operand size selected by
+            // shiftW masks at runtime identically (mod shiftW) and the
+            // pre-mask below keeps oversized/negative counts in agreement.
             const std::uint64_t mask =
-                static_cast<std::uint64_t>(dst.widthBits) - 1ULL;
+                static_cast<std::uint64_t>(shiftW) - 1ULL;
             const std::uint64_t count =
                 static_cast<std::uint64_t>(amount.intImm) & mask;
-            emitRexIfAny(text_, dst.widthBits == 64, false, false, dst.enc >= 8);
+            emitRexIfAny(text_, shiftW == 64, false, false, dst.enc >= 8);
             emitByte(text_, 0xC1);
             emitByte(text_, modrmByte(3, ext, dst.enc));
             emitByte(text_, static_cast<std::uint8_t>(count));
@@ -1091,11 +1176,12 @@ private:
                 emitByte(text_, modrmByte(3, amountReg.enc, 1));
             }
             // shl/shr/sar r, cl: D3 /ext (count implicitly cl).
-            emitRexIfAny(text_, dst.widthBits == 64, false, false, dst.enc >= 8);
+            emitRexIfAny(text_, shiftW == 64, false, false, dst.enc >= 8);
             emitByte(text_, 0xD3);
             emitByte(text_, modrmByte(3, ext, dst.enc));
             return true;
         }
+        ctx_.fail(instr.span, "shift amount must be an immediate or register operand");
         return false;
     }
 
@@ -1141,16 +1227,19 @@ private:
             case ir::lir::LOp::FSub: op = 0x5C; break;  // subsd
             case ir::lir::LOp::FMul: op = 0x59; break;  // mulsd
             case ir::lir::LOp::FDiv: op = 0x5E; break;  // divsd
-            default: break;
+            default:
+                ctx_.fail(instr.span,
+                          "FP arithmetic encoding of a non-FP opcode");
+                return false;
         }
         // SSE two-address hazard (dst == rhs): the destructive move
         // dst <- lhs would destroy the RHS. Commutative ops avoid it by
         // swapping the operand roles (dst already holds rhs: op dst, lhs
         // computes rhs OP lhs == lhs OP rhs). The non-commutative FSub/FDiv
-        // shapes fail closed in v0.4 — SSE has no register xchg and the
-        // v0.4 allocator carries no tied-operand constraint for these
-        // forms (recorded ledger deviation; future waves add a scratch or
-        // an allocator-side constraint).
+        // shapes stage the RHS on the stack while the destructive move
+        // runs — sub rsp,8; movsd [rsp],dst; movaps dst,lhs; op dst,[rsp];
+        // add rsp,8 (the recorded wave-2 scratch window; the ledger's
+        // "eight-byte stack-scratch" decision).
         const bool hazard = dst.enc == rhs.enc && dst.enc != lhs.enc;
         if (hazard) {
             if (instr.op == ir::lir::LOp::FAdd ||
@@ -1468,12 +1557,22 @@ private:
                     emitByte(text_, 0x10);
                     emitMemFields(text_, plan, fpDst.enc);
                     return true;
-                case 4:  // movss xmm, [mem] (F3 0F 10 /r) — f32 boundary
+                case 4:
+                    // f32 boundary (wave 3): the register convention holds
+                    // f64, so the load widens exactly like the interpreter's
+                    // load — movss xmm, [mem] (raw bits, zero-padded) then
+                    // cvtss2sd xmm, xmm (the low 32 bits as f32 -> f64).
                     emitByte(text_, 0xF3);
                     emitRexIfAny(text_, false, fpDst.enc >= 8, plan.rexX, plan.rexB);
                     emitByte(text_, 0x0F);
                     emitByte(text_, 0x10);
                     emitMemFields(text_, plan, fpDst.enc);
+                    // cvtss2sd xmm, xmm: F3 0F 5A /r (mod=3, reg=rm=dst).
+                    emitByte(text_, 0xF3);
+                    emitRexIfAny(text_, false, fpDst.enc >= 8, false, false);
+                    emitByte(text_, 0x0F);
+                    emitByte(text_, 0x5A);
+                    emitByte(text_, modrmByte(3, fpDst.enc, fpDst.enc));
                     return true;
                 default:
                     ctx_.fail(instr.span, "XMM load access size must be 4 or 8");
@@ -1555,12 +1654,47 @@ private:
                     emitByte(text_, 0x11);
                     emitMemFields(text_, plan, fpValue.enc);
                     return true;
-                case 4:  // movss [mem], xmm (F3 0F 11 /r) — single rounding
+                case 4:
+                    // f32 boundary (wave 3): round once to f32 (cvtsd2ss in
+                    // place), write the low 4 bytes, restore the value's f64
+                    // bits. The conversion runs through an 8-byte stack
+                    // window (the FSub/FDiv scratch discipline: no call or
+                    // frame access inside; the 16-byte call boundary is
+                    // untouched outside the window).
+                    emitRexIfAny(text_, true, false, false, false);
+                    emitByte(text_, 0x81);  // sub rsp, 8 (48 81 EC 08)
+                    emitByte(text_, modrmByte(3, 5, 4));
+                    emitLE32(text_, 8u);
+                    // movsd [rsp], xmm: save the f64 bits (F2 0F 11 04 24).
+                    emitByte(text_, 0xF2);
+                    emitRexIfAny(text_, false, fpValue.enc >= 8, false, false);
+                    emitByte(text_, 0x0F);
+                    emitByte(text_, 0x11);
+                    emitByte(text_, modrmByte(0, fpValue.enc, 4));
+                    emitByte(text_, 0x24);  // SIB: no index, base rsp
+                    // cvtsd2ss xmm, xmm: F2 0F 5A /r — round once (low 32).
+                    emitByte(text_, 0xF2);
+                    emitRexIfAny(text_, false, fpValue.enc >= 8, false, false);
+                    emitByte(text_, 0x0F);
+                    emitByte(text_, 0x5A);
+                    emitByte(text_, modrmByte(3, fpValue.enc, fpValue.enc));
+                    // movss [mem], xmm: F3 0F 11 /r (the 4 bytes).
                     emitByte(text_, 0xF3);
                     emitRexIfAny(text_, false, fpValue.enc >= 8, plan.rexX, plan.rexB);
                     emitByte(text_, 0x0F);
                     emitByte(text_, 0x11);
                     emitMemFields(text_, plan, fpValue.enc);
+                    // movsd xmm, [rsp]: restore the f64 value (F2 0F 10 04 24).
+                    emitByte(text_, 0xF2);
+                    emitRexIfAny(text_, false, fpValue.enc >= 8, false, false);
+                    emitByte(text_, 0x0F);
+                    emitByte(text_, 0x10);
+                    emitByte(text_, modrmByte(0, fpValue.enc, 4));
+                    emitByte(text_, 0x24);  // SIB: no index, base rsp
+                    emitRexIfAny(text_, true, false, false, false);
+                    emitByte(text_, 0x81);  // add rsp, 8 (48 81 C4 08)
+                    emitByte(text_, modrmByte(3, 0, 4));
+                    emitLE32(text_, 8u);
                     return true;
                 default:
                     ctx_.fail(instr.span, "XMM store access size must be 4 or 8");
@@ -1666,8 +1800,10 @@ private:
         }
         if (srcW == 8u || srcW == 16u) {
             // movsx r, r/m8 (0F BE) or r/m16 (0F BF); REX.W widens to 64.
+            // Byte sources in encodings 4..7 REQUIRE the REX force
+            // (spl/bpl/sil/dil vs ah/ch/dh/bh — the file-wide rule).
             emitRexIfAny(text_, dstW == 64u, dst.enc >= 8, false,
-                         src.enc >= 8);
+                         src.enc >= 8, srcW == 8u && src.enc >= 4);
             emitByte(text_, 0x0F);
             emitByte(text_, srcW == 8u ? 0xBE : 0xBF);
             emitByte(text_, modrmByte(3, dst.enc, src.enc));
@@ -1707,8 +1843,10 @@ private:
         }
         if (srcW == 8u || srcW == 16u) {
             // movzx r, r/m8 (0F B6) or r/m16 (0F B7); REX.W widens to 64.
+            // Byte sources in encodings 4..7 REQUIRE the REX force
+            // (spl/bpl/sil/dil vs ah/ch/dh/bh — the file-wide rule).
             emitRexIfAny(text_, dstW == 64u, dst.enc >= 8, false,
-                         src.enc >= 8);
+                         src.enc >= 8, srcW == 8u && src.enc >= 4);
             emitByte(text_, 0x0F);
             emitByte(text_, srcW == 8u ? 0xB6 : 0xB7);
             emitByte(text_, modrmByte(3, dst.enc, src.enc));
@@ -1766,8 +1904,12 @@ private:
         return false;
     }
 
-    bool encodeFpCvt(const FInstr& instr, std::uint8_t prefix) {
-        if (!ensureOperandCount(instr, 2, "FpExt/FpTrunc")) {
+    // FpExt (f32 -> f64): under the f64-register convention (wave 3) the
+    // source's register already holds the exact double of its f32 value
+    // (loads widen at the memory boundary), so the widening is the
+    // identity copy movaps dst, src (0F 28 /r).
+    bool encodeFpExt(const FInstr& instr) {
+        if (!ensureOperandCount(instr, 2, "FpExt")) {
             return false;
         }
         FprView dst;
@@ -1776,10 +1918,27 @@ private:
             !fprViewOf(ctx_, instr.operands[1], src, instr.span, "source")) {
             return false;
         }
-        // cvtss2sd (F3 0F 5A) for FpExt / cvtsd2ss (F2 0F 5A) for FpTrunc;
-        // the conversion reads the source and fully defines the destination's
-        // low element, so no copy is needed when the registers differ.
-        emitRegRegFpu(prefix, 0x5A, dst.enc, src.enc);
+        emitMovaps(dst, src);
+        return true;
+    }
+
+    // FpTrunc (f64 -> f32): round once (cvtsd2ss, F2 0F 5A) and re-widen
+    // exactly (cvtss2sd, F3 0F 5A) so the f32-typed destination register
+    // holds the double of its ROUNDED value — the interpreter's
+    // round-once convention (both steps are exact: the f32 value widens
+    // back without loss).
+    bool encodeFpTrunc(const FInstr& instr) {
+        if (!ensureOperandCount(instr, 2, "FpTrunc")) {
+            return false;
+        }
+        FprView dst;
+        FprView src;
+        if (!fprViewOf(ctx_, instr.operands[0], dst, instr.span, "result") ||
+            !fprViewOf(ctx_, instr.operands[1], src, instr.span, "source")) {
+            return false;
+        }
+        emitRegRegFpu(0xF2, 0x5A, dst.enc, src.enc);  // cvtsd2ss dst, src
+        emitRegRegFpu(0xF3, 0x5A, dst.enc, dst.enc);  // cvtss2sd dst, dst
         return true;
     }
 
@@ -1803,11 +1962,49 @@ private:
             ctx_.fail(instr.span, "IntToFp of an unsupported operand width");
             return false;
         }
+        if (instr.srcUnsigned && cvtW == 64u) {
+            // Unsigned u64 is not expressible without an exact split
+            // sequence; fail closed with the recorded ledger gap rather
+            // than silently converting the bit pattern as signed (the
+            // interpreter converts it as u64).
+            ctx_.fail(instr.span,
+                      "unsigned 64-bit integer to float conversion is not "
+                      "implemented in the v0.4 native path (recorded ledger "
+                      "gap)");
+            return false;
+        }
+        if (!instr.srcUnsigned) {
+            emitByte(text_, 0xF2);
+            emitRexIfAny(text_, cvtW == 64u, dst.enc >= 8, false, src.enc >= 8);
+            emitByte(text_, 0x0F);
+            emitByte(text_, 0x2A);
+            emitByte(text_, modrmByte(3, dst.enc, src.enc));
+            return true;
+        }
+        // Unsigned u32 (wave 3), exact for every value: convert the low
+        // dword as signed (cvtsi2sd e32 — values with bit 31 set convert
+        // to v - 2^32 exactly), then add 2^32 from a rodata constant when
+        // bit 31 was set (the sum is exact: both steps are representable).
+        // test e32, e32 (85 /r; SF mirrors bit 31 of the value).
         emitByte(text_, 0xF2);
-        emitRexIfAny(text_, cvtW == 64u, dst.enc >= 8, false, src.enc >= 8);
+        emitRexIfAny(text_, false, dst.enc >= 8, false, src.enc >= 8);
         emitByte(text_, 0x0F);
         emitByte(text_, 0x2A);
         emitByte(text_, modrmByte(3, dst.enc, src.enc));
+        emitRexIfAny(text_, false, src.enc >= 8, false, src.enc >= 8);
+        emitByte(text_, 0x85);
+        emitByte(text_, modrmByte(3, src.enc, src.enc));
+        const std::uint32_t nonnegLabel = newLocalLabel();
+        // jns Lnonneg (0F 89 rel32): bit 31 clear — the signed conversion
+        // is already the exact value.
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0x89);
+        emitRel32Placeholder(nonnegLabel);
+        // addsd dst, [rip + .fpconst 2^32]: F2 0F 58 /r mod=00 rm=101.
+        if (!emitFpConstMemoryOp(0x58, dst, 4294967296.0)) {
+            return false;
+        }
+        defineLabel(nonnegLabel);
         return true;
     }
 
@@ -1891,8 +2088,8 @@ private:
             case ir::lir::LOp::Sext: return encodeSext(instr);
             case ir::lir::LOp::Zext: return encodeZext(instr);
             case ir::lir::LOp::Trunc: return encodeTrunc(instr);
-            case ir::lir::LOp::FpExt: return encodeFpCvt(instr, 0xF3);
-            case ir::lir::LOp::FpTrunc: return encodeFpCvt(instr, 0xF2);
+            case ir::lir::LOp::FpExt: return encodeFpExt(instr);
+            case ir::lir::LOp::FpTrunc: return encodeFpTrunc(instr);
             case ir::lir::LOp::IntToFp: return encodeIntToFp(instr);
             case ir::lir::LOp::FpToInt: return encodeFpToInt(instr);
             default:

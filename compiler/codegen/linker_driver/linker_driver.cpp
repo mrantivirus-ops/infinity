@@ -183,6 +183,10 @@ struct ExitStatus {
 // First line of "<tool> --version" (combined capture), or the documented
 // placeholder when the probe cannot produce a line. This is a build-record
 // lookup only: the link already succeeded and its result is not affected.
+// After the first line (or the cap), the pipe is DRAINED to EOF and the
+// bytes discarded before close — a tool whose --version output exceeds the
+// pipe buffer would otherwise block the child in write() and pclose would
+// deadlock the compiler on the link SUCCESS path (the drainPipe twin).
 [[nodiscard]] std::string toolIdentityLine(const std::string& tool) {
     Pipe pipe{::popen((tool + " --version 2>&1").c_str(), "r")};
     if (!pipe.isOpen()) {
@@ -196,6 +200,9 @@ struct ExitStatus {
             break;
         }
         line.push_back(static_cast<char>(ch));
+    }
+    while ((ch = std::fgetc(pipe.handle())) != EOF) {
+        // drain-and-discard past the first line so the child can exit
     }
     pipe.close();  // the RAII destructor would also close it; status unused
     if (line.empty()) {
@@ -270,19 +277,34 @@ bool linkExecutable(const LinkRequest& request, diag::DiagnosticEngine& diags,
         }
     }
 
-    // Shell-safety of the three recorded paths (see pathIsShellSafe).
+    // Shell-safety of the three recorded paths (see pathIsShellSafe) — and
+    // leading-dash rejection: single quotes defeat shell re-interpretation,
+    // but a path beginning with '-' occupies a POSITIONAL argument slot of
+    // the link command, where the cc driver parses it as an OPTION (-lfoo
+    // links a host library, -static hijacks the model). Rejecting the class
+    // keeps the driver owning command construction (Design §38.6).
     for (const std::string* path : {&request.objectPath,
                                     &request.runtimeObjectPath,
                                     &request.outputPath}) {
-        if (!pathIsShellSafe(*path)) {
-            diags.report(
-                diag::Severity::Error, diag::DiagCode::IrLoweringError,
-                source::SourceSpan{},
-                "linker driver: path '" + *path +
-                    "' cannot be represented in a single-quoted shell "
-                    "argument (single quote or control character)");
-            return false;
+        if (pathIsShellSafe(*path)) {
+            if (!path->empty() && path->front() == '-') {
+                diags.report(
+                    diag::Severity::Error, diag::DiagCode::IrLoweringError,
+                    source::SourceSpan{},
+                    "linker driver: path '" + *path +
+                        "' begins with '-' and would be parsed as a linker "
+                        "option in its positional argument slot");
+                return false;
+            }
+            continue;
         }
+        diags.report(
+            diag::Severity::Error, diag::DiagCode::IrLoweringError,
+            source::SourceSpan{},
+            "linker driver: path '" + *path +
+                "' cannot be represented in a single-quoted shell "
+                "argument (single quote or control character)");
+        return false;
     }
 
     // The recorded v0.4 link model (docs/decisions.md): platform driver

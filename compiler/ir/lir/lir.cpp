@@ -920,7 +920,15 @@ private:
             return;
         }
         if (toFloat) {
-            finishSimple(LOp::IntToFp, source, result, toClass, instr.span);
+            // v0.4 wave 3: carry the source signedness so the encoder can
+            // reproduce the interpreter's unsigned conversion exactly
+            // (u32 via cvtsi2sd e32 + addsd 2^32; u64 fails closed with a
+            // diagnostic — recorded ledger gap).
+            LInstr& li = emit(LOp::IntToFp, instr.span);
+            li.operands.push_back(LOperand{source});
+            li.result = result;
+            li.resultClass = toClass;
+            li.srcUnsigned = !types_.isSigned(fromRepr);
             return;
         }
         // integer -> integer
@@ -2184,13 +2192,32 @@ void reportFindings(const std::vector<Finding>& findings, const ir::VerifierCont
 }
 
 // §33.2 post-RA state: every virtual register carries a physical assignment.
-void collectFunctionPostRA(const LFunction& fn, std::vector<Finding>& findings) {
+void collectFunctionPostRA(const LFunction& fn, const target::TargetMachine& machine,
+                           std::vector<Finding>& findings) {
     const std::string owner = ownerOf(fn);
     for (const VRegInfo& vreg : fn.vregs) {
         if (vreg.assignedPhys == ir::RegisterId::Invalid) {
             findings.push_back(Finding{owner, "vreg v" + std::to_string(raw(vreg.id)),
                                        "post-RA virtual register has no physical assignment",
                                        vreg.span});
+        }
+        // §33.15 required output: fixed-register constraints are satisfied.
+        // The pin may name a register view; the assignment is a root, so the
+        // comparison resolves the pin through the target model first.
+        if (vreg.fixedPhysReg != ir::RegisterId::Invalid &&
+            vreg.assignedPhys != ir::RegisterId::Invalid) {
+            const target::PhysReg* pin = machine.tryRegInfo(vreg.fixedPhysReg);
+            const ir::RegisterId pinRoot =
+                pin != nullptr && pin->root != ir::RegisterId::Invalid
+                    ? pin->root
+                    : vreg.fixedPhysReg;
+            if (vreg.assignedPhys != pinRoot) {
+                findings.push_back(Finding{owner,
+                                           "vreg v" + std::to_string(raw(vreg.id)),
+                                           "post-RA assignment violates the fixed-register "
+                                           "constraint",
+                                           vreg.span});
+            }
         }
     }
 }
@@ -2307,14 +2334,14 @@ logical::VerificationResult verifyPreRA(const LModule& module,
 }
 
 logical::VerificationResult verifyPostRA(const LModule& module,
-                                        const target::TargetMachine&) {
+                                        const target::TargetMachine& machine) {
     if (!module.isPostRA) {
         return logical::VerificationResult{
             false, "module is not post-RA; the v0.1 milestone stops at pre-RA LIR"};
     }
     std::vector<Finding> findings;
     for (const LFunction& fn : module.functions) {
-        collectFunctionPostRA(fn, findings);
+        collectFunctionPostRA(fn, machine, findings);
     }
     if (findings.empty()) {
         return logical::VerificationResult{true, ""};
@@ -2347,7 +2374,7 @@ void verifyFunctionPreRA(const LFunction& fn, const target::TargetMachine& machi
     reportFindings(findings, ctx);
 }
 
-void verifyModulePostRA(const LModule& module, const target::TargetMachine&,
+void verifyModulePostRA(const LModule& module, const target::TargetMachine& machine,
                         const ir::VerifierContext& ctx) {
     if (!module.isPostRA) {
         ctx.fail("module", "module",
@@ -2357,15 +2384,15 @@ void verifyModulePostRA(const LModule& module, const target::TargetMachine&,
     }
     for (const LFunction& fn : module.functions) {
         std::vector<Finding> findings;
-        collectFunctionPostRA(fn, findings);
+        collectFunctionPostRA(fn, machine, findings);
         reportFindings(findings, ctx);
     }
 }
 
-void verifyFunctionPostRA(const LFunction& fn, const target::TargetMachine&,
+void verifyFunctionPostRA(const LFunction& fn, const target::TargetMachine& machine,
                           const ir::VerifierContext& ctx) {
     std::vector<Finding> findings;
-    collectFunctionPostRA(fn, findings);
+    collectFunctionPostRA(fn, machine, findings);
     reportFindings(findings, ctx);
 }
 

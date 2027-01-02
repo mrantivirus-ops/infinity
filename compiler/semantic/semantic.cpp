@@ -297,12 +297,63 @@ private:
 
     // Applies postfix array declarator dims (Design §4.4:
     // `i32 m[4][5]` is array 4 of array 5 of i32). Counts must be in
-    // [1, 2^32-1]; total-size overflow is detected later by the layout
-    // service's u32 saturation rule (v0.2 implementation choice).
+    // [1, 2^32-1]; the aggregate total (element count product, and the
+    // byte size for scalar-representation bases) must stay inside the u32
+    // span model — rejected here at the type boundary (wave 3: the layout
+    // service SATURATES to 0xFFFFFFFF rather than detecting, so a global
+    // array with a saturated size was silently under-allocated; aggregate
+    // bases whose byte size needs the target layout service remain a
+    // recorded residual gap).
     ir::TypeId applyDims(ir::TypeId base, const std::vector<std::uint64_t>& dims,
                          source::SourceSpan span) {
         if (dims.empty()) {
             return base;
+        }
+        // Byte size of a scalar-representation base (the span-model check
+        // needs it); false for aggregate bases (struct/union/array element
+        // sizes come from the target layout service — recorded residual).
+        const auto scalarReprBytes = [this](ir::TypeId t,
+                                             std::uint64_t& out) {
+            const ir::TypeId repr =
+                types_.isDistinct(t) ? types_.unwrapDistinct(t) : t;
+            const ir::TypeRecord& rec = types_.info(repr);
+            if (rec.kind == ir::TypeKind::Prim) {
+                const std::uint32_t bits = types_.scalarBits(repr);
+                out = bits / 8u;
+                return out != 0u;
+            }
+            if (rec.kind == ir::TypeKind::Pointer ||
+                rec.kind == ir::TypeKind::Function) {
+                out = 8u;  // LP64 pointer-width values
+                return true;
+            }
+            if (rec.kind == ir::TypeKind::Enum) {
+                out = 4u;  // recorded I32 representation
+                return true;
+            }
+            return false;
+        };
+        std::uint64_t elemBytes = 0u;
+        const bool sizeKnown = scalarReprBytes(base, elemBytes);
+        std::uint64_t elements = 1u;
+        bool productOverflow = false;
+        for (const std::uint64_t dim : dims) {
+            if (productOverflow || dim == 0u || dim > 0xFFFFFFFFULL) {
+                break;  // malformed dims are reported by the build loop below
+            }
+            if (elements > 0xFFFFFFFFULL / dim) {
+                productOverflow = true;
+                break;
+            }
+            elements *= dim;
+        }
+        const bool bytesOverflow =
+            sizeKnown &&
+            (productOverflow || elements > 0xFFFFFFFFULL / elemBytes);
+        if (productOverflow || bytesOverflow) {
+            errorAt(diag::DiagCode::SemanticBadArraySize, span,
+                    "aggregate size overflows the u32 span model");
+            return ir::TypeId::Invalid;
         }
         ir::TypeId type = base;
         for (std::size_t i = dims.size(); i-- > 0;) {

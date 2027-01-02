@@ -120,6 +120,12 @@ struct FInstr {
     // signedness-agnostic; the semantic operand types decide). False =
     // unsigned or unknown.
     bool cmpSigned{false};
+    // Operand signedness of the IntToFp source (v0.4 wave 3): the MIR
+    // conversion is signedness-agnostic; the semantic source type decides
+    // (interpreter int-to-float converts the unsigned bits as u64/u32).
+    // False = signed or unknown (the pre-existing default keeps the signed
+    // cvtsi2sd convention).
+    bool srcUnsigned{false};
     source::SourceSpan span{};  // provenance (§27.3.6)
 };
 

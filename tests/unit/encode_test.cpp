@@ -677,3 +677,206 @@ INF_TEST(encode_deterministic_output_and_reloc_order) {
     INF_CHECK(!objA->text.empty());
     INF_CHECK(!objA->relocs.empty());
 }
+
+// ---- wave 3 regression coverage (docs/decisions.md v0.4 wave records) ------
+// Each case pins a wave-3 fix: shifts execute at the SEMANTIC width (i32
+// takes the 32-bit operand form whose count mask is mod-32), Sext/Zext byte
+// sources in encodings 4..7 force the REX (spl/bpl/sil/dil vs the unrelated
+// ah/ch/dh/bh), the unsigned u32 -> f64 conversion takes the exact
+// cvtsi2sd-e32 + jns/addsd-2^32 fixup, unsigned u64 fails closed, the f32
+// memory boundary converts (movss+cvtss2sd loads, the convert-write-restore
+// store), FpExt is the identity and FpTrunc rounds once and re-widens.
+
+// (w3-1) Shl at the 32-bit semantic width: C1 /4 ib on rbx with NO REX.W —
+// the register-view encoding was 48 C1 E3 03 and masked counts mod 64.
+INF_TEST(encode_i32_shl_semantic_width) {
+    FInstr shift = instr(lir::LOp::Shl, {phys("rbx"), phys("rbx"), intImm(3)});
+    shift.srcWidthBits = 32;  // i32 value in its 64-bit root
+    EncModule mod({shift});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text, {0xC1, 0xE3, 0x03, 0xC3}, "shl e32, 3 + ret");
+    // The trailing Ret.
+    INF_CHECK_EQ(obj->text.size(), std::size_t{4});
+}
+
+// (w3-2) ShrS at the 32-bit semantic width (sar e32 — the i32 sign bit is
+// bit 31, not bit 63 of the root) and the count pre-mask to width-1.
+INF_TEST(encode_i32_sar_semantic_width_and_count_mask) {
+    FInstr shift = instr(lir::LOp::ShrS, {phys("rbx"), phys("rbx"), intImm(33)});
+    shift.srcWidthBits = 32;
+    EncModule mod({shift});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    // count 33 & 31 = 1: sar e32, 1.
+    expectBytes(obj->text, {0xC1, 0xFB, 0x01, 0xC3}, "sar e32 + ret");
+}
+
+// (w3-3) Sext of an 8-bit source in rsi (encoding 6): the byte form REQUIRES
+// the REX force or ModRM rm=6 decodes as the unrelated dh.
+INF_TEST(encode_sext_byte_rex_force) {
+    FInstr extension = instr(lir::LOp::Sext, {phys("rax"), phys("rsi")});
+    extension.srcWidthBits = 8;
+    extension.dstWidthBits = 32;
+    EncModule mod({extension});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text, {0x40, 0x0F, 0xBE, 0xC6, 0xC3}, "movsx eax, sil + ret");
+}
+
+// (w3-4) Zext twin of w3-3 (movzx eax, sil with the forced REX).
+INF_TEST(encode_zext_byte_rex_force) {
+    FInstr extension = instr(lir::LOp::Zext, {phys("rax"), phys("rsi")});
+    extension.srcWidthBits = 8;
+    extension.dstWidthBits = 32;
+    EncModule mod({extension});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text, {0x40, 0x0F, 0xB6, 0xC6, 0xC3}, "movzx eax, sil + ret");
+}
+
+// (w3-5) Unsigned u32 -> f64: cvtsi2sd e32 (4) + test e32 (2) + jns rel32
+// (6) + addsd xmm0, [rip+disp32] (8) — the fixup label lands after the
+// addsd, so the jns displacement is 8; the .fpconst symbol holds 2^32
+// (0x41F0000000000000) and the addsd disp field carries the PCRel32 reloc.
+INF_TEST(encode_inttofp_u32_fixup_sequence) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 32;
+    cvt.srcUnsigned = true;  // v0.4 wave 3 signedness plumbing
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0xF2, 0x0F, 0x2A, 0xC0,              // cvtsi2sd xmm0, eax
+                 0x85, 0xC0,                          // test eax, eax
+                 0x0F, 0x89, 0x08, 0x00, 0x00, 0x00,  // jns +8 (nonneg)
+                 0xF2, 0x0F, 0x58, 0x05, 0x00, 0x00, 0x00, 0x00,  // addsd [rip]
+                 0xC3},                                 // ret
+                "u32 -> f64 fixup sequence");
+    // One rodata constant (2^32) and one PCRel32 relocation at the addsd
+    // displacement field (offset 16), symbolIndex 1 (the shared table's
+    // single entry + the constant), addend -4.
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{8});
+    expectBytes(obj->rodata, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x41},
+                "2^32 double bits");
+    INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
+    if (obj->relocs.size() == 1u) {
+        INF_CHECK_EQ(obj->relocs[0].section, ObjSection::Text);
+        INF_CHECK_EQ(obj->relocs[0].offset, std::uint64_t{16});
+        INF_CHECK_EQ(obj->relocs[0].symbolIndex, std::uint32_t{1});
+        INF_CHECK(obj->relocs[0].kind == ObjRelocKind::PCRel32);
+        INF_CHECK_EQ(obj->relocs[0].addend, std::int64_t{-4});
+    }
+}
+
+// (w3-6) Unsigned u64 -> f64 fails closed with a diagnostic (recorded
+// ledger gap) instead of silently converting the bit pattern as signed.
+INF_TEST(encode_inttofp_u64_unsigned_fail_closed) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 64;
+    cvt.srcUnsigned = true;
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj == nullptr);
+    INF_CHECK(engine.hasErrors());
+}
+
+// (w3-7) The ALU immediate form rejects values outside the imm32 field
+// instead of silently truncating (the AdrAdd disp32 check's twin).
+INF_TEST(encode_alu_imm32_range_fail_closed) {
+    FInstr add = instr(lir::LOp::Add, {phys("rbx"), intImm(0x100000000LL)});
+    EncModule mod({add});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj == nullptr);
+    INF_CHECK(engine.hasErrors());
+}
+
+// (w3-8) Division divisor pinned to rax/rdx fails closed: the dividend
+// staging (mov rax, dividend; cqo/xor rdx) destroys it first.
+INF_TEST(encode_div_divisor_rax_fail_closed) {
+    FInstr div = instr(lir::LOp::DivS, {phys("rbx"), phys("rcx"), phys("rax")});
+    div.srcWidthBits = 64;
+    EncModule mod({div});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj == nullptr);
+    INF_CHECK(engine.hasErrors());
+}
+
+// (w3-9) The f32 load boundary: movss xmm, [mem] (raw bits) + cvtss2sd
+// xmm, xmm (widen exactly, like the interpreter's load).
+INF_TEST(encode_f32_load_boundary_converts) {
+    FInstr load = instr(lir::LOp::Load, {phys("xmm0"), memRef("rsp", 0, 4)});
+    EncModule mod({load});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0xF3, 0x0F, 0x10, 0x44, 0x24, 0x00,  // movss xmm0, [rsp+0]
+                 0xF3, 0x0F, 0x5A, 0xC0,             // cvtss2sd xmm0, xmm0
+                 0xC3},                                // ret
+                "f32 load boundary + ret");
+}
+
+// (w3-10) The f32 store boundary: sub rsp,8 / movsd [rsp],xmm /
+// cvtsd2ss xmm,xmm / movss [mem],xmm / movsd xmm,[rsp] / add rsp,8 —
+// round once, write 4 bytes, restore the value's f64 bits.
+INF_TEST(encode_f32_store_boundary_rounds_once) {
+    FInstr store = instr(lir::LOp::Store, {phys("xmm0"), memRef("rsp", 8, 4)});
+    EncModule mod({store});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0x48, 0x81, 0xEC, 0x08, 0x00, 0x00, 0x00,  // sub rsp, 8
+                 0xF2, 0x0F, 0x11, 0x04, 0x24,              // movsd [rsp], xmm0
+                 0xF2, 0x0F, 0x5A, 0xC0,                    // cvtsd2ss xmm0, xmm0
+                 0xF3, 0x0F, 0x11, 0x44, 0x24, 0x08,        // movss [rsp+8], xmm0
+                 0xF2, 0x0F, 0x10, 0x04, 0x24,              // movsd xmm0, [rsp]
+                 0x48, 0x81, 0xC4, 0x08, 0x00, 0x00, 0x00, // add rsp, 8
+                 0xC3},                                 // ret
+                "f32 store boundary + ret");
+}
+
+// (w3-11) FpExt is the identity copy under the f64-register convention:
+// movaps dst, src (0F 28 /r), no conversion instruction.
+INF_TEST(encode_fpext_identity) {
+    FInstr ext = instr(lir::LOp::FpExt, {phys("xmm0"), phys("xmm1")});
+    EncModule mod({ext});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text, {0x0F, 0x28, 0xC1, 0xC3}, "movaps + ret");
+}
+
+// (w3-12) FpTrunc rounds once and re-widens: cvtsd2ss dst, src
+// (F2 0F 5A) then cvtss2sd dst, dst (F3 0F 5A) — the f32-typed
+// destination register ends holding the double of its rounded value.
+INF_TEST(encode_fptrunc_round_and_rewiden) {
+    FInstr trunc = instr(lir::LOp::FpTrunc, {phys("xmm0"), phys("xmm1")});
+    EncModule mod({trunc});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0xF2, 0x0F, 0x5A, 0xC1,  // cvtsd2ss xmm0, xmm1
+                 0xF3, 0x0F, 0x5A, 0xC0,  // cvtss2sd xmm0, xmm0
+                 0xC3},                    // ret
+                "fptrunc round-once + re-widen + ret");
+}

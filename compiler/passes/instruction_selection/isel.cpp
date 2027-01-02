@@ -555,7 +555,20 @@ private:
                         folded.scale = chain.scale;
                         folded.byteOffset = chain.offset;
                         NodeCover fold;
+                        // The fold charges the terminal base/index defs
+                        // (their covers still run — only the intervening
+                        // AdrAdds are consumed), exactly like the keep
+                        // alternative; on the delegated shapes they are
+                        // zero-cost direct rules, but the accounting stays
+                        // symmetric so future producer shapes cannot bias
+                        // the choice (wave 3).
                         fold.bytes = memoryFormBytes(folded) +
+                                     (valid(chain.base)
+                                          ? childCover(chain.base, b, i, cover)
+                                          : 0u) +
+                                     (valid(chain.index)
+                                          ? childCover(chain.index, b, i, cover)
+                                          : 0u) +
                                      plainChildrenBytes(instr, b, i, cover, memIndex);
                         fold.foldsAddress = true;
                         fold.foldedMem = folded;
@@ -715,17 +728,21 @@ private:
         // Pass 2 (downward): apply the chosen covers top-down. Reverse index
         // order visits a consumer before the instructions its choice folds
         // away; a node folded by an earlier (higher-index) choice has its
-        // own cover superseded and is skipped.
+        // own cover superseded and is skipped — but its own consumed
+        // positions are still marked (transitively dead with it): failing
+        // to mark them would leave their MovImm producers in the stream as
+        // dead code (a future profile whose descriptors accept an
+        // immediate fold inside a folded-away chain node).
         std::vector<bool> folded(count, false);
         for (std::size_t i = count; i-- > 0;) {
-            if (folded[i]) {
-                continue;
-            }
             const NodeCover& choice = cover[i];
             for (const std::size_t pos : choice.consumed) {
                 if (pos < count) {
                     folded[pos] = true;
                 }
+            }
+            if (folded[i]) {
+                continue;
             }
             if (choice.foldsToShift && choice.countPosition != kNoPosition &&
                 choice.countPosition < count) {

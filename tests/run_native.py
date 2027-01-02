@@ -72,7 +72,9 @@ Usage: python3 tests/run_native.py [./bin/infc] [--keep]
 
 Exit status of this script: 0 when every case passes, 1 on any failure,
 2 when the suite is skipped because the platform `cc` is unavailable
-(the native link step needs it; a missing cc must not silently pass).
+(the native link step needs it; a missing cc must not silently pass) or
+on a usage error of this script itself (unknown option / extra
+positional argument).
 """
 from __future__ import annotations
 
@@ -156,6 +158,14 @@ RUNNABLE = frozenset({
     "370_alias_generic_instance", "373_fnptr_auto", "374_fnptr_bare_name",
     "375_generic_unused", "390_shift_adapt", "398_for_continue_step",
     "399_signed_compare", "402_neg_main",
+    # v0.4 wave 3 regression additions (docs/decisions.md wave records):
+    # f64 native arithmetic + f64 call result; the f32 memory boundary;
+    # the string/.fpconst rodata interplay with a BSS global; i32 shifts
+    # at the semantic width; dynamic-count shifts (the rcx staging);
+    # unsigned u32 -> f64; a 7-argument call; i32/u32 division.
+    "410_f64_native", "411_f32_native", "412_str_fp_rodata",
+    "413_i32_shift", "414_dyn_shift", "415_u32_to_f64",
+    "416_call_args7", "417_i32_div",
 })
 
 DUMP_CASES = frozenset({
@@ -406,7 +416,9 @@ def run_native_case(compiler: pathlib.Path, case: pathlib.Path,
                 f"{interp.returncode}; expect file {expect_path})\n"
                 f"       --- infc --interpret stderr ---\n"
                 f"       {excerpt(interp.stderr)}")
-        elif interp.returncode == 4 and "E6001" in (interp.stderr or ""):
+        elif interp.returncode == 4 and (
+                "E6001" in (interp.stderr or "")
+                or "E6002" in (interp.stderr or "")):
             # A real interpreter trap carries the E6001/E6002 diagnostic on
             # stderr; a programmatic `return 4` also exits 4 with no trap
             # diagnostic (driver.cpp maps Completed -> the program's own

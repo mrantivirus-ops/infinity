@@ -200,6 +200,13 @@ public:
         return known == bySymbol_.end() ? kFail : known->second;
     }
 
+    // Recorded symbol name of one table index (the disambiguated name for
+    // overloaded functions; the FFunction::name contract cites the symbol).
+    [[nodiscard]] const std::string& nameOf(std::uint32_t index) const {
+        static const std::string kUnknown = "<unknown-symbol>";
+        return index < out_.symbols.size() ? out_.symbols[index].name : kUnknown;
+    }
+
 private:
     // Defined function bodies (Text) share the FunctionId entity space with
     // extern declarations of the same function, so both route through the
@@ -357,6 +364,11 @@ struct FrameLayout {
         }
         const std::uint64_t offset =
             alignForward(cursor, object.alignment == 0u ? 1u : object.alignment);
+        if (offset > static_cast<std::uint64_t>(
+                std::numeric_limits<std::int32_t>::max())) {
+            return reportIce(diags, fn.span,
+                             "outgoing-arg frame offset exceeds the 32-bit bound");
+        }
         layout.offsets.emplace(rawId(object.index), static_cast<std::int32_t>(offset));
         cursor = offset + object.size;
     }
@@ -375,6 +387,11 @@ struct FrameLayout {
             }
             const std::uint64_t offset =
                 alignForward(cursor, object.alignment == 0u ? 1u : object.alignment);
+            if (offset > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::int32_t>::max())) {
+                return reportIce(diags, fn.span,
+                                 "slot frame offset exceeds the 32-bit bound");
+            }
             layout.offsets.emplace(rawId(object.index), static_cast<std::int32_t>(offset));
             cursor = offset + object.size;
         }
@@ -390,6 +407,11 @@ struct FrameLayout {
         const std::uint64_t alignment = std::max<std::uint64_t>(object.alignment,
                                                                  kCalleeSaveSlotSize);
         const std::uint64_t offset = alignForward(cursor, alignment);
+        if (offset > static_cast<std::uint64_t>(
+                std::numeric_limits<std::int32_t>::max())) {
+            return reportIce(diags, fn.span,
+                             "callee-save slot offset exceeds the 32-bit bound");
+        }
         layout.offsets.emplace(rawId(object.index), static_cast<std::int32_t>(offset));
         cursor = offset + std::max<std::uint64_t>(object.size, kCalleeSaveSlotSize);
     }
@@ -407,6 +429,11 @@ struct FrameLayout {
             slotOffset = layout.offsets.at(rawId(record.slot));
         } else {
             const std::uint64_t offset = alignForward(cursor, kCalleeSaveSlotSize);
+            if (offset > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::int32_t>::max())) {
+                return reportIce(diags, fn.span,
+                                 "fresh callee-save slot offset exceeds the 32-bit bound");
+            }
             slotOffset = static_cast<std::int32_t>(offset);
             if (ir::valid(record.slot)) {
                 layout.offsets.emplace(rawId(record.slot), slotOffset);
@@ -645,6 +672,13 @@ private:
         if (known == layout_.offsets.end()) {
             return fail(span, "frame object f" + std::to_string(rawId(index)) +
                                    " received no frame offset");
+        }
+        // The byte-offset operand is unbounded at the LIR boundary: reject
+        // outside the int32 range BEFORE the addition (the sum of two
+        // int32-bounded values cannot overflow int64; IC23-PX §12.1 — the
+        // isel offset accumulator's checked-add twin).
+        if (!fitsInt32(extra)) {
+            return fail(span, "frame byte offset exceeds the 32-bit bound");
         }
         const std::int64_t disp = static_cast<std::int64_t>(known->second) + extra;
         if (!fitsInt32(disp)) {
@@ -897,6 +931,7 @@ private:
         final.dstWidthBits = dstWidth;
         final.srcWidthBits = srcWidth;
         final.cmpSigned = instr.cmpSigned;
+        final.srcUnsigned = instr.srcUnsigned;  // v0.4 wave 3 IntToFp source
         return true;
     }
 
@@ -995,6 +1030,14 @@ private:
             callOperands.push_back(physOp(result));
         }
 
+        // Argument placement (§35.16): the register-classified argument
+        // moves form ONE parallel copy from the value registers to the ABI
+        // argument registers — emitted per-argument in ABI order, a move
+        // whose destination is a later move's source destroys that value
+        // (wave 3: the same permutation-cycle defect as the entry moves).
+        // Stack-argument stores write the outgoing region and are order-
+        // independent; they emit inline.
+        std::vector<PhysMove> argMoves;
         for (std::size_t i = 0; i < signature.params.size(); ++i) {
             const abi::ABIPiece& piece = signature.params[i];
             const ir::RegisterId value =
@@ -1010,9 +1053,8 @@ private:
                     }
                     const ir::RegisterId abiReg = gpArgs[piece.index];
                     if (value != abiReg) {
-                        // Argument placement the allocator left open.
-                        pushInstr(out, lir::LOp::Mov, {physOp(abiReg), physOp(value)},
-                                  instr.span);
+                        argMoves.push_back(
+                            PhysMove{value, abiReg, instr.span});
                     }
                     callOperands.push_back(physOp(abiReg));
                     break;
@@ -1024,8 +1066,8 @@ private:
                     }
                     const ir::RegisterId abiReg = fpArgs[piece.index];
                     if (value != abiReg) {
-                        pushInstr(out, lir::LOp::Mov, {physOp(abiReg), physOp(value)},
-                                  instr.span);
+                        argMoves.push_back(
+                            PhysMove{value, abiReg, instr.span});
                     }
                     callOperands.push_back(physOp(abiReg));
                     break;
@@ -1052,6 +1094,46 @@ private:
                                 "argument is classified into the result register");
             }
         }
+        // Indirect-call target preservation (wave 3, same parallel-copy
+        // class): the target register is READ at the transfer, but the
+        // placement may write it — the target's live range ends at the
+        // call, so the caller-clobber edges (which protect live-through
+        // values only) do not protect it. When a placement move writes the
+        // target's register, stage the target through an 8-byte window
+        // before the placement and reload it afterwards into the integer
+        // result register (caller-clobbered: at that point it holds no
+        // live value — live-through values avoid caller-clobbered registers
+        // and the dying values are the placed arguments); the call then
+        // reads that register.
+        bool stageTarget = false;
+        if (!direct && ir::valid(target)) {
+            stageTarget = std::any_of(argMoves.begin(), argMoves.end(),
+                                       [&target](const PhysMove& move) {
+                                           return move.dst == target;
+                                       });
+            if (stageTarget) {
+                const ir::RegisterId reload = machine_.intResultRegisterId();
+                if (reload == target) {
+                    return fail(instr.span,
+                                "indirect-call target staging register is the "
+                                "target itself");
+                }
+                pushInstr(out, lir::LOp::Sub,
+                          {physOp(rsp_), immOp(kCalleeSaveSlotSize)}, instr.span);
+                pushInstr(out, lir::LOp::Store,
+                          {physOp(target), memOp(frameRef(0, kCalleeSaveSlotSize))},
+                          instr.span);
+                target = reload;  // the reload below restores into this register
+            }
+        }
+        emitParallelCopy(argMoves, out);
+        if (stageTarget) {
+            pushInstr(out, lir::LOp::Load,
+                      {physOp(target), memOp(frameRef(0, kCalleeSaveSlotSize))},
+                      instr.span);
+            pushInstr(out, lir::LOp::Add,
+                      {physOp(rsp_), immOp(kCalleeSaveSlotSize)}, instr.span);
+        }
 
         FInstr call;
         call.op = lir::LOp::Call;
@@ -1075,8 +1157,13 @@ private:
         }
         // Outgoing bytes rounded to the call boundary (recorded v0.4
         // decision; the area is part of the fixed frame, not pushed).
-        call.stackArgBytes = static_cast<std::uint32_t>(
-            alignForward(signature.outgoingArgAreaBytes, machine_.stackAlignment));
+        const std::uint64_t roundedOutgoing =
+            alignForward(signature.outgoingArgAreaBytes, machine_.stackAlignment);
+        if (roundedOutgoing > 0xFFFFFFFFull) {
+            return fail(instr.span,
+                        "call outgoing area exceeds the 32-bit frame bound");
+        }
+        call.stackArgBytes = static_cast<std::uint32_t>(roundedOutgoing);
         call.operands = std::move(callOperands);
         out.push_back(std::move(call));
         // Caller-side result recovery (§35.16 at function return: the
@@ -1119,6 +1206,126 @@ private:
         }
         pushInstr(out, lir::LOp::Ret, {}, instr.span);
         return true;
+    }
+
+    // Entry parallel copy (see run()): the collected entry moves become
+    // one PhysMove list lowered by the shared emitParallelCopy.
+    [[nodiscard]] bool emitEntryParallelCopy(std::size_t count,
+                                             std::vector<FInstr>& out) {
+        const ir::lir::LBlock& first = fn_.blocks.front();
+        std::vector<PhysMove> pending;
+        for (std::size_t i = 0; i < count; ++i) {
+            const lir::LInstr& instr = first.instrs[i];
+            const ir::RegisterId src =
+                *std::get_if<ir::RegisterId>(&instr.operands[0]);
+            const ir::RegisterId dst = physOf(instr.result, instr.span);
+            if (!ir::valid(dst)) {
+                return false;
+            }
+            if (src != dst) {  // the identity move needs no code
+                pending.push_back(PhysMove{src, dst, instr.span});
+            }
+        }
+        emitParallelCopy(pending, out);
+        return true;
+    }
+    [[nodiscard]] std::size_t countEntryMoves() const {
+        if (fn_.blocks.empty()) {
+            return 0u;
+        }
+        const ir::lir::LBlock& first = fn_.blocks.front();
+        std::size_t count = 0;
+        while (count < first.instrs.size()) {
+            const lir::LInstr& instr = first.instrs[count];
+            const bool shape = instr.op == lir::LOp::Mov &&
+                               instr.operands.size() == 1u &&
+                               std::get_if<ir::RegisterId>(&instr.operands[0]) !=
+                                   nullptr &&
+                               ir::valid(instr.result);
+            if (!shape) {
+                break;
+            }
+            ++count;
+        }
+        return count;
+    }
+
+    // Parallel-copy lowering shared by the entry parameter moves and the
+    // call-site argument placement (see run()/rewriteCall()): the moves
+    // (src -> dst) represent ONE parallel copy — emitted sequentially in
+    // the collection order, a move whose destination is a later move's
+    // source destroys that value (wave 3: a seven-argument call lost its
+    // fifth argument to exactly this permutation cycle). Lower them in a
+    // topologically safe order while a move's destination is no remaining
+    // move's source, and the remaining permutation cycle through a
+    // save-all/restore-all stack window (8 bytes per value, the
+    // scratch-window discipline — no call or frame access inside).
+    struct PhysMove {
+        ir::RegisterId src;
+        ir::RegisterId dst;
+        source::SourceSpan span;
+    };
+
+    void emitParallelCopy(std::vector<PhysMove>& pending,
+                          std::vector<FInstr>& out) {
+        bool progress = true;
+        while (!pending.empty() && progress) {
+            progress = false;
+            for (std::size_t i = 0; i < pending.size();) {
+                const bool dstBlocksSource =
+                    std::any_of(pending.begin(), pending.end(),
+                                [&pending, i](const PhysMove& other) {
+                                    return other.src == pending[i].dst;
+                                });
+                if (!dstBlocksSource) {
+                    pushInstr(out, lir::LOp::Mov,
+                              {physOp(pending[i].dst), physOp(pending[i].src)},
+                              pending[i].span);
+                    pending.erase(pending.begin() +
+                                  static_cast<std::ptrdiff_t>(i));
+                    progress = true;
+                } else {
+                    ++i;
+                }
+            }
+        }
+        if (pending.empty()) {
+            return;
+        }
+        // A permutation cycle remains: save every remaining source to a
+        // stack window, then restore each into its destination.
+        const std::uint32_t bytes =
+            static_cast<std::uint32_t>(pending.size()) * kCalleeSaveSlotSize;
+        {
+            std::vector<FOperand> operands;
+            operands.push_back(physOp(rsp_));
+            operands.push_back(immOp(bytes));
+            pushInstr(out, lir::LOp::Sub, std::move(operands), fn_.span);
+        }
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            const FMemRef slot = frameRef(
+                static_cast<std::int32_t>(i * kCalleeSaveSlotSize),
+                kCalleeSaveSlotSize);
+            std::vector<FOperand> store;
+            store.push_back(physOp(pending[i].src));
+            store.push_back(memOp(slot));
+            pushInstr(out, lir::LOp::Store, std::move(store), fn_.span);
+        }
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            const FMemRef slot = frameRef(
+                static_cast<std::int32_t>(i * kCalleeSaveSlotSize),
+                kCalleeSaveSlotSize);
+            std::vector<FOperand> load;
+            load.push_back(physOp(pending[i].dst));
+            load.push_back(memOp(slot));
+            pushInstr(out, lir::LOp::Load, std::move(load), fn_.span);
+        }
+        {
+            std::vector<FOperand> operands;
+            operands.push_back(physOp(rsp_));
+            operands.push_back(immOp(bytes));
+            pushInstr(out, lir::LOp::Add, std::move(operands), fn_.span);
+        }
     }
 
     [[nodiscard]] bool rewriteInstr(const lir::LInstr& instr,
@@ -1253,6 +1460,11 @@ private:
         return fail(fn_.span, "function has no symbol");
     }
     out.symbolIndex = functionSymbol;
+    // The data contract names the SYMBOL (object_model.hpp: overloads
+    // disambiguate as name.<FunctionId>), not the source-level name — a
+    // future consumer reading FFunction::name must not read an unmangled
+    // overload name.
+    out.name = symbols_.nameOf(functionSymbol);
 
     // Prologue (§37.6; recorded v0.4 frame policy): stack adjustment first,
     // then memory-based callee-save stores into the allocated slots.
@@ -1269,10 +1481,30 @@ private:
         pushInstr(out.instrs, lir::LOp::Store, std::move(operands), fn_.span);
     }
 
-    // Body: blocks in order; Ret terminators inline their epilogue.
-    for (const lir::LBlock& block : fn_.blocks) {
-        for (const lir::LInstr& instr : block.instrs) {
-            if (!rewriteInstr(instr, out.instrs)) {
+    // Entry parameter moves (§35.16 entry lowering): block 0 opens with
+    // one Mov per register-classified parameter — [vreg <- ABI argument
+    // register] in parameter order. After allocation these are a PARALLEL
+    // copy from the argument registers to the allocated homes; emitting
+    // them sequentially in parameter order destroys a value whenever one
+    // home equals a LATER move's source register (wave 3: a seven-argument
+    // call lost its fifth argument exactly this way). Lower the group as
+    // a parallel copy: a topologically safe order while a move's
+    // destination is no remaining move's source, and the remaining cycle
+    // (if any) through an 8-byte-per-value stack window.
+    const std::size_t entryMoves = countEntryMoves();
+    if (entryMoves != 0u) {
+        if (!emitEntryParallelCopy(entryMoves, out.instrs)) {
+            return false;
+        }
+    }
+
+    // Body: blocks in order; Ret terminators inline their epilogue. Block
+    // 0's entry-move prefix was rewritten above as a parallel copy.
+    for (std::size_t b = 0; b < fn_.blocks.size(); ++b) {
+        const lir::LBlock& block = fn_.blocks[b];
+        const std::size_t skip = b == 0u ? entryMoves : 0u;
+        for (std::size_t i = skip; i < block.instrs.size(); ++i) {
+            if (!rewriteInstr(block.instrs[i], out.instrs)) {
                 return false;
             }
         }
