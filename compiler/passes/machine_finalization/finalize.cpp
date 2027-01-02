@@ -937,6 +937,7 @@ private:
         final.srcWidthBits = srcWidth;
         final.cmpSigned = instr.cmpSigned;
         final.srcUnsigned = instr.srcUnsigned;  // v0.4 wave 3 IntToFp source
+        final.dstF32 = instr.dstF32;  // v0.4 wave 5 IntToFp f32-target single rounding
         return true;
     }
 

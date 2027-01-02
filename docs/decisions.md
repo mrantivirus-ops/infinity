@@ -798,3 +798,62 @@ the 8/16-bit and clamp sequences have no additional byte-golden unit
 tests beyond the differential goldens (coverage note). No verification
 obligation is PROVED; Lean 4 and HOL4 work remains outstanding. Not
 release certified.
+
+## v0.4 milestone: wave 5 — int->f32 single rounding and residual coverage (2027-01-02)
+
+Under the recorded wave-4 owner delegation ("you finish it, you get to
+decide the rest of the open shit. Do not make something weak, we want max
+perf"), the wave-4 residual records were closed:
+
+1. The i64->f32 double-rounding residual is CLOSED as a real deviation:
+   constructed counterexamples i64 0x00400000BFFFFFFE and u64
+   0x8000017FFFFFFC00 both round directly to the ...001 f32 while the
+   f64 route produces ...002 (exact integer arithmetic; the differing
+   set is ~2^-28 dense, so the values are constructed, not searched —
+   the construction is
+   scripts/f32_double_round.py, committed with this wave)). Fix: IntToFp
+   carries the f32 target (LInstr::dstF32, threaded through machine
+   finalization into FInstr::dstF32): signed sources convert with
+   cvtsi2ss at the source width; u32 zero-extends then converts at r64
+   (the f64-style e32+fixup route would double-round for u32 > 2^24);
+   u64 with the top bit clear converts directly; the top-bit-set case
+   computes the correctly rounded f32 bits on the [2^63, 2^64) 2^40 grid
+   (y = x - 2^63, q = y >> 40, tie/sticky extraction, half-even, and
+   `or e32, 0x5F000000` composes the bits — q = 2^23 ORs the exponent
+   into the 2^64 rollover, exactly representable). Every path widens
+   the result with cvtss2sd (the register convention's f64 payload:
+   cvtss2ss writes only the destination's low 32 bits — an emission
+   defect in the first cut that the differential run caught before
+   commit and the byte goldens now pin). Goldens 425 (i64:
+   counterexample, negative twin, 2^24-grid control) and 426 (u64:
+   counterexample, odd tie rounds up, even tie stays, 2^64 rollover);
+   five byte-golden unit tests pin the sequences.
+2. Wave-5 audit defect (pre-existing from wave 4): the u64->f64 exact
+   split's `mov [rsp], src` stores passed the source-encoding test as
+   REX.B — the source is the ModRM reg field (REX.R) and the rm side is
+   the rsp SIB base (REX.B must stay clear or the base becomes r12);
+   latent for r8+ sources (no differential golden had produced such an
+   allocation). Fixed to REX.R; pinned by the r8-source byte golden.
+3. The wave-4 coverage residual (no byte-golden unit tests for the
+   8/16-bit and clamp sequences beyond the differential goldens) is
+   CLOSED: byte goldens pin the FpToInt clamp sequence (comisd src,src +
+   jp + comisd 2^63 + jae + cvttsd2si + movabs INT64_MAX + xor), the i8
+   DivS staging (mov al; cmp dil,-1; jne; neg; cbw 66 98; idiv dil),
+   the i8 immediate and dynamic shifts (C0 /4 ib; the explicit
+   `and cl, 7` mod-width mask), and the i8 Cmp (38 /r + setcc + movzx).
+4. The stale encoder header semantics notes (pre-wave-4 text describing
+   the then-fail-closed u64->f64 gap and the then-unclamped FpToInt
+   divergence, both closed in wave 4) are corrected per DOC-001 §9.8.
+
+Evidence (this revision): strict make -Werror clean; verify-headers
+27/27; unit tests 1580 checks, 0 failures, 108 tests (11 new byte
+goldens); golden suite 121/121; lexer fuzz 400 rounds, 0 failures;
+native end-to-end 55 passed, 0 failed, 67 skipped with the recorded
+reasons. Residual records: the u64->f32 grid path's push/pop window
+contains sequence-local internal branches (every internal path sees the
+same shifted rsp; the jnc skips the window entirely — an amendment of
+the recorded no-branch-inside scratch discipline, recorded here); the
+f32 conversions add cvtss2sd on every path (the widened-payload
+convention; one extra instruction per conversion). No verification
+obligation is PROVED; Lean 4 and HOL4 work remains outstanding. Not
+release certified.

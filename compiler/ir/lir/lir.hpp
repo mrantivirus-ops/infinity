@@ -170,6 +170,16 @@ struct LInstr {
     // false = signed or unknown. Not printed by the dump (the dump format
     // stays pinned by the goldens).
     bool srcUnsigned{false};
+    // v0.4 wave 5 additive: the IntToFp TARGET is f32 (the cast destination
+    // repr is f32 — widthFor(toRepr) == 32). The interpreter converts
+    // int -> f32 with ONE direct rounding; routing through the f64 payload
+    // and narrowing at the store rounds twice (observable for |x| > 2^53 —
+    // the recorded counterexamples: i64 0x00400000BFFFFFFE and u64
+    // 0x8000017FFFFFFC00). The encoder uses the flag to convert at the
+    // f32 precision directly (cvtsi2ss; an exact integer-grid sequence for
+    // u64 with the top bit set). Not printed by the dump (the dump format
+    // stays pinned by the goldens).
+    bool dstF32{false};
     ir::FunctionId callee{ir::FunctionId::Invalid};  // direct-call callee
     // §33.9: calls reference their ABISignature (index into
     // LFunction::abiSignatures) so caller and callee lower from one record.

@@ -119,8 +119,12 @@
 //     source register already holds the exact double of its f32 value) and
 //     FpTrunc is cvtsd2ss + cvtss2sd (round once, re-widen). IntToFp is
 //     cvtsi2sd at the source view width for signed operands, an exact
-//     u32 fixup sequence for unsigned u32, and fail-closed for unsigned u64;
-//     FpToInt is cvttsd2si at the result ROOT width (see semantics notes).
+//     u32 fixup sequence for unsigned u32, the exact hi/lo split for
+//     unsigned u64 (wave 4), and — for the f32 target (FInstr::dstF32,
+//     wave 5) — cvtsi2ss at the source width with single rounding (the
+//     top-bit-set u64 case computes the correctly rounded f32 bits on the
+//     2^40 integer grid); FpToInt is cvttsd2si at the result ROOT width
+//     (see semantics notes).
 //
 // INTERPRETER SEMANTICS CROSS-CHECKED (compiler/driver/interpreter.cpp;
 // the native encoding must reproduce the interpreter's observable
@@ -142,18 +146,23 @@
 //   * IntToFp: the interpreter converts the SIGN-EXTENDED integer to
 //     double (signed semantics) — cvtsi2sd at the source view width matches
 //     exactly. UNSIGNED u32 converts exactly via the cvtsi2sd-e32 +
-//     jns/addsd-2^32 fixup (FInstr::srcUnsigned, wave 3). An unsigned
-//     u64->f64 conversion is not expressible without an exact split
-//     sequence and fails closed with a diagnostic — recorded gap in the
-//     ledger (docs/decisions.md v0.4 wave records).
+//     jns/addsd-2^32 fixup (FInstr::srcUnsigned, wave 3). UNSIGNED u64
+//     converts exactly via the recorded hi/lo split (wave 4: two exact
+//     half conversions + one addsd — the single rounding). The f32 TARGET
+//     (FInstr::dstF32, wave 5): the interpreter converts int -> f32 with
+//     ONE DIRECT rounding (interpreter.cpp convertValue) — routing through
+//     the f64 payload and narrowing at the store rounds twice for |x| >
+//     2^53 (closed counterexamples i64 0x00400000BFFFFFFE / u64
+//     0x8000017FFFFFFC00) — so the encoder converts at f32 precision
+//     directly (cvtsi2ss at the source width; u32 through a zero-extension;
+//     top-bit-set u64 through the exact 2^40-grid bit computation).
 //   * FpToInt: the interpreter's documented rule (NaN converts to 0,
 //     otherwise clamp into the signed 64-bit range, truncate toward zero,
 //     per-width truncate). The encoder reproduces NaN->0 exactly (comisd
-//     src,src + jp -> zero) and truncation exactly (cvttsd2si at the result
+//     src,src + jp -> zero), truncation exactly (cvttsd2si at the result
 //     root width: the full 64-bit truncation then the implicit width
-//     truncation equals the interpreter's truncateBits). RECORDED
-//     DIVERGENCE: |value| >= 2^63 saturates to the x86 "integer indefinite"
-//     value instead of the interpreter's clamp — noted for the owner.
+//     truncation equals the interpreter's truncateBits), and the d >= 2^63
+//     clamp exactly (comisd + jae + movabs INT64_MAX, wave 4).
 //   * Float comparisons: interpreter semantics are the C operators on
 //     doubles (NaN unordered: relationals and == false, != true) — encoded
 //     exactly per the Cmp convention above.
@@ -2393,6 +2402,11 @@ private:
         // conversion is then exact for BOTH signednesses: a zero-extended
         // 8/16-bit value is a positive e32, and a sign-extended one carries
         // its exact 32-bit value. The source register is never modified.
+        // Wave 5: cvtPrefix selects the target precision — F2 (cvtsi2sd,
+        // f64 target) or F3 (cvtsi2ss, f32 target; the |e32 view| <= 2^16
+        // value is exact in f32 as well, so the widened conversion is
+        // single-rounding for both signednesses either way).
+        const std::uint8_t cvtPrefix = instr.dstF32 ? 0xF3u : 0xF2u;
         if (cvtW == 8u || cvtW == 16u) {
             GprView scratch;
             if (!borrowScratchGpr(ctx_, src.root, ir::RegisterId::Invalid,
@@ -2413,16 +2427,31 @@ private:
             emitByte(text_, 0x0F);
             emitByte(text_, widenOp);
             emitByte(text_, modrmByte(3, scratch.enc, src.enc));
-            // cvtsi2sd dst, e32 (F2 0F 2A /r, no REX.W — the e32 view).
-            emitByte(text_, 0xF2);
+            // cvtsi2sd/cvtsi2ss dst, e32 (F2/F3 0F 2A /r, no REX.W — the
+            // e32 view). Wave 5: an f32 target must then WIDEN the f32
+            // to the register convention's f64 payload (cvtss2sd dst, dst
+            // — cvtsi2ss writes only the destination's low 32 bits).
+            emitByte(text_, cvtPrefix);
             emitRexIfAny(text_, false, dst.enc >= 8, false, false);
             emitByte(text_, 0x0F);
             emitByte(text_, 0x2A);
             emitByte(text_, modrmByte(3, dst.enc, scratch.enc));
+            if (instr.dstF32) {
+                emitByte(text_, 0xF3);
+                emitRexIfAny(text_, false, dst.enc >= 8, false, dst.enc >= 8);
+                emitByte(text_, 0x0F);
+                emitByte(text_, 0x5A);
+                emitByte(text_, modrmByte(3, dst.enc, dst.enc));
+            }
             // pop scratch (58+rd).
             emitRexIfAny(text_, false, false, false, scratch.enc >= 8);
             emitByte(text_, static_cast<std::uint8_t>(0x58u + (scratch.enc & 7u)));
             return true;
+        }
+        // Wave 5: the f32 target converts at f32 precision on every path
+        // (single rounding — the interpreter's DIRECT int -> f32 rule).
+        if (instr.dstF32) {
+            return encodeIntToF32Target(instr, dst, src, cvtW);
         }
         if (instr.srcUnsigned && cvtW == 64u) {
             // Wave 4: exact unsigned u64 -> f64 (closes the recorded gap).
@@ -2450,12 +2479,14 @@ private:
             emitByte(text_, modrmByte(3, 5, 4));
             emitLE32(text_, 16u);
             // mov [rsp], src and mov [rsp+8], src (89 /r, mod=00/01 rm=100
-            // + SIB base rsp).
-            emitRexIfAny(text_, true, false, false, src.enc >= 8);
+            // + SIB base rsp). The SOURCE is the ModRM reg field — REX.R
+            // extends it (REX.B must stay clear: it would flip the SIB base
+            // rsp to r12); wave-5 audit of the r8+ source case.
+            emitRexIfAny(text_, true, src.enc >= 8, false, false);
             emitByte(text_, 0x89);
             emitByte(text_, modrmByte(0, src.enc, 4));
             emitByte(text_, 0x24);
-            emitRexIfAny(text_, true, false, false, src.enc >= 8);
+            emitRexIfAny(text_, true, src.enc >= 8, false, false);
             emitByte(text_, 0x89);
             emitByte(text_, modrmByte(1, src.enc, 4));
             emitByte(text_, 0x24);
@@ -2542,6 +2573,223 @@ private:
             return false;
         }
         defineLabel(nonnegLabel);
+        return true;
+    }
+
+    // Wave 5: the f32 IntToFp target — single rounding on every path,
+    // matching the interpreter's DIRECT int -> f32 conversion exactly (the
+    // f64 payload route rounds twice for |x| > 2^53; the recorded
+    // counterexamples: i64 0x00400000BFFFFFFE and u64 0x8000017FFFFFFC00
+    // both give ...001 direct vs ...002 through f64).
+    //
+    // - signed 32: cvtsi2ss e32 — one instruction, one rounding.
+    // - unsigned 32: mov e32 (the 32-bit move zero-extends the root) +
+    //   cvtsi2ss r64 — the u32 value converted with one rounding (the
+    //   f64-style e32+fixup route would double-round for u32 > 2^24).
+    // - signed 64: cvtsi2ss r64 — one instruction, one rounding
+    //   (negatives included: rounding is sign-symmetric).
+    // - unsigned 64: bt src, 63; the top-bit-clear case converts directly
+    //   (cvtsi2ss r64 of the nonneg value, one rounding). The top-bit-set
+    //   case computes the correctly rounded f32 BITS with an exact
+    //   integer-grid sequence: y = x - 2^63, q = y >> 40, tie = bit 39 of
+    //   y, sticky = bits 0..38 of y, round-half-even on the 2^40 grid (the
+    //   f32 spacing of the [2^63, 2^64) binade; x > 2^64 - 2^39 rolls
+    //   over to the exactly representable 2^64):
+    //     or e32, 0x5F000000 composes the bits — exponent field 190 (e=63)
+    //     with the mantissa OR'd in, and q = 2^23 ORs bit 23 into the
+    //     exponent field: 0x5F800000, the 2^64 rollover, exactly.
+    //   The result payload is movd + cvtss2sd (the widened f32, matching
+    //   the f64-register convention so downstream FpTrunc/stores are
+    //   idempotent). The push/pop window and the internal branches are
+    //   both sequence-local: every internal path sees the same shifted
+    //   rsp (the jnc skips the window entirely), no frame access or call
+    //   inside, and every displacement is a fixed local-label fixup that
+    //   the shared relaxation pass shrinks.
+    bool encodeIntToF32Target(const FInstr& instr, const FprView& dst,
+                              const GprView& src, std::uint32_t cvtW) {
+        if (cvtW == 32u) {
+            if (!instr.srcUnsigned) {
+                // cvtsi2ss dst, e32 (F3 0F 2A /r, no REX.W) + cvtss2sd
+                // dst, dst — the f32 result widened to the register
+                // convention's f64 payload (cvtsi2ss writes only the low
+                // 32 bits of the destination).
+                emitByte(text_, 0xF3);
+                emitRexIfAny(text_, false, dst.enc >= 8, false, src.enc >= 8);
+                emitByte(text_, 0x0F);
+                emitByte(text_, 0x2A);
+                emitByte(text_, modrmByte(3, dst.enc, src.enc));
+                emitByte(text_, 0xF3);
+                emitRexIfAny(text_, false, dst.enc >= 8, false, dst.enc >= 8);
+                emitByte(text_, 0x0F);
+                emitByte(text_, 0x5A);
+                emitByte(text_, modrmByte(3, dst.enc, dst.enc));
+                return true;
+            }
+            // Unsigned u32: zero-extend through a saved scratch, then the
+            // 64-bit view converts the exact u32 with one rounding.
+            GprView scratch;
+            if (!borrowScratchGpr(ctx_, src.root, ir::RegisterId::Invalid, scratch,
+                                 instr.span)) {
+                return false;
+            }
+            emitRexIfAny(text_, false, false, false, scratch.enc >= 8);
+            emitByte(text_, static_cast<std::uint8_t>(0x50u + (scratch.enc & 7u)));
+            // mov scratch(e32), src(e32) (8B /r — zero-extends the root).
+            emitRexIfAny(text_, false, scratch.enc >= 8, false, src.enc >= 8);
+            emitByte(text_, 0x8B);
+            emitByte(text_, modrmByte(3, scratch.enc, src.enc));
+            // cvtsi2ss dst, scratch r64 (F3 REX.W 0F 2A /r) + cvtss2sd
+            // dst, dst (the widened payload — see the signed path).
+            emitByte(text_, 0xF3);
+            emitRexIfAny(text_, true, dst.enc >= 8, false, scratch.enc >= 8);
+            emitByte(text_, 0x0F);
+            emitByte(text_, 0x2A);
+            emitByte(text_, modrmByte(3, dst.enc, scratch.enc));
+            emitByte(text_, 0xF3);
+            emitRexIfAny(text_, false, dst.enc >= 8, false, dst.enc >= 8);
+            emitByte(text_, 0x0F);
+            emitByte(text_, 0x5A);
+            emitByte(text_, modrmByte(3, dst.enc, dst.enc));
+            emitRexIfAny(text_, false, false, false, scratch.enc >= 8);
+            emitByte(text_, static_cast<std::uint8_t>(0x58u + (scratch.enc & 7u)));
+            return true;
+        }
+        if (cvtW != 64u) {
+            // The 8/16-bit widths were dispatched to the shared body in
+            // the caller; anything else is unencodable. Fail closed.
+            ctx_.fail(instr.span, "IntToFp f32 target of an unsupported operand width");
+            return false;
+        }
+        if (!instr.srcUnsigned) {
+            // cvtsi2ss dst, r64 (F3 REX.W 0F 2A /r) — signed i64, one
+            // rounding, negatives included; cvtss2sd widens the payload.
+            emitByte(text_, 0xF3);
+            emitRexIfAny(text_, true, dst.enc >= 8, false, src.enc >= 8);
+            emitByte(text_, 0x0F);
+            emitByte(text_, 0x2A);
+            emitByte(text_, modrmByte(3, dst.enc, src.enc));
+            emitByte(text_, 0xF3);
+            emitRexIfAny(text_, false, dst.enc >= 8, false, dst.enc >= 8);
+            emitByte(text_, 0x0F);
+            emitByte(text_, 0x5A);
+            emitByte(text_, modrmByte(3, dst.enc, dst.enc));
+            return true;
+        }
+        // Unsigned u64 -> f32: bt r/m64, imm8 (REX.W 0F BA /4 ib) —
+        // CF = bit 63 of the value; jnc takes the direct conversion.
+        emitRexIfAny(text_, true, false, false, src.enc >= 8);
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0xBA);
+        emitByte(text_, modrmByte(3, 4, src.enc));
+        emitByte(text_, 63u);
+        const std::uint32_t lowLabel = newLocalLabel();
+        emitJcc32(lowLabel, 0x03);  // jnc Llow (top bit clear)
+        // --- top bit set: the exact grid sequence ---
+        GprView s1;
+        GprView s2;
+        if (!borrowScratchGpr(ctx_, src.root, ir::RegisterId::Invalid, s1,
+                              instr.span) ||
+            !borrowScratchGpr(ctx_, src.root, s1.root, s2, instr.span)) {
+            return false;
+        }
+        // push s1; push s2.
+        emitRexIfAny(text_, false, false, false, s1.enc >= 8);
+        emitByte(text_, static_cast<std::uint8_t>(0x50u + (s1.enc & 7u)));
+        emitRexIfAny(text_, false, false, false, s2.enc >= 8);
+        emitByte(text_, static_cast<std::uint8_t>(0x50u + (s2.enc & 7u)));
+        // movabs s1, 2^63 (REX.W B8+rd imm64).
+        emitRexIfAny(text_, true, false, false, s1.enc >= 8);
+        emitByte(text_, static_cast<std::uint8_t>(0xB8u + (s1.enc & 7u)));
+        emitLE64(text_, 0x8000000000000000ULL);
+        // mov s2, src (89 /r — reg = src, rm = s2).
+        emitRexIfAny(text_, true, src.enc >= 8, false, s2.enc >= 8);
+        emitByte(text_, 0x89);
+        emitByte(text_, modrmByte(3, src.enc, s2.enc));
+        // xor s2, s1 (31 /r — reg = s1, rm = s2): y = x ^ 2^63 = x - 2^63.
+        emitRexIfAny(text_, true, s1.enc >= 8, false, s2.enc >= 8);
+        emitByte(text_, 0x31);
+        emitByte(text_, modrmByte(3, s1.enc, s2.enc));
+        // mov s1, s2 (89 /r — reg = s2, rm = s1).
+        emitRexIfAny(text_, true, s2.enc >= 8, false, s1.enc >= 8);
+        emitByte(text_, 0x89);
+        emitByte(text_, modrmByte(3, s2.enc, s1.enc));
+        // shr s1, 40 (C1 /5 ib): q = y >> 40.
+        emitRexIfAny(text_, true, false, false, s1.enc >= 8);
+        emitByte(text_, 0xC1);
+        emitByte(text_, modrmByte(3, 5, s1.enc));
+        emitByte(text_, 40u);
+        // shl s2, 24 (C1 /4 ib): bit 63 = the tie bit (bit 39 of y); bits
+        // 24..62 = the sticky bits (bits 0..38 of y).
+        emitRexIfAny(text_, true, false, false, s2.enc >= 8);
+        emitByte(text_, 0xC1);
+        emitByte(text_, modrmByte(3, 4, s2.enc));
+        emitByte(text_, 24u);
+        const std::uint32_t keepLabel = newLocalLabel();
+        const std::uint32_t upLabel = newLocalLabel();
+        // test s2, s2 (85 /r); jns Lkeep — no tie, keep q.
+        emitRexIfAny(text_, true, s2.enc >= 8, false, s2.enc >= 8);
+        emitByte(text_, 0x85);
+        emitByte(text_, modrmByte(3, s2.enc, s2.enc));
+        emitJcc32(keepLabel, 0x09);
+        // add s2, s2 (01 /r): the doubling drops the tie bit — the result
+        // is nonzero iff the sticky bits were set.
+        emitRexIfAny(text_, true, s2.enc >= 8, false, s2.enc >= 8);
+        emitByte(text_, 0x01);
+        emitByte(text_, modrmByte(3, s2.enc, s2.enc));
+        emitJcc32(upLabel, 0x05);  // jnz Lup
+        // Exact tie: q odd rounds up (half-even). bt s1, 0; jnc Lkeep.
+        emitRexIfAny(text_, true, false, false, s1.enc >= 8);
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0xBA);
+        emitByte(text_, modrmByte(3, 4, s1.enc));
+        emitByte(text_, 0u);
+        emitJcc32(keepLabel, 0x03);  // jnc Lkeep (q even stays)
+        defineLabel(upLabel);
+        // inc s1 (REX.W FF /0 — the 64-bit inc has no short form).
+        emitRexIfAny(text_, true, false, false, s1.enc >= 8);
+        emitByte(text_, 0xFF);
+        emitByte(text_, modrmByte(3, 0, s1.enc));
+        defineLabel(keepLabel);
+        // or s1(e32), 0x5F000000 (81 /1 id — the 32-bit operand
+        // zero-extends the root): the f32 bits, exponent 190 | mantissa q;
+        // q = 2^23 ORs bit 23 into the exponent — the 2^64 rollover.
+        emitRexIfAny(text_, false, false, false, s1.enc >= 8);
+        emitByte(text_, 0x81);
+        emitByte(text_, modrmByte(3, 1, s1.enc));
+        emitLE32(text_, 0x5F000000u);
+        // movd dst, s1(e32) (66 0F 6E /r) + cvtss2sd dst, dst (F3 0F 5A
+        // /r): the exact f32 payload widened to the register convention.
+        emitByte(text_, 0x66);
+        emitRexIfAny(text_, false, dst.enc >= 8, false, s1.enc >= 8);
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0x6E);
+        emitByte(text_, modrmByte(3, dst.enc, s1.enc));
+        emitByte(text_, 0xF3);
+        emitRexIfAny(text_, false, dst.enc >= 8, false, dst.enc >= 8);
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0x5A);
+        emitByte(text_, modrmByte(3, dst.enc, dst.enc));
+        // pop s2; pop s1.
+        emitRexIfAny(text_, false, false, false, s2.enc >= 8);
+        emitByte(text_, static_cast<std::uint8_t>(0x58u + (s2.enc & 7u)));
+        emitRexIfAny(text_, false, false, false, s1.enc >= 8);
+        emitByte(text_, static_cast<std::uint8_t>(0x58u + (s1.enc & 7u)));
+        const std::uint32_t doneLabel = newLocalLabel();
+        emitJmp32(doneLabel);
+        defineLabel(lowLabel);
+        // cvtsi2ss dst, src r64 (F3 REX.W 0F 2A /r): the nonneg value,
+        // one rounding; cvtss2sd widens the payload.
+        emitByte(text_, 0xF3);
+        emitRexIfAny(text_, true, dst.enc >= 8, false, src.enc >= 8);
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0x2A);
+        emitByte(text_, modrmByte(3, dst.enc, src.enc));
+        emitByte(text_, 0xF3);
+        emitRexIfAny(text_, false, dst.enc >= 8, false, dst.enc >= 8);
+        emitByte(text_, 0x0F);
+        emitByte(text_, 0x5A);
+        emitByte(text_, modrmByte(3, dst.enc, dst.enc));
+        defineLabel(doneLabel);
         return true;
     }
 

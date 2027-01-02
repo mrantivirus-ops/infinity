@@ -1,0 +1,17 @@
+// v0.4 wave 5 regression: i64 -> f32 must round ONCE (the interpreter's
+// direct int -> f32 conversion). 18014401730707454 is a constructed
+// double-rounding counterexample: direct rounding gives 2^54 + 2^31;
+// converting through f64 first rounds twice and gives 2^54 + 2^32.
+i32 main() {
+    i64 x = 18014401730707454;
+    f32 y = x as f32;              // one rounding: 2^54 + 2^31
+    i64 x2 = -18014401730707454;
+    f32 y2 = x2 as f32;             // -(2^54 + 2^31), sign-symmetric
+    i64 x3 = 123456789;
+    f32 y3 = x3 as f32;             // 123456792 (2^24 grid control)
+    i32 ok = 1;
+    if ((y as f64) != 18014400656965632.0) { ok = 0; }
+    if ((y2 as f64) != -18014400656965632.0) { ok = 0; }
+    if ((y3 as i64) != 123456792) { ok = 0; }
+    return ok;
+}

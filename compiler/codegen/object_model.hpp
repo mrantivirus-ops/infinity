@@ -126,6 +126,10 @@ struct FInstr {
     // False = signed or unknown (the pre-existing default keeps the signed
     // cvtsi2sd convention).
     bool srcUnsigned{false};
+    // IntToFp target is f32 (v0.4 wave 5): the encoder converts at f32
+    // precision directly (single rounding, matching the interpreter);
+    // false = f64 target (or unspecified) keeps the f64 convention.
+    bool dstF32{false};
     source::SourceSpan span{};  // provenance (§27.3.6)
 };
 

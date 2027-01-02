@@ -874,6 +874,321 @@ INF_TEST(encode_inttofp_u64_exact_split) {
     INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
 }
 
+// (w5-1) Wave 5: i64 -> f32 single rounding (FInstr::dstF32). cvtsi2ss
+// r64 converts with one rounding; cvtss2sd widens the f32 into the
+// register convention's f64 payload (cvtsi2ss writes only the low 32
+// bits of the destination, so without the widen every downstream f64
+// consumer reads a stale upper half).
+INF_TEST(encode_inttofp_i64_f32_single) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 64;
+    cvt.dstF32 = true;  // v0.4 wave 5 f32-target single rounding
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0xF3, 0x48, 0x0F, 0x2A, 0xC0,  // cvtsi2ss xmm0, rax
+                 0xF3, 0x0F, 0x5A, 0xC0,        // cvtss2sd xmm0, xmm0
+                 0xC3},
+                "i64 -> f32 single conversion");
+}
+
+// (w5-2) i32 -> f32: the e32 view converts once, then the widen.
+INF_TEST(encode_inttofp_i32_f32_single) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 32;
+    cvt.dstF32 = true;
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0xF3, 0x0F, 0x2A, 0xC0,         // cvtsi2ss xmm0, eax
+                 0xF3, 0x0F, 0x5A, 0xC0,         // cvtss2sd xmm0, xmm0
+                 0xC3},
+                "i32 -> f32 single conversion");
+}
+
+// (w5-3) u32 -> f32: zero-extend through a saved scratch (mov ecx, eax
+// zero-extends the root), then cvtsi2ss r64 of the exact u32 value — one
+// rounding (the f64-style e32+fixup route would double-round).
+INF_TEST(encode_inttofp_u32_f32_zext) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 32;
+    cvt.srcUnsigned = true;
+    cvt.dstF32 = true;
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0x51,                             // push rcx
+                 0x8B, 0xC8,                       // mov ecx, eax
+                 0xF3, 0x48, 0x0F, 0x2A, 0xC1,     // cvtsi2ss xmm0, rcx
+                 0xF3, 0x0F, 0x5A, 0xC0,           // cvtss2sd xmm0, xmm0
+                 0x59,                             // pop rcx
+                 0xC3},
+                "u32 -> f32 zero-extension conversion");
+}
+
+// (w5-4) i8 -> f32 (the shared 8/16-bit body with the F3 prefix): push
+// rcx; movsx ecx, al; cvtsi2ss e32; cvtss2sd; pop.
+INF_TEST(encode_inttofp_i8_f32_widen) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 8;
+    cvt.dstF32 = true;
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    expectBytes(obj->text,
+                {0x51,                             // push rcx
+                 0x0F, 0xBE, 0xC8,                // movsx ecx, al
+                 0xF3, 0x0F, 0x2A, 0xC1,          // cvtsi2ss xmm0, ecx
+                 0xF3, 0x0F, 0x5A, 0xC0,          // cvtss2sd xmm0, xmm0
+                 0x59,                             // pop rcx
+                 0xC3},
+                "i8 -> f32 widened conversion");
+}
+
+// (w5-5) Wave 5: u64 -> f32 single rounding. bt rax, 63 (CF = the top
+// bit); the clear case takes cvtsi2ss directly; the set case computes
+// the correctly rounded f32 bits on the [2^63, 2^64) 2^40 grid:
+//   push rcx/rdx; movabs rcx, 2^63; mov rdx, rax; xor rdx, rcx (y)
+//   mov rcx, rdx; shr rcx, 40 (q); shl rdx, 24 (tie@63, sticky@24..62)
+//   test rdx, rdx; jns Lkeep; add rdx, rdx; jnz Lup; bt rcx, 0;
+//   jnc Lkeep; Lup: inc rcx; Lkeep: or ecx, 0x5F000000 (f32 bits)
+//   movd xmm0, ecx; cvtss2sd; pop rdx/rcx; jmp Ldone
+//   Llow: cvtsi2ss rax; cvtss2sd; Ldone
+// All five internal branches shrink to rel8 (max displacement 67); the
+// pinned counterexample is 0x8000017FFFFFFC00 -> 0x5F800001 (the f64
+// route gives 0x5F800002).
+INF_TEST(encode_inttofp_u64_f32_exact_grid) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
+    cvt.srcWidthBits = 64;
+    cvt.srcUnsigned = true;
+    cvt.dstF32 = true;
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x0F, 0xBA, 0xE0, 0x3F,             // bt rax, 63
+                 0x73, 0x43,                               // jnc Llow (+0x43)
+                 0x51,                                     // push rcx
+                 0x52,                                     // push rdx
+                 0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+                                                            // movabs rcx, 2^63
+                 0x48, 0x89, 0xC2,                          // mov rdx, rax
+                 0x48, 0x31, 0xCA,                          // xor rdx, rcx
+                 0x48, 0x89, 0xD1,                          // mov rcx, rdx
+                 0x48, 0xC1, 0xE9, 0x28,                    // shr rcx, 40
+                 0x48, 0xC1, 0xE2, 0x18,                    // shl rdx, 24
+                 0x48, 0x85, 0xD2,                          // test rdx, rdx
+                 0x79, 0x0F,                               // jns Lkeep (+0x0F)
+                 0x48, 0x01, 0xD2,                          // add rdx, rdx
+                 0x75, 0x07,                               // jnz Lup (+0x07)
+                 0x48, 0x0F, 0xBA, 0xE1, 0x00,             // bt rcx, 0
+                 0x73, 0x03,                               // jnc Lkeep (+0x03)
+                 0x48, 0xFF, 0xC1,                          // inc rcx (Lup)
+                 0x81, 0xC9, 0x00, 0x00, 0x00, 0x5F,       // or ecx, 0x5F000000
+                 0x66, 0x0F, 0x6E, 0xC1,                   // movd xmm0, ecx
+                 0xF3, 0x0F, 0x5A, 0xC0,                   // cvtss2sd xmm0, xmm0
+                 0x5A,                                     // pop rdx
+                 0x59,                                     // pop rcx
+                 0xEB, 0x09,                               // jmp Ldone (+0x09)
+                 0xF3, 0x48, 0x0F, 0x2A, 0xC0,            // Llow: cvtsi2ss xmm0, rax
+                 0xF3, 0x0F, 0x5A, 0xC0,                   // cvtss2sd xmm0, xmm0
+                 0xC3},
+                "u64 -> f32 exact grid sequence");
+    // No rodata constant and no relocations: the grid path is pure GPR
+    // arithmetic; the branch fixups are local labels.
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{0});
+    INF_CHECK_EQ(obj->relocs.size(), std::size_t{0});
+}
+
+// (w5-6) Wave 5 audit pin: the u64 -> f64 split's stack stores with an
+// r8 SOURCE — the source is the ModRM reg field (REX.R extends it;
+// REX.B must stay clear or the [rsp] SIB base becomes r12). The movs
+// encode 4C 89 /4C 89 (REX.W+R), never 49 89 (REX.W+B).
+INF_TEST(encode_inttofp_u64_split_r8_rex_pin) {
+    FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("r8")});
+    cvt.srcWidthBits = 64;
+    cvt.srcUnsigned = true;
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x81, 0xEC, 0x10, 0x00, 0x00, 0x00,  // sub rsp, 16
+                 0x4C, 0x89, 0x04, 0x24,                    // mov [rsp], r8
+                 0x4C, 0x89, 0x44, 0x24, 0x08,              // mov [rsp+8], r8
+                 0x48, 0xC1, 0x2C, 0x24, 0x20,              // shr qword [rsp], 32
+                 0xC7, 0x44, 0x24, 0x0C, 0x00, 0x00, 0x00, 0x00,  // mov dword [rsp+12], 0
+                 0xF2, 0x48, 0x0F, 0x2A, 0x04, 0x24,        // cvtsi2sd xmm0, [rsp]
+                 0xF2, 0x0F, 0x59, 0x05, 0x00, 0x00, 0x00, 0x00,  // mulsd xmm0, [rip+2^32]
+                 0xF2, 0x0F, 0x11, 0x04, 0x24,              // movsd [rsp], xmm0
+                 0xF2, 0x48, 0x0F, 0x2A, 0x44, 0x24, 0x08,  // cvtsi2sd xmm0, [rsp+8]
+                 0xF2, 0x0F, 0x58, 0x04, 0x24,              // addsd xmm0, [rsp]
+                 0x48, 0x81, 0xC4, 0x10, 0x00, 0x00, 0x00,  // add rsp, 16
+                 0xC3},
+                "u64 -> f64 split with an r8 source (REX.R pin)");
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{8});
+    expectBytes(obj->rodata, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x41},
+                "2^32 double bits");
+    INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
+    if (obj->relocs.size() == 1u) {
+        INF_CHECK(obj->relocs[0].kind == ObjRelocKind::PCRel32);
+        INF_CHECK_EQ(obj->relocs[0].offset, std::uint64_t{39});
+    }
+}
+
+// (w5-7) Wave-4 residual coverage: the full FpToInt clamp sequence —
+// comisd src,src; jp Lzero; comisd src, 2^63 (rodata PCRel32); jae
+// Lclamp; cvttsd2si rax; jmp Ldone; Lclamp: movabs INT64_MAX; jmp
+// Ldone; Lzero: xor rax, rax; Ldone. All branches rel8 after
+// relaxation; the 2^63 constant is 0x43E0000000000000.
+INF_TEST(encode_fp_to_int_clamp_sequence) {
+    FInstr cvt = instr(lir::LOp::FpToInt, {phys("rax"), phys("xmm0")});
+    EncModule mod({cvt});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x66, 0x0F, 0x2F, 0xC0,                     // comisd xmm0, xmm0
+                 0x7A, 0x1D,                                 // jp Lzero (+0x1D)
+                 0x66, 0x0F, 0x2F, 0x05, 0x00, 0x00, 0x00, 0x00,  // comisd xmm0, [rip+2^63]
+                 0x73, 0x07,                                 // jae Lclamp (+0x07)
+                 0xF2, 0x48, 0x0F, 0x2C, 0xC0,               // cvttsd2si rax, xmm0
+                 0xEB, 0x0F,                                 // jmp Ldone (+0x0F)
+                 0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,  // Lclamp: movabs rax, INT64_MAX
+                 0xEB, 0x03,                                 // jmp Ldone (+0x03)
+                 0x48, 0x31, 0xC0,                           // Lzero: xor rax, rax
+                 0xC3},
+                "f64 -> i64 clamp sequence");
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{8});
+    expectBytes(obj->rodata, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x43},
+                "2^63 double bits");
+    INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
+    if (obj->relocs.size() == 1u) {
+        INF_CHECK(obj->relocs[0].kind == ObjRelocKind::PCRel32);
+        INF_CHECK_EQ(obj->relocs[0].offset, std::uint64_t{10});
+    }
+}
+
+// (w5-8) Wave-4 residual coverage: the i8 signed division staging —
+// mov al, bl; cmp dil, -1 (REX forced for the byte view); jne Ldiv;
+// neg al; jmp Ldone; Ldiv: cbw (66 98 — the bare 0x98 is CWDE in
+// 64-bit mode); idiv dil (F6 /7 with the forced REX); Ldone: mov cl, al.
+INF_TEST(encode_div_i8_staging) {
+    FInstr div = instr(lir::LOp::DivS, {phys("rcx"), phys("rbx"), phys("rdi")});
+    div.srcWidthBits = 8;
+    EncModule mod({div});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x88, 0xD8,                                 // mov al, bl
+                 0x40, 0x80, 0xFF, 0xFF,                     // cmp dil, -1
+                 0x75, 0x04,                                 // jne Ldiv (+0x04)
+                 0xF6, 0xD8,                                 // neg al
+                 0xEB, 0x05,                                 // jmp Ldone (+0x05)
+                 0x66, 0x98,                                 // Ldiv: cbw
+                 0x40, 0xF6, 0xFF,                           // idiv dil
+                 0x88, 0xC1,                                 // Ldone: mov cl, al
+                 0xC3},
+                "i8 signed division staging");
+}
+
+// (w5-9) Wave-4 residual coverage: the i8 immediate shift — the value
+// move is the ROOT 64-bit mov (mov rax, rbx); shl al, 3 (C0 /4 ib with
+// the count pre-masked to 7) reads the low byte.
+INF_TEST(encode_shl_i8_imm) {
+    FInstr sh = instr(lir::LOp::Shl, {phys("rax"), phys("rbx"), intImm(3)});
+    sh.srcWidthBits = 8;
+    EncModule mod({sh});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x89, 0xD8,                         // mov rax, rbx
+                 0xC0, 0xE0, 0x03,                          // shl al, 3
+                 0xC3},
+                "i8 immediate shift");
+}
+
+// (w5-10) Wave-4 residual coverage: the i8 DYNAMIC shift — the explicit
+// and cl, 7 mask (the interpreter's mod-width rule; hardware masks
+// mod 32): mov rax, rbx (the root move); mov ecx, edi; and cl, 7;
+// shl al, cl.
+INF_TEST(encode_shl_i8_dynamic_mask) {
+    FInstr sh = instr(lir::LOp::Shl, {phys("rax"), phys("rbx"), phys("rdi")});
+    sh.srcWidthBits = 8;
+    EncModule mod({sh});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x89, 0xD8,                         // mov rax, rbx
+                 0x89, 0xF9,                                 // mov ecx, edi
+                 0x80, 0xE1, 0x07,                           // and cl, 7
+                 0xD2, 0xE0,                                 // shl al, cl
+                 0xC3},
+                "i8 dynamic shift with the count mask");
+}
+
+// (w5-11) Wave-4 residual coverage: the i8 compare — the 38 /r byte
+// form (cmp bl, cl: reg = rhs, rm = lhs, the interpreter direction) +
+// sete al + movzx rax, al (the REX.W form zeroes the whole root).
+INF_TEST(encode_cmp_i8_setcc) {
+    FInstr cmp = instr(lir::LOp::Cmp, {phys("rax"), phys("rbx"), phys("rcx")},
+                       mir::CmpKind::Eq);
+    cmp.srcWidthBits = 8;
+    EncModule mod({cmp});
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x38, 0xCB,                                 // cmp bl, cl
+                 0x0F, 0x94, 0xC0,                           // sete al
+                 0x48, 0x0F, 0xB6, 0xC0,                     // movzx rax, al
+                 0xC3},
+                "i8 compare with setcc");
+}
+
 // (w3-7) The ALU immediate form rejects values outside the imm32 field
 // instead of silently truncating (the AdrAdd disp32 check's twin).
 INF_TEST(encode_alu_imm32_range_fail_closed) {

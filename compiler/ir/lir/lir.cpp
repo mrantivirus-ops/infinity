@@ -966,6 +966,9 @@ private:
             li.result = result;
             li.resultClass = toClass;
             li.srcUnsigned = !types_.isSigned(fromRepr);
+            // Wave 5: the f32 target must single-round (the interpreter's
+            // direct int -> f32 conversion); see the lir.hpp field record.
+            li.dstF32 = widthFor(toRepr) == 32u;
             return;
         }
         // integer -> integer

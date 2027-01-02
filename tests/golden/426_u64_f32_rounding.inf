@@ -1,0 +1,21 @@
+// v0.4 wave 5 regression: u64 -> f32 must round ONCE (the exact 2^40
+// grid sequence for the top-bit-set binade). Four pinned cases: the
+// constructed counterexample (direct 2^63 + 2^40, the f64 route gives
+// 2^63 + 2^41), an exact odd tie (rounds up), an exact even tie (stays),
+// and the 2^64 rollover at the binade end.
+i32 main() {
+    u64 a = 9223373686122216448;   // 2^63 + 2^40 + 2^39 - 1024
+    u64 b = 9223373686122217472;   // 2^63 + 2^40 + 2^39 (odd tie)
+    u64 c = 9223372586610589696;   // 2^63 + 2^39 (even tie)
+    u64 d = 18446744073709551615;  // 2^64 - 1
+    f32 fa = a as f32;   // 2^63 + 2^40
+    f32 fb = b as f32;   // rounds up: 2^63 + 2^41
+    f32 fc = c as f32;   // stays: 2^63
+    f32 fd = d as f32;   // rolls over: 2^64
+    i32 ok = 1;
+    if ((fa as f64) != 9223373136366403584.0) { ok = 0; }
+    if ((fb as f64) != 9223374235878031360.0) { ok = 0; }
+    if ((fc as f64) != 9223372036854775808.0) { ok = 0; }
+    if ((fd as f64) != 18446744073709551616.0) { ok = 0; }
+    return ok;
+}
