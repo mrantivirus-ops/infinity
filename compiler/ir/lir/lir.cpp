@@ -479,7 +479,7 @@ private:
             case mir::MOpcode::ShlWrap: emitBinary(instr, LOp::Shl); break;
             case mir::MOpcode::ShrWrap: emitShr(instr); break;
             case mir::MOpcode::NegWrap: emitNeg(instr); break;
-            case mir::MOpcode::Not: emitUnary(instr, LOp::Not); break;
+            case mir::MOpcode::Not: emitLogicalNot(instr); break;
             case mir::MOpcode::BitNot: emitUnary(instr, LOp::Not); break;
             case mir::MOpcode::Cmp: emitCmp(instr); break;
             case mir::MOpcode::Cast: emitCast(instr, castFromType(instr)); break;
@@ -826,6 +826,42 @@ private:
         finishSimple(op, operand, result, classFor(instr.type), instr.span);
     }
 
+    // Wave 4: the interpreter's '!' is LOGICAL (x == 0 -> the 0/1 bool),
+    // not bitwise: the previous LOp::Not lowering left ~1 = 0xFE in the
+    // byte view, so any truth test read !true as true (a bare `!bool` —
+    // the short-circuit goldens never materialized the standalone form).
+    // Lower '!' as the comparison against a same-typed zero (Cmp x, 0,
+    // Eq) — exact for every integer width and the bool 0/1 convention.
+    // BitNot stays the bitwise ~ (the interpreter's '~').
+    void emitLogicalNot(const mir::MInstr& instr) {
+        if (instr.operands.empty()) {
+            fail(instr.span, "logical not needs an operand");
+            return;
+        }
+        const ir::TypeId operandType = typeOfValue(instr.operands[0]);
+        const RegClass operandClass =
+            ir::valid(operandType) ? classFor(operandType) : RegClass::GPR64;
+        const std::uint32_t operandWidth =
+            ir::valid(operandType) ? widthFor(operandType) : 64u;
+        const ir::VRegId operand = vregOf(instr.operands[0], instr.span);
+        const ir::VRegId zero = newVReg(operandClass, operandWidth, instr.span);
+        LInstr& imm = emit(LOp::MovImm, instr.span);
+        imm.operands.push_back(LOperand{std::int64_t{0}});
+        imm.result = zero;
+        imm.resultClass = operandClass;
+        const ir::VRegId result = defineValue(instr.result, instr.type, instr.span);
+        LInstr& cmp = emit(LOp::Cmp, instr.span);
+        cmp.operands.push_back(LOperand{operand});
+        cmp.operands.push_back(LOperand{zero});
+        cmp.result = result;
+        cmp.resultClass = classFor(instr.type);
+        cmp.cmpKind = mir::CmpKind::Eq;
+        // Eq is sign-agnostic; carry the operand signedness anyway (the
+        // additive record mirrors emitCmp).
+        cmp.cmpSigned = ir::valid(operandType) &&
+                        types_.isSigned(effectiveType(operandType));
+    }
+
     void emitCmp(const mir::MInstr& instr) {
         if (instr.operands.size() < 2) {
             fail(instr.span, "comparison needs two operands");
@@ -922,8 +958,9 @@ private:
         if (toFloat) {
             // v0.4 wave 3: carry the source signedness so the encoder can
             // reproduce the interpreter's unsigned conversion exactly
-            // (u32 via cvtsi2sd e32 + addsd 2^32; u64 fails closed with a
-            // diagnostic — recorded ledger gap).
+            // (u32 via cvtsi2sd e32 + addsd 2^32; wave 4: exact u64 via the
+            // hi/lo split sequence — the wave-3 fail-closed gap is closed;
+            // 8/16-bit sources widen to e32 in a borrowed scratch).
             LInstr& li = emit(LOp::IntToFp, instr.span);
             li.operands.push_back(LOperand{source});
             li.result = result;

@@ -8,16 +8,19 @@
 // store after def) and allocation restarts. Resource bounds are documented
 // per IC23-PX §32.5 and fail closed through the diagnostic engine.
 //
-// Complexity (IC23-PX §27.1, wave 3 corrected): interference build walks
-// each instruction over the live set (std::set-based live sets, so each
-// membership/insert is logarithmic; O(P * L log L) with P instructions and
-// L values live at a point). Each IRC round is O(V + E + M) in the graph
-// phases EXCEPT the spill worklist, which calls countUsesDefs — an O(P)
-// scan of the whole instruction stream per remaining node — making a stall
-// round O(V * P); applyAssignments is O(V^2) worst case over the vreg
-// table. These scans are the recorded O(V*E)-class hot paths deferred per
-// Directive 001 (measured optimization pending benchmarks); spill rounds
-// stay bounded by kMaxSpillRounds with the diagnostic path closed.
+// Complexity (IC23-PX §27.1, wave 3 corrected; wave 4 measured and
+// restructured — the measured hot paths are now indexed, see docs/
+// decisions.md "Wave 4"): interference build walks each instruction over
+// the live set (std::set-based live sets, so each membership/insert is
+// logarithmic; O(P * L log L) with P instructions and L values live at a
+// point). The wave-3 O(V*P) spill-metric scan (countUsesDefs rescanning
+// the whole stream per stall candidate) was 64.5% of a measured stress
+// compile; use/def counts are now computed once per round by one O(P)
+// walk and the metric lookup is O(1). The vreg table is indexed by raw
+// id (vregIndex_), so vregClass/applyAssignments/freshVReg lookups are
+// O(1) instead of O(V)/O(V^2). The adjacency lists and every tie-break
+// and selection order are unchanged (owner-selected algorithm, IRC, with
+// the recorded specifics intact).
 #include "compiler/passes/register_allocation/irc.hpp"
 
 #include <algorithm>
@@ -187,8 +190,8 @@ public:
     bool run() {
         std::vector<ir::RegisterId> gprs = allocatable(Family::GPR);
         std::vector<ir::RegisterId> fprs = allocatable(Family::FPR);
-        colors_[Family::GPR] = gprs;
-        colors_[Family::FPR] = fprs;
+        colors_[familyIdx(Family::GPR)] = std::move(gprs);
+        colors_[familyIdx(Family::FPR)] = std::move(fprs);
         // §33.15 constraint inputs the v0.4 allocator does not consume
         // (recorded deferred item): reject them explicitly at the trust
         // boundary instead of silently ignoring them (IC23-PX fail-closed;
@@ -259,16 +262,42 @@ private:
     std::uint32_t& nextFrame_;
 
     std::vector<Node> nodes_;
-    std::map<std::uint32_t, std::uint32_t> nodeByVReg_;
-    std::map<std::pair<Family, std::uint32_t>, std::uint32_t> nodeByPhys_;
-    std::map<Family, std::vector<ir::RegisterId>> colors_;
+    // Wave 4 measured optimization (Directive 001): lookup-only hash
+    // indexes (never iterated; determinism is unaffected). The wave-3
+    // std::map forms cost a cache-miss-heavy tree walk per edge during
+    // interference build (60.4% of the measured 200-local stress compile,
+    // see docs/decisions.md "Wave 4").
+    std::unordered_map<std::uint32_t, std::uint32_t> nodeByVReg_;
+    std::unordered_map<std::uint64_t, std::uint32_t> nodeByPhys_;
+    std::array<std::vector<ir::RegisterId>, 2> colors_;
     std::vector<MoveOp> moves_;
     std::unordered_map<std::uint32_t, ir::FrameIndex> spillSlot_;
+    // Wave 4 measured optimization (Directive 001): raw-vreg-id index over
+    // working_.vregs, rebuilt at each round start (buildNodes) and extended
+    // by freshVReg. Kills the O(V)/O(V^2) scans of vregClass, applyAssignments
+    // and the spill-rewrite info lookups without changing any decision.
+    std::unordered_map<std::uint32_t, std::size_t> vregIndex_;
+
+    static constexpr std::size_t familyIdx(Family family) {
+        return family == Family::GPR ? 0u : 1u;
+    }
+
+    static constexpr std::uint64_t physKey(Family family,
+                                           std::uint32_t rawReg) {
+        return (static_cast<std::uint64_t>(familyIdx(family)) << 32) |
+               static_cast<std::uint64_t>(rawReg);
+    }
 
     bool buildNodes() {
         nodes_.clear();
         nodeByVReg_.clear();
         nodeByPhys_.clear();
+        nodeByPhys_.reserve(64u);
+        vregIndex_.clear();
+        vregIndex_.reserve(working_.vregs.size() * 2u + 1u);
+        for (std::size_t i = 0; i < working_.vregs.size(); ++i) {
+            vregIndex_[raw(working_.vregs[i].id)] = i;
+        }
         for (const VRegInfo& vreg : working_.vregs) {
             Node node;
             node.id = static_cast<std::uint32_t>(nodes_.size());
@@ -294,7 +323,7 @@ private:
                 const ir::RegisterId pinRoot = valid(pin->root)
                                                    ? pin->root
                                                    : vreg.fixedPhysReg;
-                const auto& regs = colors_.at(node.family);
+                const auto& regs = colors_[familyIdx(node.family)];
                 if (std::find(regs.begin(), regs.end(), pinRoot) == regs.end()) {
                     diags_.report(diag::Severity::Error,
                                   diag::DiagCode::IrLoweringError, vreg.span,
@@ -308,16 +337,17 @@ private:
             nodes_.push_back(node);
             nodeByVReg_[raw(vreg.id)] = node.id;
         }
-        for (const auto& [family, regs] : colors_) {
-            for (const ir::RegisterId reg : regs) {
+        for (std::size_t i = 0; i < colors_.size(); ++i) {
+            for (const ir::RegisterId reg : colors_[i]) {
                 Node node;
                 node.id = static_cast<std::uint32_t>(nodes_.size());
                 node.isPhys = true;
-                node.family = family;
+                node.family = static_cast<Family>(i);
                 node.precolored = true;
                 node.color = reg;
                 nodes_.push_back(node);
-                nodeByPhys_[{family, raw(reg)}] = node.id;
+                nodeByPhys_[physKey(static_cast<Family>(i), raw(reg))] =
+                    node.id;
             }
         }
         // tiedTo pairs share one location (§33.6): represent as interference
@@ -413,6 +443,17 @@ private:
                 }
             }
         }
+        // Restore the sorted duplicate-free adjacency invariant (see
+        // addNeighbor): one sort+unique pass per node replaces the wave-3
+        // per-insert membership dedup. Duplicate edges arise legitimately —
+        // a vreg redefined at several points re-attempts the pairs against
+        // the same live neighbors.
+        for (Node& node : nodes_) {
+            std::sort(node.neighbors.begin(), node.neighbors.end());
+            node.neighbors.erase(
+                std::unique(node.neighbors.begin(), node.neighbors.end()),
+                node.neighbors.end());
+        }
         return true;
     }
 
@@ -449,7 +490,7 @@ private:
             return;
         }
         const Family family = familyOf(vregClass(v));
-        const auto pit = nodeByPhys_.find({family, raw(phys)});
+        const auto pit = nodeByPhys_.find(physKey(family, raw(phys)));
         if (pit == nodeByPhys_.end()) {
             return;  // register of the other family: no conflict
         }
@@ -464,18 +505,22 @@ private:
         addNeighbor(b, a);
     }
 
+    // Wave 4 measured optimization (Directive 001): during the interference
+    // walk the neighbor lists are APPEND-ONLY (O(1) amortized, no membership
+    // check); buildInterference finishes with one sort+unique pass per node,
+    // restoring the sorted duplicate-free invariant every later consumer
+    // (interferes binary search, colorAll adjacency copy, conservative/
+    // george degree reads) relies on. The wave-3 sorted-insert form paid a
+    // ~degree/2 memmove per edge — measured 19.5 GB of memmove traffic on
+    // the 200-local stress compile (18.6 s of the 21.4 s interference walk).
     void addNeighbor(std::uint32_t node, std::uint32_t neighbor) {
-        std::vector<std::uint32_t>& list = nodes_[node].neighbors;
-        if (std::find(list.begin(), list.end(), neighbor) == list.end()) {
-            list.push_back(neighbor);
-        }
+        nodes_[node].neighbors.push_back(neighbor);
     }
 
     RegClass vregClass(ir::VRegId v) {
-        for (const VRegInfo& info : working_.vregs) {
-            if (info.id == v) {
-                return info.regClass;
-            }
+        const auto it = vregIndex_.find(raw(v));
+        if (it != vregIndex_.end()) {
+            return working_.vregs[it->second].regClass;
         }
         // Unregistered vreg: fail closed through the diagnostic engine
         // (the pre-RA verifier rejects this first; --no-verify must not
@@ -484,29 +529,6 @@ private:
                       source::SourceSpan{},
                       "register allocation references an unregistered vreg");
         return RegClass::GPR64;
-    }
-
-    // Spill-priority inputs: use/def counts of one vreg over the working
-    // instruction stream (the recorded metric; deterministic scans).
-    void countUsesDefs(std::uint32_t nodeId, std::int64_t& uses,
-                       std::int64_t& defs) const {
-        const ir::VRegId vreg = nodes_[nodeId].vreg;
-        for (const ir::lir::LBlock& block : working_.blocks) {
-            for (const LInstr& instr : block.instrs) {
-                UseDef ud;
-                collectUseDef(instr, ud);
-                for (const ir::VRegId u : ud.uses) {
-                    if (u == vreg) {
-                        uses += 1;
-                    }
-                }
-                for (const ir::VRegId d : ud.defs) {
-                    if (d == vreg) {
-                        defs += 1;
-                    }
-                }
-            }
-        }
     }
 
     // Collects the coalescing moves. Returns false when the tied-pair
@@ -562,14 +584,13 @@ private:
     }
 
     std::uint32_t kOf(std::uint32_t id) const {
-        const auto it = colors_.find(nodes_[id].family);
-        return it == colors_.end() ? 0u
-                                   : static_cast<std::uint32_t>(it->second.size());
+        return static_cast<std::uint32_t>(
+            colors_[familyIdx(nodes_[id].family)].size());
     }
 
     bool interferes(std::uint32_t a, std::uint32_t b) const {
         const std::vector<std::uint32_t>& list = nodes_[a].neighbors;
-        return std::find(list.begin(), list.end(), b) != list.end();
+        return std::binary_search(list.begin(), list.end(), b);
     }
 
     // Conservative coalescing criteria (recorded in the ledger comments):
@@ -613,6 +634,28 @@ private:
     // complete coloring exists).
     std::vector<ir::VRegId> colorAll() {
         const std::size_t count = nodes_.size();
+        // Wave 4 measured optimization (Directive 001): the spill metric's
+        // use/def inputs are computed ONCE per round by a single O(P) walk
+        // over the working stream (the stream is frozen for this round —
+        // rewriteSpills only runs after colorAll returns spilled). The
+        // wave-3 form rescanned the whole stream per stall candidate
+        // (O(V*P) — 64.5% of the measured stress compile). The recorded
+        // metric formula and the first-wins tie-break are unchanged.
+        std::unordered_map<std::uint32_t, std::pair<std::int64_t, std::int64_t>>
+            useDefCounts;
+        useDefCounts.reserve(working_.vregs.size() * 2u + 1u);
+        for (const ir::lir::LBlock& block : working_.blocks) {
+            for (const LInstr& instr : block.instrs) {
+                UseDef ud;
+                collectUseDef(instr, ud);
+                for (const ir::VRegId u : ud.uses) {
+                    ++useDefCounts[raw(u)].first;
+                }
+                for (const ir::VRegId d : ud.defs) {
+                    ++useDefCounts[raw(d)].second;
+                }
+            }
+        }
         std::vector<std::vector<std::uint32_t>> adj(count);
         std::vector<bool> onStack(count, false);
         std::vector<bool> removed(count, false);
@@ -631,23 +674,40 @@ private:
         }
         std::vector<MoveOp> moves = moves_;
         std::vector<std::uint32_t> stack;
-        auto deg = [&](std::uint32_t id) {
-            std::uint32_t live = 0u;
-            for (const std::uint32_t t : adj[id]) {
-                if (t != id && !removed[t]) {
-                    live += 1u;
-                }
+        // Wave 4 measured optimization (Directive 001): currentDegree[i]
+        // incrementally maintains exactly the value the wave-3 dynamic
+        // deg(i) recomputed by scanning adj[i] (count of non-removed
+        // neighbors): pushed (removed) nodes decrement their neighbors,
+        // merge redirects adjust the affected endpoints. Every consultation
+        // point sees the same number as the rescan form, so the simplify/
+        // freeze decisions are unchanged; the O(V*E) rescan per sweep was
+        // the second measured hot path of the stress compile.
+        std::vector<std::uint32_t> currentDegree(count, 0u);
+        for (std::size_t i = 0; i < count; ++i) {
+            currentDegree[i] = static_cast<std::uint32_t>(adj[i].size());
+        }
+        auto deg = [&](std::uint32_t id) { return currentDegree[id]; };
+        // moveRelatedFlag caches the per-node move-related predicate; it is
+        // recomputed after each successful merge (the only event that
+        // rewrites move endpoints or coalesces endpoints). The wave-3 form
+        // rescanned the whole moves list per node per sweep (O(V*M) per
+        // iteration). Same predicate, same truth value at consultation time.
+        std::vector<std::uint8_t> moveRelatedFlag(count, 0u);
+        auto rebuildMoveRelated = [&]() {
+            for (std::uint8_t& flag : moveRelatedFlag) {
+                flag = 0u;
             }
-            return live;
-        };
-        auto moveRelated = [&](std::uint32_t id) {
             for (const MoveOp& move : moves) {
-                if ((move.dst == id || move.src == id) && !coalesced[move.dst] &&
-                    !coalesced[move.src]) {
-                    return true;
+                if (coalesced[move.dst] || coalesced[move.src]) {
+                    continue;
                 }
+                moveRelatedFlag[move.dst] = 1u;
+                moveRelatedFlag[move.src] = 1u;
             }
-            return false;
+        };
+        rebuildMoveRelated();
+        auto moveRelated = [&](std::uint32_t id) {
+            return moveRelatedFlag[id];
         };
 
         bool changed = true;
@@ -744,11 +804,31 @@ private:
                     const auto stale = std::find(list.begin(), list.end(), src);
                     if (stale != list.end()) {
                         list.erase(stale);
+                        // Degree bookkeeping (review-wave fix): only the
+                        // removal of a node that was still counted — src
+                        // not yet pushed — removes a live neighbor from t.
+                        // If src was already on the select stack, the push
+                        // itself already decremented t, and wave-3's rescan
+                        // form never counted it.
+                        if (!removed[src] && currentDegree[t] > 0u) {
+                            currentDegree[t] -= 1u;
+                        }
                     }
                     if (std::find(adj[dst].begin(), adj[dst].end(), t) ==
                         adj[dst].end()) {
                         adj[dst].push_back(t);
                         adj[t].push_back(dst);
+                        // Review-wave fix: increment the endpoint counters
+                        // only for endpoints the rescan form would count —
+                        // a pushed (removed) endpoint is never a live
+                        // neighbor, so its degree is dead and must not be
+                        // inflated (wave-3 deg() excluded removed nodes).
+                        if (!removed[t]) {
+                            currentDegree[dst] += 1u;
+                        }
+                        if (!removed[dst]) {
+                            currentDegree[t] += 1u;
+                        }
                     }
                 }
                 adj[src].clear();
@@ -760,6 +840,7 @@ private:
                         other.src = dst;
                     }
                 }
+                rebuildMoveRelated();
                 report_.coalescedMoves += 1u;
                 changed = true;
             }
@@ -787,6 +868,13 @@ private:
                     onStack[id] = true;
                     removed[id] = true;
                     stack.push_back(id);
+                    // The pushed node leaves the live graph: every remaining
+                    // neighbor loses one live neighbor (deg bookkeeping).
+                    for (const std::uint32_t t : adj[id]) {
+                        if (t != id && currentDegree[t] > 0u) {
+                            currentDegree[t] -= 1u;
+                        }
+                    }
                     changed = true;
                 }
             }
@@ -810,9 +898,12 @@ private:
                         onStack[id] || nodes_[id].isPhys) {
                         continue;
                     }
-                    std::int64_t uses = 0;
-                    std::int64_t defs = 0;
-                    countUsesDefs(id, uses, defs);
+                    const auto counts = useDefCounts.find(
+                        raw(nodes_[id].vreg));
+                    const std::int64_t uses =
+                        counts == useDefCounts.end() ? 0 : counts->second.first;
+                    const std::int64_t defs =
+                        counts == useDefCounts.end() ? 0 : counts->second.second;
                     const std::int64_t degree =
                         static_cast<std::int64_t>(adj[id].size()) + 1;
                     const std::int64_t priority = (uses + 2 * defs) / degree;
@@ -825,6 +916,11 @@ private:
                     onStack[best] = true;
                     removed[best] = true;
                     stack.push_back(best);
+                    for (const std::uint32_t t : adj[best]) {
+                        if (t != best && currentDegree[t] > 0u) {
+                            currentDegree[t] -= 1u;
+                        }
+                    }
                     changed = true;
                 }
             }
@@ -843,7 +939,7 @@ private:
             }
             const Family family = nodes_[id].family;
             ir::RegisterId pick = ir::RegisterId::Invalid;
-            for (const ir::RegisterId reg : colors_[family]) {
+            for (const ir::RegisterId reg : colors_[familyIdx(family)]) {
                 if (used.find(raw(reg)) == used.end()) {
                     pick = reg;
                     break;
@@ -881,13 +977,14 @@ private:
     // lowest spills first. All select-stage spills rewrite together here.
     void rewriteSpills(const std::vector<ir::VRegId>& spilled) {
         for (const ir::VRegId v : spilled) {
-            VRegInfo info;
-            for (const VRegInfo& candidate : working_.vregs) {
-                if (candidate.id == v) {
-                    info = candidate;
-                    break;
-                }
-            }
+            const auto vit = vregIndex_.find(raw(v));
+            // The spilled node was built from a registered vreg this round;
+            // a miss is a defect (verifyPostRA rejects a missing color
+            // downstream; nothing is silently defaulted here).
+            const VRegInfo& info =
+                vit != vregIndex_.end()
+                    ? working_.vregs[vit->second]
+                    : VRegInfo{};
             ir::lir::FrameObject slot;
             slot.index = ir::FrameIndex(nextFrame_++);
             slot.size = widthBytes(info.regClass);
@@ -957,16 +1054,16 @@ private:
 
     ir::VRegId freshVReg(ir::VRegId original) {
         VRegInfo fresh;
-        for (const VRegInfo& candidate : working_.vregs) {
-            if (candidate.id == original) {
-                fresh.regClass = candidate.regClass;
-                fresh.widthBits = candidate.widthBits;
-                fresh.span = candidate.span;
-                break;
-            }
+        const auto it = vregIndex_.find(raw(original));
+        if (it != vregIndex_.end()) {
+            const VRegInfo& candidate = working_.vregs[it->second];
+            fresh.regClass = candidate.regClass;
+            fresh.widthBits = candidate.widthBits;
+            fresh.span = candidate.span;
         }
         fresh.id = ir::VRegId(nextVReg_++);
         working_.vregs.push_back(fresh);
+        vregIndex_[raw(fresh.id)] = working_.vregs.size() - 1u;
         return fresh.id;
     }
 
@@ -975,12 +1072,11 @@ private:
             if (node.isPhys || !valid(node.color)) {
                 continue;
             }
-            for (VRegInfo& info : working_.vregs) {
-                if (info.id == node.vreg) {
-                    info.assignedPhys = node.color;
-                    break;
-                }
+            const auto it = vregIndex_.find(raw(node.vreg));
+            if (it == vregIndex_.end()) {
+                continue;
             }
+            working_.vregs[it->second].assignedPhys = node.color;
         }
         // A vreg with no node color is a defect: verifyPostRA will reject it
         // (fail closed downstream); nothing is silently defaulted here.

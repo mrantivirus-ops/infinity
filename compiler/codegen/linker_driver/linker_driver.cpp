@@ -213,7 +213,8 @@ struct ExitStatus {
 
 // One failure report: the message carries the tool and the decoded status;
 // notes carry the exact command and the captured (bounded) linker output.
-// E4002 is borrowed for the recorded reason (see linker_driver.hpp).
+// Wave 4: the dedicated environment class E4004 (ToolchainEnvironmentFailure)
+// replaces the recorded E4002 borrow (docs/decisions.md "Wave 4").
 void reportLinkFailure(diag::DiagnosticEngine& diags, const std::string& tool,
                        const std::string& message, const std::string& command,
                        const Capture& capture) {
@@ -232,7 +233,7 @@ void reportLinkFailure(diag::DiagnosticEngine& diags, const std::string& tool,
         outputNote += "\n[pipe read error before EOF; capture incomplete]";
     }
     notes.push_back({source::SourceSpan{}, outputNote});
-    diags.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+    diags.report(diag::Severity::Error, diag::DiagCode::ToolchainEnvironmentFailure,
                  source::SourceSpan{},
                  "linker driver: '" + tool + "' " + message,
                  std::move(notes));
@@ -269,7 +270,7 @@ bool linkExecutable(const LinkRequest& request, diag::DiagnosticEngine& diags,
                                     &request.runtimeObjectPath}) {
         const std::string probe = probeReadable(*path);
         if (!probe.empty()) {
-            diags.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+            diags.report(diag::Severity::Error, diag::DiagCode::ToolchainEnvironmentFailure,
                          source::SourceSpan{},
                          "linker driver: input object '" + *path +
                              "' cannot be opened for reading (" + probe + ")");
@@ -289,7 +290,7 @@ bool linkExecutable(const LinkRequest& request, diag::DiagnosticEngine& diags,
         if (pathIsShellSafe(*path)) {
             if (!path->empty() && path->front() == '-') {
                 diags.report(
-                    diag::Severity::Error, diag::DiagCode::IrLoweringError,
+                    diag::Severity::Error, diag::DiagCode::ToolchainEnvironmentFailure,
                     source::SourceSpan{},
                     "linker driver: path '" + *path +
                         "' begins with '-' and would be parsed as a linker "
@@ -299,7 +300,7 @@ bool linkExecutable(const LinkRequest& request, diag::DiagnosticEngine& diags,
             continue;
         }
         diags.report(
-            diag::Severity::Error, diag::DiagCode::IrLoweringError,
+            diag::Severity::Error, diag::DiagCode::ToolchainEnvironmentFailure,
             source::SourceSpan{},
             "linker driver: path '" + *path +
                 "' cannot be represented in a single-quoted shell "

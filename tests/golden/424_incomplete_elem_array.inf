@@ -1,0 +1,10 @@
+// v0.4 wave 4: an array over an incomplete composite (the recursive-member
+// form) reports the completeness diagnostic (E3013), not a spurious
+// span-model overflow — the same class the non-array spelling reports
+// (golden 303). Review-wave fix: diagnostic class only.
+struct A {
+    struct A inner[2];
+};
+i32 main() {
+    return 0;
+}

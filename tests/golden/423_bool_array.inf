@@ -1,0 +1,17 @@
+// v0.4 wave 4 regression: bool arrays (1-bit type / 1-byte storage) — the
+// conservative span-model bound must round prim bits UP to whole bytes or
+// legal bool arrays are falsely rejected as zero-size aggregates
+// (review-wave fix). Also exercises bool array reads/writes natively.
+i32 main() {
+    bool a[4];
+    a[0] = true;
+    a[1] = false;
+    a[2] = a[0];
+    a[3] = !a[1];
+    i32 ok = 1;
+    if (!a[0]) { ok = 0; }
+    if (a[1]) { ok = 0; }
+    if (!a[2]) { ok = 0; }
+    if (!a[3]) { ok = 0; }
+    return ok;
+}

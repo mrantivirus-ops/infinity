@@ -741,7 +741,12 @@ bool writeElf64Object(const ObjModule& module, const std::string& outputPath,
 
     ScopedFile file(std::fopen(outputPath.c_str(), "wb"));
     if (file.fp == nullptr) {
-        diags.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+        // Wave 4: an unwritable output path is an ENVIRONMENT failure
+        // (E4004, exit class 1), not an internal compiler defect — matching
+        // the linker driver's class for its own input/output failures
+        // (docs/decisions.md "Wave 4").
+        diags.report(diag::Severity::Error,
+                     diag::DiagCode::ToolchainEnvironmentFailure,
                      source::SourceSpan{},
                      "ELF64 object writer: cannot open output file '" +
                          outputPath + "'");
@@ -758,7 +763,8 @@ bool writeElf64Object(const ObjModule& module, const std::string& outputPath,
     file.fp = nullptr;
     if (!ok) {
         std::remove(outputPath.c_str());  // never leave a partial artifact
-        diags.report(diag::Severity::Error, diag::DiagCode::IrLoweringError,
+        diags.report(diag::Severity::Error,
+                     diag::DiagCode::ToolchainEnvironmentFailure,
                      source::SourceSpan{},
                      "ELF64 object writer: cannot write output file '" +
                          outputPath + "' in full");

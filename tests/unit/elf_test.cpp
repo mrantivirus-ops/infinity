@@ -34,9 +34,31 @@ using namespace infinity::ir;
 #include "test_framework.hpp"
 
 #include <cstdint>
+#include <cstdlib>  // mkdtemp, remove, rmdir (POSIX; the file-artifact staging)
 #include <cstdio>
 #include <string>
 #include <vector>
+
+// Wave 4: RAII temporary directory for the file-artifact tests (mkdtemp
+// under /tmp; removed recursively on scope exit) — the wave-3 form staged
+// artifacts in the process CWD (docs/decisions.md "Wave 4" hygiene item).
+struct TempDir {
+    std::string path;
+    explicit TempDir() {
+        char pattern[] = "/tmp/infc-elf-test-XXXXXX";
+        char* made = ::mkdtemp(pattern);
+        path = made != nullptr ? made : "";
+    }
+    ~TempDir() {
+        if (!path.empty()) {
+            ::std::remove((path + "/missing_entry.tmp.o").c_str());
+            ::std::remove((path + "/roundtrip.tmp.o").c_str());
+            ::rmdir(path.c_str());
+        }
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
 
 using namespace infinity;
 using codegen::ObjModule;
@@ -462,22 +484,25 @@ INF_TEST(elf_duplicate_defined_symbol_fails) {
 }
 
 // Failure mode: the entry symbol does not resolve — writeElf64Object
-// returns false and records a diagnostic.
+// returns false and records a diagnostic. Wave 4: the artifact is staged
+// in a private temporary directory (mkdtemp), never the process CWD
+// (docs/decisions.md "Wave 4" — the recorded wave-3 hygiene gap).
 INF_TEST(elf_missing_entry_symbol_fails) {
     ObjFixture fx;
     fx.obj.entrySymbol = "start";  // no such symbol
     diag::DiagnosticEngine engine;
-    const bool ok = codegen::writeElf64Object(fx.obj, "w19_elf_missing_entry.tmp.o",
-                                              engine);
+    const TempDir dir;
+    const std::string path = dir.path + "/missing_entry.tmp.o";
+    const bool ok = codegen::writeElf64Object(fx.obj, path, engine);
     INF_CHECK(!ok);
     INF_CHECK(engine.hasErrors());
-    // Clean up any partial artifact the writer may have left.
-    std::remove("w19_elf_missing_entry.tmp.o");
+    // The directory cleanup removes any partial artifact the writer left.
 }
 
 // writeElf64Object success path: the file it writes is byte-identical to
 // buildElf64Object's in-memory result (§38.6 step 1: standards-compliant
-// objects the platform linker consumes).
+// objects the platform linker consumes). Wave 4: staged in a private
+// temporary directory (see TempDir above).
 INF_TEST(elf_write_roundtrip_matches_build) {
     ObjFixture fx;
     diag::DiagnosticEngine buildEngine;
@@ -485,16 +510,16 @@ INF_TEST(elf_write_roundtrip_matches_build) {
     INF_CHECK(!elf.empty());
     INF_CHECK(!buildEngine.hasErrors());
     diag::DiagnosticEngine writeEngine;
-    const char* path = "w19_elf_roundtrip.tmp.o";
+    const TempDir dir;
+    const std::string path = dir.path + "/roundtrip.tmp.o";
     const bool ok = codegen::writeElf64Object(fx.obj, path, writeEngine);
     INF_CHECK(ok);
     INF_CHECK(!writeEngine.hasErrors());
     if (!ok) {
-        std::remove(path);
         return;
     }
     std::vector<std::uint8_t> fromDisk;
-    std::FILE* fp = std::fopen(path, "rb");
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
     INF_CHECK(fp != nullptr);
     if (fp != nullptr) {
         std::uint8_t buffer[4096];
@@ -504,7 +529,6 @@ INF_TEST(elf_write_roundtrip_matches_build) {
         }
         std::fclose(fp);
     }
-    std::remove(path);
     expectBytes(fromDisk, elf, "written file vs built bytes");
     INF_CHECK(!elf.empty());  // non-vacuous witness
 }

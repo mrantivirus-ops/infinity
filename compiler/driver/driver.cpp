@@ -54,13 +54,18 @@ namespace {
 // Exit-code convention (recorded in docs/decisions.md):
 //   0 success, 1 source diagnostics, 2 usage error, 3 compiler defect,
 //   4 interpreter trap. IR-lowering/verifier codes (4000+) are the compiler
-//   defect class per diagnostics.hpp, so any such error maps to 3.
+//   defect class per diagnostics.hpp, so any such error maps to 3 — with
+//   the wave-4 exception: ToolchainEnvironmentFailure (E4004) is the
+//   environment class (missing linker, unwritable output), NOT a compiler
+//   defect, and maps to exit 1 like the recorded linker-driver path
+//   (docs/decisions.md "Wave 4").
 [[nodiscard]] int exitFor(const diag::DiagnosticEngine& diags) {
     for (const diag::Diagnostic& d : diags.all()) {
         const bool isFailure = d.severity == diag::Severity::Error ||
                                d.severity == diag::Severity::Ice;
         if (isFailure &&
-            static_cast<std::uint32_t>(d.code) >= 4000u) {
+            static_cast<std::uint32_t>(d.code) >= 4000u &&
+            d.code != diag::DiagCode::ToolchainEnvironmentFailure) {
             return 3;
         }
     }

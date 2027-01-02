@@ -661,3 +661,140 @@ division; 418 interpret+dump-tokens) with the native RUNNABLE rows, a
 new tests/unit/cli_test.cpp (9 tests over the CLI surface), 12 encoder
 byte-golden tests, 5 IRC contract tests, 3 finalization tests and the
 strengthened string/BSS assertion.
+
+## v0.4 milestone: owner performance delegation and wave 4 (2027-01-02)
+
+The project owner delegated the wave's remaining decisions to the
+implementation lead verbatim: "you finish it, you get to decide the rest of
+the open shit. Do not make something weak, we want max perf." Every OPEN
+item below was therefore decided by the lead under that delegation and is
+recorded here for owner review (the project-authority OPEN rule: no
+decision is buried in code); the max-performance objective is the recorded
+tie-breaker.
+
+### Wave 4: measured performance restructures (Directive 001 satisfied)
+
+Directive 001's rule (measured optimization pending benchmarks) was
+satisfied with scripts/gen_stress.py + scripts/phase_bench.cpp (committed;
+the documented standalone build commands are in the phase_bench header) and
+gprof/phase-timing evidence on the generated stress programs. Baseline
+wave-3 binary, 200-local/10000-op stress: 33.8 s wall (gprof attributed
+only ~16 s correctly; the phase harness is the recorded instrument). Fixes,
+each with its measured share:
+
+- IRC spill-metric inputs precomputed once per round (one O(P) walk) —
+  collectUseDef was 64.5% self time (2.99e9 calls) from the O(V*P) stall
+  rescan.
+- Interference adjacency appended during the walk with one sort+unique
+  pass per node — the per-insert sorted-insert memmove totaled 19.5 GB
+  (18.6 s of the 21.4 s walk); gprof falsely attributed 60.4% to
+  buildInterference, sub-phase timing found the memmove.
+- vreg/node/color tables hash-indexed (lookup-only, never iterated;
+  determinism unaffected); MIR Kahn scheduling's membership test became a
+  dense per-node index (8.4 s -> the remaining mir cost is O(P) work);
+  finalization's physOf/widthOfVReg/widthBytes indexed (3.9 s).
+- Final state: the 200-local/10000-op stress compiles in 2.32 s (14.5x);
+  the 60-local/2000-op stress 109.5 s -> 0.14 s; the 400-local/20000-op
+  stress (previously >300 s timeout) 9.0 s. All allocator decisions, spill
+  metric values, tie-breaks, and recorded IRC specifics are unchanged
+  (review-wave audit confirmed; one currentDegree bookkeeping divergence in
+  the merge redirect was found by the review agents and fixed to be
+  exactly the wave-3 rescan value). Evidence: all gates green at each
+  step; the differential native suite covers the allocator behavior.
+
+### Wave 4: owner-delegated decisions recorded
+
+1. Branch relaxation replaces the "rel32 only" branch-policy row: every
+   in-range branch shrinks to its 2-byte rel8 form (jmp rel8 / jcc rel8)
+   through a fixpoint over the shrunk layout; out-of-range branches keep
+   rel32; relocation offsets recorded during emission are remapped through
+   the final layout (the review wave found a real stale-offset defect —
+   pinned by the u32->f64 golden's reloc field). Measured on seven
+   branchy goldens: .text 1240 -> 1105 bytes (10.9% smaller). Semantics
+   identical; the max-performance objective makes code density in scope.
+2. INT_MIN/-1 division: the interpreter's §32.7 wrap (quotient =
+   operand-width INT_MIN, remainder 0) is now reproduced exactly by a
+   divisor==-1 guard + neg — at all four widths (the algebraic identity
+   -INT_MIN == INT_MIN makes neg exact for every divisor==-1 case).
+   Recorded native/interpreter deviation CLOSED; golden 419.
+3. f64->i64 clamp: d >= 2^63 clamps to INT64_MAX (comisd 2^63 + jae +
+   movabs), d <= -2^63 unchanged (cvttsd2si's indefinite value already
+   equals INT64_MIN), NaN->0 unchanged. Recorded deviation CLOSED;
+   golden 420.
+4. Exact unsigned u64->f64: the hi/lo split (two exact cvtsi2sd r64, an
+   exact mulsd 2^32, one final addsd rounding — bit-identical to
+   static_cast<double>(u64)) in a 16-byte stack-scratch window (the
+   FSub/FDiv discipline). Recorded gap CLOSED; golden 421.
+5. 8/16-bit native boundary CLOSED: MovImm imm8/imm16; narrow Cmp
+   (38/66 39 + setcc); byte/word division staged through AX (cbw 66 98 —
+   the bare 0x98 is CWDE in 64-bit mode, a review-caught encoding fix —
+   cwd, movzx/xor zero-extension, F6/66 F7 idiv); narrow shifts with the
+   explicit and-cl, mask (the interpreter's mod-width rule; hardware
+   masks mod 32); narrow IntToFp widened to e32 in a push/pop-borrowed
+   scratch; the destination-in-rcx dynamic-count shift (the recorded
+   wave-2 deferred fail-closed) now encodable via the same borrow.
+   Golden 422. The logical-not defect this exposed ('!' lowered as
+   bitwise Not, so !true was truthy in the byte view) is fixed by
+   lowering '!' as Cmp x,0 (Eq) — BitNot stays bitwise.
+6. Runtime shim amendment: one constructor installs a SIGFPE reporter
+   (E6001-class stderr diagnostic + _exit(4), si_code FPE_INTDIV vs
+   FPE_INTOVF text) — division-by-zero becomes differentially comparable
+   (golden 110 moved from recorded deviation to the trap-equivalence
+   class; run_native TRAP_EQUIV). The recorded no-startup-code shim rule
+   is amended to budget this one sigaction (IC23-PX §1.4); README
+   runtime contract amended accordingly (accepted-risk note: the one-line
+   fprintf diagnostic is not async-signal-safe in the strict POSIX sense;
+   unreachable for generated idiv faults).
+7. E4004 ToolchainEnvironmentFailure (exit class 1 — environment, not
+   compiler defect): the linker driver's E4002 borrow ends; the object
+   writer's file-IO failures move from the ICE exit-3 class to E4004/1;
+   in-memory object validation stays E4002/3. exitFor excludes E4004
+   from the 4000+->3 mapping. Pinned by the unwritable-path behavior.
+8. Aggregate span-model check: struct/union bases now checked through a
+   CONSERVATIVE byte-size upper bound from the type table alone (bound
+   >= exact under the reference natural-alignment layout; prim sizes
+   round UP — bool is 1 bit / 1 byte, a review-caught false-rejection
+   defect now pinned by golden 423; array-over-incomplete reports E3013,
+   golden 424). Residual gap CLOSED; the exact-fit near-2^32 rejection is
+   the recorded conservative rule.
+9. Test hygiene closures: the elf unit tests stage in mkdtemp directories;
+   run_native gained --self-test (20 checks over the classification
+   table, generic gate, and drift guards) and the linker
+   command+identity gate on every --build; the deviation-shaped goldens
+   are 419/420/421/422 (all differential); 423/424 pin the review fixes.
+
+### Wave 4: evidence (this exact revision)
+
+| Check | Result |
+|---|---|
+| Strict build (make, -Werror) | clean |
+| Header standalone check (make verify-headers) | 27/27 |
+| Unit tests (./bin/unit_tests) | 1535 checks, 0 failures, 97 tests |
+| ASan+UBSan build + unit + goldens | clean, 0 failures |
+| Golden suite (tests/run_tests.py) | 119 passed, 0 failed |
+| Lexer fuzz (tests/fuzz_lexer.py) | 400 rounds, 0 failures (seed 20261222) |
+| Native end-to-end (make native) | 53 passed, 0 failed, 67 skipped with recorded reasons |
+| run_native --self-test | 20 checks passed |
+| Stress benchmarks | 60x2000: 109.5s->0.14s; 200x10000: 33.8s->2.32s (mir 8.4->1.5, irc 19.1->0.66, finalize 6.3->0.03); 400x20000: >300s->9.0s |
+| Code density | .text 1240->1105 bytes on seven branchy goldens (10.9%) |
+
+### Wave 4: review process and residual records
+
+Ten review agents read every changed component against the governing
+documents; the lead verified each finding and applied every confirmed fix
+(currentDegree gating; bool byte size; the incomplete-element diagnostic
+class; the CBW prefix; the REX.R staging bit; the SHR /5 reg field; the
+logical-not lowering; phase_bench fail-closed; run_native self-test
+assertions; the relaxation forward-mark exactness; stale-comment and
+README/runtime-README amendments). Residual records: the i64->f32
+double-rounding subtlety (IntToFp cannot see the f32 target; a direct
+int->f32 conversion rounds once in the interpreter while the native
+register convention may round through f64 at the store — no golden covers
+it; noted for a future wave); the FSub/FDiv and IntToFp/narrow/shift
+push-pop windows use the 128-byte red zone (standard spill exposure,
+accepted); the run_native identity gate parses the recorded note pair
+(command line ending -no-pie + following identity line) — coupling noted;
+the 8/16-bit and clamp sequences have no additional byte-golden unit
+tests beyond the differential goldens (coverage note). No verification
+obligation is PROVED; Lean 4 and HOL4 work remains outstanding. Not
+release certified.

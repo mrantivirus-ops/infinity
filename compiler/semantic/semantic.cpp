@@ -298,43 +298,110 @@ private:
     // Applies postfix array declarator dims (Design §4.4:
     // `i32 m[4][5]` is array 4 of array 5 of i32). Counts must be in
     // [1, 2^32-1]; the aggregate total (element count product, and the
-    // byte size for scalar-representation bases) must stay inside the u32
-    // span model — rejected here at the type boundary (wave 3: the layout
-    // service SATURATES to 0xFFFFFFFF rather than detecting, so a global
-    // array with a saturated size was silently under-allocated; aggregate
-    // bases whose byte size needs the target layout service remain a
-    // recorded residual gap).
+    // byte size of the base) must stay inside the u32 span model — rejected
+    // here at the type boundary (wave 3: the layout service SATURATES to
+    // 0xFFFFFFFF rather than detecting, so a global array with a saturated
+    // size was silently under-allocated). Wave 4 closes the recorded
+    // residual gap: aggregate (struct/union) bases now use a CONSERVATIVE
+    // byte-size upper bound computed from the type table alone (the exact
+    // layout is the target layout service's, which the semantic layer does
+    // not own — no reconciliation is invented); the bound sums the member
+    // bounds plus one alignment-slack unit (8) per member, so bound >=
+    // exact for every DEFINED composite under the reference natural-
+    // alignment layout (alignment never exceeds 8 there). The check
+    // therefore rejects every saturating aggregate and may, fail-closed,
+    // also reject an exact-fit boundary case with heavy padding near 2^32 —
+    // recorded as the conservative rule (docs/decisions.md "Wave 4").
     ir::TypeId applyDims(ir::TypeId base, const std::vector<std::uint64_t>& dims,
                          source::SourceSpan span) {
         if (dims.empty()) {
             return base;
         }
-        // Byte size of a scalar-representation base (the span-model check
-        // needs it); false for aggregate bases (struct/union/array element
-        // sizes come from the target layout service — recorded residual).
-        const auto scalarReprBytes = [this](ir::TypeId t,
-                                             std::uint64_t& out) {
-            const ir::TypeId repr =
-                types_.isDistinct(t) ? types_.unwrapDistinct(t) : t;
-            const ir::TypeRecord& rec = types_.info(repr);
-            if (rec.kind == ir::TypeKind::Prim) {
-                const std::uint32_t bits = types_.scalarBits(repr);
-                out = bits / 8u;
-                return out != 0u;
-            }
-            if (rec.kind == ir::TypeKind::Pointer ||
-                rec.kind == ir::TypeKind::Function) {
-                out = 8u;  // LP64 pointer-width values
-                return true;
-            }
-            if (rec.kind == ir::TypeKind::Enum) {
-                out = 4u;  // recorded I32 representation
-                return true;
-            }
-            return false;
+        // Conservative byte-size upper bound of the base type, from the
+        // type table alone: prim/enum/pointer are exact (prim rounds UP to
+        // whole bytes — bool is 1 bit / 1 byte); arrays multiply; structs
+        // add each member's bound plus one alignment-slack unit per member;
+        // unions take the max member bound plus one slack unit. kHuge caps
+        // the arithmetic (saturated results stay >= kHuge); termination is
+        // the composite completeness invariant (no by-value cycles).
+        constexpr std::uint64_t kHuge = 0x1000000000000000ULL;
+        const auto boundBytes = [this](ir::TypeId t) {
+            const auto walk = [this](ir::TypeId ty, auto&& self) -> std::uint64_t {
+                if (types_.isDistinct(ty)) {
+                    ty = types_.unwrapDistinct(ty);
+                }
+                const ir::TypeRecord& rec = types_.info(ty);
+                switch (rec.kind) {
+                    case ir::TypeKind::Prim: {
+                        // Review-wave fix: ceil division — bool is 1 BIT but
+                        // occupies 1 BYTE of storage (the layout service's
+                        // sizeOfScalar(Bool) = 1); bits/8 truncated to 0 and
+                        // falsely rejected legal bool arrays.
+                        const std::uint32_t bits = types_.scalarBits(ty);
+                        return (bits + 7u) / 8u;
+                    }
+                    case ir::TypeKind::Pointer:
+                    case ir::TypeKind::Function:
+                        return 8u;
+                    case ir::TypeKind::Enum:
+                        return 4u;
+                    case ir::TypeKind::Distinct:
+                        return kHuge;  // unwrapped above; unreachable
+                    case ir::TypeKind::Array: {
+                        if (!ir::valid(rec.elem) || rec.count == 0u) {
+                            return kHuge;
+                        }
+                        const std::uint64_t elem = self(rec.elem, self);
+                        if (elem == 0u || elem >= kHuge ||
+                            rec.count > kHuge / elem) {
+                            return kHuge;
+                        }
+                        return elem * rec.count;
+                    }
+                    case ir::TypeKind::Struct: {
+                        std::uint64_t total = 0u;
+                        for (const ir::TypeId member : rec.members) {
+                            const std::uint64_t m = self(member, self);
+                            if (m >= kHuge || total > kHuge - m - 8u) {
+                                return kHuge;
+                            }
+                            total += m + 8u;  // member bound + alignment slack
+                        }
+                        return total;
+                    }
+                    case ir::TypeKind::Union: {
+                        std::uint64_t max = 0u;
+                        for (const ir::TypeId member : rec.members) {
+                            max = std::max(max, self(member, self));
+                        }
+                        return max >= kHuge ? kHuge : max + 8u;
+                    }
+                }
+                return kHuge;
+            };
+            return walk(t, walk);
         };
-        std::uint64_t elemBytes = 0u;
-        const bool sizeKnown = scalarReprBytes(base, elemBytes);
+        const std::uint64_t elemBytes = boundBytes(base);
+        // A composite base whose walk yields zero is an INCOMPLETE type
+        // (empty composites are rejected at definition; defined composites
+        // always yield >= 1) — the array-over-incomplete shape reports the
+        // completeness diagnostic (E3013, the same class the non-array
+        // spelling of the program reports) instead of a spurious span-model
+        // overflow (review-wave fix: diagnostic class only; both close).
+        {
+            ir::TypeId walkBase = base;
+            if (types_.isDistinct(walkBase)) {
+                walkBase = types_.unwrapDistinct(walkBase);
+            }
+            const ir::TypeRecord& baseRec = types_.info(walkBase);
+            if (elemBytes == 0u &&
+                (baseRec.kind == ir::TypeKind::Struct ||
+                 baseRec.kind == ir::TypeKind::Union)) {
+                errorAt(diag::DiagCode::SemanticIncompleteType, span,
+                        "array element type is not complete");
+                return ir::TypeId::Invalid;
+            }
+        }
         std::uint64_t elements = 1u;
         bool productOverflow = false;
         for (const std::uint64_t dim : dims) {
@@ -348,8 +415,8 @@ private:
             elements *= dim;
         }
         const bool bytesOverflow =
-            sizeKnown &&
-            (productOverflow || elements > 0xFFFFFFFFULL / elemBytes);
+            !productOverflow &&
+            (elemBytes == 0u || elements > 0xFFFFFFFFULL / elemBytes);
         if (productOverflow || bytesOverflow) {
             errorAt(diag::DiagCode::SemanticBadArraySize, span,
                     "aggregate size overflows the u32 span model");

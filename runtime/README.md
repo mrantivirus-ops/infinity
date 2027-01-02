@@ -11,10 +11,23 @@ references the compiler emits (`Malloc`, `Realloc`, `Free`) resolve at link
 time (Design §21.1, §35.11; docs/decisions.md v0.4 "Runtime boundary" row).
 
 The shim is deliberately minimal. It contains no language runtime of its own:
-no allocation wrapper policy, no initialization or teardown code, and no
-symbols beyond the three builtins. Platform libc symbols that a program
-declares itself (for example `puts`) resolve against the normal platform
-link, not against this shim.
+no allocation wrapper policy and no symbols beyond the three builtins.
+Platform libc symbols that a program declares itself (for example `puts`)
+resolve against the normal platform link, not against this shim.
+
+Wave-4 amendment (docs/decisions.md "Wave 4"): the shim additionally
+installs a SIGFPE reporter at process startup — one constructor performing
+a single `sigaction(2)` call, no other startup work and no other global
+state. A native divide fault (integer division by zero; the encoder's
+divisor==-1 wrap guard removes the INT_MIN/-1 overflow case) is reported
+as the E6001-class runtime trap diagnostic on stderr and the process
+exits with status 4 — the same observable trap class as the interpreter's
+conformance vehicle, which makes division-by-zero programs differentially
+comparable instead of a recorded deviation. Generated code pays nothing:
+the hardware raises the fault and the handler reports it (no per-division
+zero-check is emitted). If the installation fails, the process keeps the
+default SIGFPE disposition (the pre-wave-4 behavior). A program that
+installs its own SIGFPE handler owns the signal from then on.
 
 ## Symbols and Signatures
 
@@ -86,8 +99,14 @@ No global destruction is auto-registered at process exit (Design §38.8
 manual-lifetime direction); any shutdown behavior must be explicit in the
 program. v0.4 has no module initializers: globals are zero-initialized BSS
 symbols, and dynamic global initialization remains the recorded v0.1 HIR
-contract gap (docs/decisions.md). The shim itself contributes no startup
-code.
+contract gap (docs/decisions.md). The shim's only startup contribution is
+the wave-4 SIGFPE reporter constructor (one `sigaction` call; see the
+Purpose amendment). Accepted-risk note: the reporter's one-line diagnostic
+uses `fprintf(3)`/`fflush(3)`, which are not async-signal-safe in the
+strict POSIX sense; a divide fault cannot occur inside libc stdio for
+generated code (no call intervenes between the faulting instruction and
+the handler), so the risk is theoretical and recorded here rather than
+replaced with a raw `write(2)` build.
 
 ## Semantics Against the Interpreter Vehicle
 
@@ -112,6 +131,7 @@ to differ where noted.
 | `Free` of a pointer not from `Malloc` | accepted as a no-op (bump arena never reuses addresses) | undefined behavior per the C standard; glibc detects most heap corruption and aborts; divergence |
 | Double free | runtime trap, diagnostic E6001 | undefined behavior; glibc usually detects it and aborts the process (SIGABRT) instead of reporting a diagnostic; divergence |
 | `Realloc` of a freed or never-allocated pointer | runtime trap, diagnostic E6001 | undefined behavior; divergence |
+| Integer division by zero | runtime trap, diagnostic E6001, exit 4 | wave-4: the SIGFPE reporter emits the E6001-class diagnostic and exits 4 — the same trap class; comparable (no divergence of class) |
 
 The interpreter's tolerance of foreign frees exists only because its bump
 arena never reuses addresses. The native runtime deliberately does not
@@ -124,9 +144,10 @@ contract above documents exactly what the program may rely on.
 The following checks were run for this file set and pass:
 
 - `cc -std=c99 -Wall -Wextra -Werror -c runtime/infinity_runtime.c` compiles
-  with zero diagnostics; `nm` on the object shows exactly the three defined
-  symbols (`Malloc`, `Realloc`, `Free`) with `malloc`, `realloc`, `free`
-  undefined.
+  with zero diagnostics; `nm` on the object shows the three defined global
+  symbols (`Malloc`, `Realloc`, `Free`) plus the wave-4 local SIGFPE-reporter
+  constructor in `.init_array`, with `malloc`, `realloc`, `free`,
+  `sigaction`, and stdio/`_exit` references undefined.
 - A C harness under `/tmp` declaring the three symbols was compiled,
   linked with this object through `cc ... -no-pie`, and executed: the
   symbols resolved, `Malloc(0)` returned distinct non-null pointers,

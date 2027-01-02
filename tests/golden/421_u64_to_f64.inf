@@ -1,0 +1,20 @@
+// v0.4 wave 4 regression: exact unsigned u64 -> f64 (previously failed
+// closed with a diagnostic). The hi/lo split sequence must match the
+// interpreter's static_cast<double> exactly for values with nonzero high
+// halves, including boundary bit patterns.
+i32 main() {
+    u64 a = 18446744073709551615;        // 2^64 - 1
+    u64 b = 9223372036854775808;         // 2^63 (the sign boundary)
+    u64 c = 12345678901234567;
+    u64 d = 4294967296;                  // 2^32 (hi = 1, lo = 0)
+    f64 fa = a as f64;
+    f64 fb = b as f64;
+    f64 fc = c as f64;
+    f64 fd = d as f64;
+    i32 ok = 1;
+    if (fa != 1.8446744073709552e19) { ok = 0; }
+    if (fb != 9223372036854775808.0) { ok = 0; }
+    if (fc != 12345678901234568.0) { ok = 0; }
+    if (fd != 4294967296.0) { ok = 0; }
+    return ok;
+}

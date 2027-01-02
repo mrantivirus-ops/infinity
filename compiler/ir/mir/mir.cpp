@@ -693,8 +693,8 @@ private:
     std::size_t predecessorCount(const son::SNode& region) const;
     std::vector<ir::ValueId> mergeEdgeArgs(const son::SNode& owner, ir::NodeId from);
     std::vector<ir::ValueId> projectionArgs(const son::SNode& projection);
-    bool nodeReady(const son::SNode& n, const std::vector<ir::NodeId>& sched,
-                   const std::vector<bool>& done) const;
+    bool nodeReady(const son::SNode& n, const std::vector<bool>& done,
+                   std::size_t block) const;
 
     const son::SGraph& graph_;
     const semantic::FuncInfo& info_;
@@ -715,6 +715,15 @@ private:
     std::unordered_map<ir::NodeId, std::vector<UseSite>> users_;
     std::unordered_set<ir::NodeId> placing_;
     std::vector<std::vector<std::size_t>> succ_;
+    // Wave 4 measured optimization (Directive 001): dense sched-position
+    // index for emitBlocks' Kahn pass. Node ids are contractually dense
+    // (validated in checkBasics), so membership ("is this operand a not-yet-
+    // emitted node of THIS block's schedule?") is two O(1) array reads —
+    // the wave-3 pending() lambda rescanned the whole schedule per operand
+    // per candidate per emission (O(sched^2) per emission; 8.4 s of the
+    // measured stress compile). Same predicate, same emission order.
+    std::vector<std::uint32_t> schedBlockOfNode_;
+    std::vector<std::uint32_t> schedPosOfNode_;
     DomTree dom_;
 };
 
@@ -1299,15 +1308,21 @@ std::size_t FunctionLowering::assignedBlockOf(const son::SNode& n) const {
     return it == placeOf_.end() ? kNoBlock : it->second;
 }
 
-bool FunctionLowering::nodeReady(const son::SNode& n, const std::vector<ir::NodeId>& sched,
-                                  const std::vector<bool>& done) const {
+bool FunctionLowering::nodeReady(const son::SNode& n, const std::vector<bool>& done,
+                                  std::size_t block) const {
+    // Wave 4 (Directive 001): dense-index form of the wave-3 pending()
+    // lambda — a candidate is pending iff it is an entry of THIS block's
+    // schedule that is not emitted yet. Foreign/future-block operands are
+    // not in this schedule and never pending (identical semantics).
     const auto pending = [&](ir::NodeId candidate) {
-        for (std::size_t k = 0; k < sched.size(); ++k) {
-            if (!done[k] && sched[k] == candidate) {
-                return true;
-            }
+        const std::uint32_t r = static_cast<std::uint32_t>(candidate);
+        if (r == 0u || r >= schedBlockOfNode_.size()) {
+            return false;
         }
-        return false;
+        if (schedBlockOfNode_[r] != static_cast<std::uint32_t>(block)) {
+            return false;
+        }
+        return !done[schedPosOfNode_[r]];
     };
     for (const ir::NodeId d : n.data) {
         if (pending(d)) {
@@ -1330,6 +1345,14 @@ bool FunctionLowering::nodeReady(const son::SNode& n, const std::vector<ir::Node
 }
 
 bool FunctionLowering::emitBlocks() {
+    // Wave 4 (Directive 001): the dense sched-position index over all blocks
+    // (see nodeReady): a node appears in exactly one block's schedule
+    // (assignedBlockOf is unique), so the per-block fills partition the ids.
+    // kNoSchedBlock marks never-scheduled / not-yet-filled nodes — a foreign
+    // or future-block operand is never pending, exactly like the scan form.
+    constexpr std::uint32_t kNoSchedBlock = 0xFFFFFFFFu;
+    schedBlockOfNode_.assign(graph_.nodes.size() + 1u, kNoSchedBlock);
+    schedPosOfNode_.assign(graph_.nodes.size() + 1u, 0u);
     for (std::size_t b = 0; b < fn_->blocks.size(); ++b) {
         // Entry block: leading Param origin markers, one per function
         // parameter, in creation order (§32.3; the HIR convention).
@@ -1353,6 +1376,14 @@ bool FunctionLowering::emitBlocks() {
                 sched.push_back(n.id);
             }
         }
+        // Fill the dense sched-position index for this block (nodeReady's
+        // O(1) pending lookups; see the class declaration).
+        for (std::size_t k = 0; k < sched.size(); ++k) {
+            schedBlockOfNode_[static_cast<std::uint32_t>(sched[k])] =
+                static_cast<std::uint32_t>(b);
+            schedPosOfNode_[static_cast<std::uint32_t>(sched[k])] =
+                static_cast<std::uint32_t>(k);
+        }
         // Kahn scheduling with smallest-id priority: legal intra-block order
         // respecting data operands and the effect-token chain.
         std::vector<bool> done(sched.size(), false);
@@ -1360,7 +1391,7 @@ bool FunctionLowering::emitBlocks() {
         while (remaining > 0) {
             std::size_t pick = sched.size();
             for (std::size_t k = 0; k < sched.size(); ++k) {
-                if (!done[k] && nodeReady(*nodeAt(graph_, sched[k]), sched, done)) {
+                if (!done[k] && nodeReady(*nodeAt(graph_, sched[k]), done, b)) {
                     pick = k;
                     break;
                 }

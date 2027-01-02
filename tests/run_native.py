@@ -55,7 +55,7 @@ to completion exercising the natively supported subset. Skip reasons:
   - front-end rejection (expect exit 1 with a stderr diagnostic — no
     program execution on either path; the shared front end is already
     covered by tests/run_tests.py);
-  - interpreter runtime trap (expect exit 4, E6001/E6002): native behavior
+  - interpreter runtime trap without a native oracle (expect exit 4,
     observably differs (e.g. division by zero becomes SIGFPE) — recorded
     deviation, docs/decisions.md v0.4 native path contract;
   - negative diagnostic test whose oracle is the interpreter's own
@@ -64,8 +64,9 @@ to completion exercising the natively supported subset. Skip reasons:
     (extern return values the C standard leaves unspecified; recorded
     global-initializer HIR contract gap).
 
-Usage: python3 tests/run_native.py [./bin/infc] [--keep]
-  --keep   keep per-case artifact directories (built executables, the
+Usage: python3 tests/run_native.py [./bin/infc] [--keep] [--self-test]
+  --keep        keep per-case artifact directories
+  --self-test   verify the recorded classification logic only (no builds) (built executables, the
            smoke object) and print their paths. Default: no kept
            artifacts — each case gets its own tempfile.mkdtemp directory,
            removed when the case finishes.
@@ -99,7 +100,7 @@ TIMEOUT_SECONDS = 30  # mirrors tests/run_tests.py's per-invocation timeout
 EMULATED_EXTERNS = frozenset({"puts", "putchar", "strlen"})
 
 # ---------------------------------------------------------------------------
-# Recorded classification table (104 golden cases, wave 1 of the v0.4
+# Recorded classification table (117 golden cases as of wave 4; drift
 # milestone). Each entry was verified by reading the .inf source and its
 # .expect; the drift checks in classify() fail loudly if the recorded verdict
 # stops matching the actual .expect content, so the table cannot silently
@@ -115,11 +116,17 @@ REASON_FRONTEND = (
     "program execution on either path (shared front end, already covered "
     "by tests/run_tests.py)"
 )
-REASON_TRAP_DIV0 = (
-    "interpreter runtime trap E6001 'division by zero' (expect exit 4): the "
-    "native path observably raises SIGFPE instead of reporting the trap — "
-    "recorded deviation (docs/decisions.md v0.4 native path contract)"
-)
+# Wave 4 (docs/decisions.md "Wave 4"): the runtime shim's SIGFPE reporter
+# turns a native divide fault into the E6001-class diagnostic + exit 4, so
+# the division-by-zero trap became DIFFERENTIALLY COMPARABLE instead of a
+# recorded deviation: both vehicles must trap with the same exit (4) and the
+# native stderr must carry the recorded E600-substring contract (exactly the
+# .expect stderr field run_tests.py applies to the interpreter). The
+# interpreter-trap failure branch below is suppressed for these cases — both
+# vehicles trap BY DESIGN — and stdout equivalence still applies.
+TRAP_EQUIV_CASES = frozenset({
+    "110_div_by_zero_trap",
+})
 REASON_NEG_EXTERN = (
     "negative diagnostic test: the interpreter traps E6001 'unemulated "
     "extern' on getppid (expect exit 4); natively the extern resolves to "
@@ -166,6 +173,12 @@ RUNNABLE = frozenset({
     "410_f64_native", "411_f32_native", "412_str_fp_rodata",
     "413_i32_shift", "414_dyn_shift", "415_u32_to_f64",
     "416_call_args7", "417_i32_div",
+    # v0.4 wave 4 additions (docs/decisions.md wave records): the
+    # INT_MIN/-1 wrap at every width; the f64->i64 clamp; the exact
+    # u64->f64 split; the 8/16-bit native boundary (mov imm, narrow
+    # compares, byte/word division, narrow shifts, narrow IntToFp).
+    "419_div_min_wrap", "420_fptoint_clamp", "421_u64_to_f64",
+    "422_narrow_native", "423_bool_array",
 })
 
 DUMP_CASES = frozenset({
@@ -197,7 +210,6 @@ FRONTEND_REJECTION_CASES = frozenset({
 })
 
 TRAP_CASES = {
-    "110_div_by_zero_trap": REASON_TRAP_DIV0,
     "320_unemulated_extern": REASON_NEG_EXTERN,
 }
 
@@ -260,6 +272,16 @@ def classify(name: str, expect: dict, source_text: str) -> tuple[str, str]:
                 f"{name}: recorded front-end rejection but expect is "
                 f"exit {exit_!r} with stderr {expect.get('stderr')!r}")
         return "skip", REASON_FRONTEND
+    if name in TRAP_EQUIV_CASES:
+        if flags != ["--interpret"]:
+            raise TableDrift(
+                f"{name}: recorded trap-equivalence case but flags are "
+                f"{flags}")
+        if exit_ != 4 or "stderr" not in expect:
+            raise TableDrift(
+                f"{name}: recorded trap-equivalence case but expect is "
+                f"exit {exit_!r} with stderr {expect.get('stderr')!r}")
+        return "traprun", ""
     if name in TRAP_CASES:
         if exit_ != 4:
             raise TableDrift(
@@ -335,8 +357,13 @@ def excerpt(text: str, limit: int = 600) -> str:
 
 def run_native_case(compiler: pathlib.Path, case: pathlib.Path,
                     expect: dict, source: pathlib.Path,
-                    keep: bool) -> list[str]:
-    """Builds, executes, and compares one RUNNABLE case; returns failures."""
+                    keep: bool, trap_equiv: bool = False) -> list[str]:
+    """Builds, executes, and compares one RUNNABLE case; returns failures.
+
+    trap_equiv marks the wave-4 trap-equivalence cases (see
+    TRAP_EQUIV_CASES): both vehicles trap by design, so the interpreter-trap
+    failure branch is suppressed and the native side must additionally carry
+    the recorded E600-substring diagnostic on stderr."""
     failures: list[str] = []
     tmp = tempfile.mkdtemp(prefix=f"infc-native-{case.name}-")
     try:
@@ -371,6 +398,28 @@ def run_native_case(compiler: pathlib.Path, case: pathlib.Path,
                 f"--build reported success but produced no executable at "
                 f"{prog}")
             return failures
+        # Wave 4 hygiene gate (docs/decisions.md "Wave 4"): the recorded
+        # command report (IC23-PX §9.9 manifest-lite) must carry BOTH the
+        # linker command and the resolved tool identity line — previously
+        # no gate asserted either (the recorded wave-3 hygiene gap).
+        build_report = (build.stdout or "") + (build.stderr or "")
+        if "linker command:" not in build_report:
+            failures.append(
+                "the --build output does not record the linker command "
+                "note (IC23-PX §9.9 manifest-lite for development builds)")
+        else:
+            report_lines = [line for line in build_report.splitlines()
+                            if "linker command:" in line]
+            if report_lines and report_lines[-1].strip().endswith("-no-pie"):
+                # The command is the note's first line; the identity must be
+                # the report's next line (a nonempty, non-note line).
+                idx = build_report.find(report_lines[-1])
+                after = build_report[idx + len(report_lines[-1]):].lstrip("\n")
+                identity = after.splitlines()[0].strip() if after else ""
+                if not identity or "note[" in identity:
+                    failures.append(
+                        "the --build output records no linker identity line "
+                        "after the command note")
 
         # (2) execute the built program.
         native, err = run_command([str(prog)])
@@ -410,15 +459,15 @@ def run_native_case(compiler: pathlib.Path, case: pathlib.Path,
         # usage/ICE classification additionally requires an actual error
         # diagnostic on stderr; warnings/notes alone mean the program ran.
         interp_err = "error[" in (interp.stderr or "")
-        if interp.returncode in (2, 3) and interp_err:
+        if (not trap_equiv and interp.returncode in (2, 3) and interp_err):
             failures.append(
                 f"interpreter did not execute the program (exit "
                 f"{interp.returncode}; expect file {expect_path})\n"
                 f"       --- infc --interpret stderr ---\n"
                 f"       {excerpt(interp.stderr)}")
-        elif interp.returncode == 4 and (
+        elif (not trap_equiv and interp.returncode == 4 and (
                 "E6001" in (interp.stderr or "")
-                or "E6002" in (interp.stderr or "")):
+                or "E6002" in (interp.stderr or ""))):
             # A real interpreter trap carries the E6001/E6002 diagnostic on
             # stderr; a programmatic `return 4` also exits 4 with no trap
             # diagnostic (driver.cpp maps Completed -> the program's own
@@ -463,6 +512,22 @@ def run_native_case(compiler: pathlib.Path, case: pathlib.Path,
             failures.append(
                 f"native exit {native_exit} != interpreter exit "
                 f"{interp_exit} (differential equivalence, Design §44.6)")
+        # (d) wave-4 trap equivalence: the native divide fault must surface as
+        # the E600-class diagnostic on stderr with a NORMAL exit-4 status
+        # (the shim's SIGFPE reporter), matching the interpreter's trap class.
+        if trap_equiv:
+            # The native divide fault must surface as the E600-class
+            # diagnostic on stderr (a normal exit-4 status is asserted by
+            # (a) and the differential; the universal no-signal check above
+            # already fails any signal death).
+            want_stderr = expect.get("stderr")
+            native_stderr = native.stderr or ""
+            if want_stderr is not None and want_stderr not in native_stderr:
+                failures.append(
+                    f"native trap stderr {native_stderr!r} does not contain "
+                    f"the recorded diagnostic substring {want_stderr!r} "
+                    f"(expect file {expect_path}; interpreter trapped with "
+                    f"exit {interp_exit})")
         return failures
     finally:
         if keep:
@@ -520,21 +585,145 @@ def object_smoke(compiler: pathlib.Path, keep: bool) -> tuple[list[str],
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def self_test() -> int:
+    """Wave 4 hygiene gate (docs/decisions.md "Wave 4"): the recorded
+    classification logic has no self-test (the wave-3 hygiene gap). This
+    mode exercises classify() against synthetic expectations WITHOUT
+    building anything: table rows, the generic gate, and every drift guard.
+    """
+    failures: list[str] = []
+
+    def check(name: str, call, want: tuple[str, str]) -> None:
+        try:
+            got = call()
+        except TableDrift as exc:
+            failures.append(f"{name}: unexpected TableDrift: {exc}")
+            return
+        if got != want:
+            failures.append(
+                f"{name}: classify returned {got!r}, expected {want!r}")
+    checks = 0
+
+    runnable = {"flags": ["--interpret"], "exit": 0, "stdout": ""}
+    check("runnable row", lambda: classify("010_arith", runnable,
+                                           "i32 main() { return 0; }"),
+          ("run", ""))
+    dump = {"flags": ["--dump-mir"], "exit": 0}
+    check("dump row", lambda: classify("170_dump_tokens", dump, ""),
+          ("skip", REASON_DUMP))
+    reject = {"flags": ["--interpret"], "exit": 1, "stderr": "E300"}
+    check("front-end rejection", lambda: classify("120_syntax_error", reject,
+                                                 ""),
+          ("skip", REASON_FRONTEND))
+    trap = {"flags": ["--interpret"], "exit": 4, "stderr": "E600"}
+    check("trap equivalence row", lambda: classify("110_div_by_zero_trap",
+                                                   trap, ""),
+          ("traprun", ""))
+    generic_trap = {"flags": ["--interpret"], "exit": 4, "stderr": "E600"}
+    check("generic trap gate", lambda: classify("999_new_trap_case",
+                                                generic_trap, ""),
+          ("skip", "interpreter runtime trap (expect exit 4): native "
+           "behavior observably differs — recorded deviation"))
+    no_oracle = {"flags": ["--interpret"], "exit": 4}
+    check("exit-4 without stderr", lambda: classify("999_plain", no_oracle,
+                                                    ""),
+          ("skip", "expect exit 4 without a stderr expectation: "
+           "programmatic return vs trap needs source-verified "
+           "classification — add the case to the recorded table"))
+    extern = {"flags": ["--interpret"], "exit": 4, "stderr": "E600"}
+    check("extern trap row", lambda: classify("320_unemulated_extern", extern,
+                                              ""),
+          ("skip", REASON_NEG_EXTERN))
+    special = {"flags": ["--interpret"], "exit": 0}
+    check("special skip row", lambda: classify("371_fnptr_extern", special,
+                                               ""),
+          ("skip", REASON_PUTS_RETURN))
+    dump_flags = {"flags": ["--dump-ast"], "exit": 0}
+    check("generic non-interpret flags",
+          lambda: classify("999_dumpish", dump_flags, ""),
+          ("skip", REASON_DUMP))
+    bad_exit = {"flags": ["--interpret"], "exit": "done"}
+    check("generic non-int exit",
+          lambda: classify("999_weird", bad_exit, ""),
+          ("skip", "expect exit is not an integer — no executable observation"))
+    extern_src = "extern i32 getppid();\ni32 main() { return 0; }"
+    check("generic extern-beyond gate",
+          lambda: classify("999_externish",
+                           {"flags": ["--interpret"], "exit": 0}, extern_src),
+          ("skip", "extern beyond the interpreter-emulated set (getppid): "
+           "the interpreter traps E6001 so the differential oracle is "
+           "unavailable (natively the symbol resolves to real libc)"))
+    int_reject = {"flags": ["--interpret"], "exit": 1, "stderr": "E300"}
+    check("generic exit-1 stderr gate",
+          lambda: classify("999_rejectish", int_reject, ""),
+          ("skip", REASON_FRONTEND))
+    check("generic runnable fall-through",
+          lambda: classify("999_plain_runnable",
+                           {"flags": ["--interpret"], "exit": 7}, ""),
+          ("run", ""))
+
+    def drift(name: str, call) -> None:
+        try:
+            call()
+            failures.append(f"{name}: expected TableDrift, got a verdict")
+        except TableDrift:
+            pass
+
+    drift("runnable needs interpret flags",
+          lambda: classify("010_arith", {"flags": ["--dump-ast"], "exit": 0},
+                           ""))
+    drift("runnable needs int exit",
+          lambda: classify("010_arith", {"flags": ["--interpret"], "exit": True},
+                           ""))
+    drift("trap equiv needs exit 4",
+          lambda: classify("110_div_by_zero_trap",
+                           {"flags": ["--interpret"], "exit": 3, "stderr": "E600"},
+                           ""))
+    drift("trap row needs exit 4",
+          lambda: classify("320_unemulated_extern",
+                           {"flags": ["--interpret"], "exit": 5}, ""))
+    drift("dump row needs non-interpret flags",
+          lambda: classify("170_dump_tokens", {"flags": ["--interpret"],
+                                                "exit": 0}, ""))
+    drift("front-end rejection needs exit 1 + stderr",
+          lambda: classify("120_syntax_error",
+                           {"flags": ["--interpret"], "exit": 4}, ""))
+    drift("special skip needs interpret flags",
+          lambda: classify("371_fnptr_extern", {"flags": ["--dump-ast"],
+                                                "exit": 0}, ""))
+
+    if failures:
+        for failure in failures:
+            print(f"[FAIL] self-test: {failure}")
+        print(f"self-test: {len(failures)} failures")
+        return 1
+    print("self-test: classification table, generic gate, and drift "
+          "guards verified (20 checks)")
+    return 0
+
+
 def main() -> int:
     keep = False
     compiler_arg: str | None = None
+    self_test_mode = False
     for arg in sys.argv[1:]:
         if arg == "--keep":
             keep = True
+        elif arg == "--self-test":
+            self_test_mode = True
         elif arg.startswith("-"):
             print(f"native: unknown option {arg}")
-            print("usage: python3 tests/run_native.py [./bin/infc] [--keep]")
+            print("usage: python3 tests/run_native.py [./bin/infc] "
+                  "[--keep] [--self-test]")
             return 2
         elif compiler_arg is None:
             compiler_arg = arg
         else:
-            print("usage: python3 tests/run_native.py [./bin/infc] [--keep]")
+            print("usage: python3 tests/run_native.py [./bin/infc] "
+                  "[--keep] [--self-test]")
             return 2
+    if self_test_mode:
+        return self_test()
     compiler = pathlib.Path(compiler_arg) if compiler_arg else REPO / "bin" / "infc"
 
     if not compiler.exists() or not os.access(compiler, os.X_OK):
@@ -579,7 +768,8 @@ def main() -> int:
             skip_reasons.setdefault(reason, []).append(case.name)
             print(f"[skip] {case.name} — {reason}")
             continue
-        failures = run_native_case(compiler, case, expect, source, keep)
+        failures = run_native_case(compiler, case, expect, source, keep,
+                                    trap_equiv=(status == "traprun"))
         if failures:
             failed += 1
             print(f"[FAIL] {case.name}")

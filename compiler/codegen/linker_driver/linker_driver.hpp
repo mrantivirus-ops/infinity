@@ -59,11 +59,10 @@
 //   - All failures are reported through diag::DiagnosticEngine and return
 //     false; there are no printf-style error paths. No source position
 //     exists for a toolchain failure, so the reported span is the invalid
-//     span and renders as "<unknown>". diagnostics.hpp v0.4 defines no
-//     linker-driver code, so E4002 (IrLoweringError, the backend-chain
-//     error class) is borrowed following the recorded E3013 borrow
-//     precedent (docs/decisions.md v0.3 ledger); a dedicated diagnostic
-//     code remains an OPEN owner decision.
+//     span and renders as "<unknown>". Wave 4: toolchain/environment
+//     failures report the dedicated E4004 (ToolchainEnvironmentFailure,
+//     exit class 1 — not a compiler defect), replacing the recorded v0.4
+//     E4002 borrow (docs/decisions.md "Wave 4").
 //   - No deliberate throw paths: every C library call is exception-free
 //     and every failure is a diagnostic plus a false return. The popen
 //     FILE* is guarded by an RAII wrapper whose destructor calls pclose,

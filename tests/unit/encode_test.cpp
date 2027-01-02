@@ -1,7 +1,8 @@
 // Wave 1 x86_64 encoder unit tests (v0.4 native backend, integrated machine
-// code encoder; docs/decisions.md "v0.4 milestone": x86_64-sysv-elf profile,
-// ELF64 relocatable objects, static non-PIE link model, 32-bit relative
-// branches, no rel8 sizing pass).
+// code encoder; docs/decisions.md "v0.4 milestone" + "Wave 4":
+// x86_64-sysv-elf profile, ELF64 relocatable objects, static non-PIE link
+// model, branch relaxation — every in-range branch shrinks to its 2-byte
+// rel8 form and out-of-range branches keep rel32).
 // Contract basis: INFINITY Design Document v0.5 §33.12 (documented pseudo
 // expansion of vocabulary forms into encodings at final encoding), §38.4
 // (relocations: R_X86_64_64/R_X86_64_PLT32 forms), §27.3.6 (provenance),
@@ -324,11 +325,18 @@ INF_TEST(encode_shl_imm8) {
 // (7) Signed division path: DivS quotient rax, dividend rcx, divisor rcx
 // expands to
 //   mov rax, rcx    == 48 89 C8  (dividend into rax, MOV r/m64,r64)
-//   cqo             == 48 99      (REX.W + 99: sign-extend rax into rdx:rax)
+//   cmp rcx, -1     == 48 83 F9 FF (wave 4 wrap guard: divisor == -1)
+//   jne Ldiv        == 75 05      (rel8 after relaxation; Ldiv at +14)
+//   neg rax         == 48 F7 D8  (quotient = -dividend; exact for every
+//                                 divisor == -1 case incl. INT64_MIN wrap)
+//   jmp Ldone       == EB 05      (rel8; Ldone after idiv at +19)
+//   Ldiv: cqo       == 48 99      (REX.W + 99: sign-extend rax into rdx:rax)
 //   idiv rcx        == 48 F7 F9   (REX.W + F7 /7: ModRM = 11 111 001)
+//   Ldone: ret      == C3
 // per the §33.12 final-encoding expansion of the documented divs pseudo
 // (§33.8 descriptor: dividend/divisor explicit, quotient result, rax/rdx
-// implicit).
+// implicit) plus the wave-4 INT_MIN/-1 wrap guard (docs/decisions.md
+// "Wave 4": the interpreter's §32.7 wrap instead of hardware #DE).
 INF_TEST(encode_divs_expansion) {
     EncModule mod({instr(lir::LOp::DivS, {phys("rax"), phys("rcx"), phys("rcx")})});
     diag::DiagnosticEngine engine;
@@ -339,8 +347,10 @@ INF_TEST(encode_divs_expansion) {
         return;
     }
     expectBytes(obj->text,
-                {0x48, 0x89, 0xC8, 0x48, 0x99, 0x48, 0xF7, 0xF9, 0xC3},
-                "mov rax, rcx; cqo; idiv rcx; ret");
+                {0x48, 0x89, 0xC8, 0x48, 0x83, 0xF9, 0xFF, 0x75, 0x05,
+                 0x48, 0xF7, 0xD8, 0xEB, 0x05, 0x48, 0x99, 0x48, 0xF7,
+                 0xF9, 0xC3},
+                "mov rax, rcx; wrap guard; cqo; idiv rcx; ret");
 }
 
 // (8) Direct call rel32: E8 + rel32 placeholder (not pinned — the
@@ -382,11 +392,14 @@ INF_TEST(encode_call_plt32_reloc) {
     }
 }
 
-// (9) jmp rel32 == E9 + disp32 with a computed intra-function target:
-// blocks [Br ->2], [Unreachable], [Ret]. The branch (5 bytes, offset 0)
-// targets block 2 which starts at offset 7, so disp = 7 - (0+5) = 2:
-// E9 02 00 00 00, then ud2 (0F 0B), then ret (C3). 32-bit relative
-// branches only per the recorded v0.4 branch policy (no rel8 pass).
+// (9) jmp relaxation: blocks [Br ->2], [Unreachable], [Ret]. The
+// branch targets block 2 (the ret) which starts at byte 4 of the shrunk
+// layout; the 2-byte short form jmp rel8 (EB) has its displacement
+// measured to the instruction end (2), so disp = 4 - 2 = 2:
+// EB 02, then ud2 (0F 0B), then ret (C3). The wave-4 relaxation pass
+// (owner-delegated max-performance decision, docs/decisions.md "Wave 4")
+// shrinks every in-range branch to its rel8 form; a 3/4-byte-larger
+// region is required for the rel32 form (see test 9b).
 INF_TEST(encode_jmp_rel32) {
     std::vector<FInstr> body;
     body.push_back(instr(lir::LOp::Br, {blockLabel(2)}));
@@ -401,8 +414,52 @@ INF_TEST(encode_jmp_rel32) {
         return;
     }
     expectBytes(obj->text,
-                {0xE9, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B, 0xC3},
-                "jmp +2; ud2; ret");
+                {0xEB, 0x02, 0x0F, 0x0B, 0xC3},
+                "jmp rel8 +2; ud2; ret");
+}
+
+// (9b) Out-of-range displacement keeps the rel32 form: 13 movabs
+// instructions (10 bytes each) sit between the branch and its target
+// block, ending in an Unreachable. The branch occupies bytes [0,5), the
+// movs [5,135), ud2 at 135-136, the ret at 137; disp = 137 - 5 = 132 >
+// 127, so the branch stays E9 rel32 with disp 132 (0x84). Total 138.
+INF_TEST(encode_jmp_rel32_out_of_range) {
+    std::vector<FInstr> body;
+    body.push_back(instr(lir::LOp::Br, {blockLabel(2)}));
+    for (std::size_t i = 0; i < 13u; ++i) {
+        body.push_back(instr(lir::LOp::MovImm,
+                             {phys("rax"), intImm(0x1122334455667788LL)}));
+    }
+    body.push_back(instr(lir::LOp::Unreachable, {}));
+    // The harness appends the trailing Ret (block 2 starts there).
+    EncModule mod(std::move(body));
+    mod.fm.functions[0].blockCount = 3;
+    diag::DiagnosticEngine engine;
+    auto obj = encode(mod.fm, engine);
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    INF_CHECK_EQ(obj->text.size(), std::size_t{138});
+    if (obj->text.size() >= 5u) {
+        // jmp rel32, disp 132 (0x84 00 00 00) — NOT shrunk to rel8.
+        INF_CHECK_EQ(obj->text[0], std::uint8_t{0xE9});
+        INF_CHECK_EQ(obj->text[1], std::uint8_t{0x84});
+        INF_CHECK_EQ(obj->text[2], std::uint8_t{0x00});
+        INF_CHECK_EQ(obj->text[3], std::uint8_t{0x00});
+        INF_CHECK_EQ(obj->text[4], std::uint8_t{0x00});
+    }
+    if (obj->text.size() >= 7u) {
+        // First padding movabs: REX.W + B8 (movabs rax, imm64).
+        INF_CHECK_EQ(obj->text[5], std::uint8_t{0x48});
+        INF_CHECK_EQ(obj->text[6], std::uint8_t{0xB8});
+    }
+    if (obj->text.size() >= 137u) {
+        INF_CHECK_EQ(obj->text[135], std::uint8_t{0x0F});
+        INF_CHECK_EQ(obj->text[136], std::uint8_t{0x0B});
+        INF_CHECK_EQ(obj->text[137], std::uint8_t{0xC3});
+    }
 }
 
 // (10) ret == C3 and ud2 == 0F 0B.
@@ -743,10 +800,12 @@ INF_TEST(encode_zext_byte_rex_force) {
     expectBytes(obj->text, {0x40, 0x0F, 0xB6, 0xC6, 0xC3}, "movzx eax, sil + ret");
 }
 
-// (w3-5) Unsigned u32 -> f64: cvtsi2sd e32 (4) + test e32 (2) + jns rel32
-// (6) + addsd xmm0, [rip+disp32] (8) — the fixup label lands after the
-// addsd, so the jns displacement is 8; the .fpconst symbol holds 2^32
-// (0x41F0000000000000) and the addsd disp field carries the PCRel32 reloc.
+// (w3-5) Unsigned u32 -> f64: cvtsi2sd e32 (4) + test e32 (2) + jns
+// (2, relaxed rel8) + addsd xmm0, [rip+disp32] (8) — the fixup label
+// lands after the addsd, so the jns displacement stays 8 (the target and
+// the branch end both move back by the jns's own 4-byte shrink); the
+// .fpconst symbol holds 2^32 (0x41F0000000000000) and the addsd disp field
+// (offset 12) carries the PCRel32 reloc.
 INF_TEST(encode_inttofp_u32_fixup_sequence) {
     FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
     cvt.srcWidthBits = 32;
@@ -759,12 +818,12 @@ INF_TEST(encode_inttofp_u32_fixup_sequence) {
     expectBytes(obj->text,
                 {0xF2, 0x0F, 0x2A, 0xC0,              // cvtsi2sd xmm0, eax
                  0x85, 0xC0,                          // test eax, eax
-                 0x0F, 0x89, 0x08, 0x00, 0x00, 0x00,  // jns +8 (nonneg)
+                 0x79, 0x08,                          // jns +8 (nonneg, rel8)
                  0xF2, 0x0F, 0x58, 0x05, 0x00, 0x00, 0x00, 0x00,  // addsd [rip]
                  0xC3},                                 // ret
                 "u32 -> f64 fixup sequence");
     // One rodata constant (2^32) and one PCRel32 relocation at the addsd
-    // displacement field (offset 16), symbolIndex 1 (the shared table's
+    // displacement field (offset 12), symbolIndex 1 (the shared table's
     // single entry + the constant), addend -4.
     INF_CHECK_EQ(obj->rodata.size(), std::size_t{8});
     expectBytes(obj->rodata, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x41},
@@ -772,24 +831,47 @@ INF_TEST(encode_inttofp_u32_fixup_sequence) {
     INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
     if (obj->relocs.size() == 1u) {
         INF_CHECK_EQ(obj->relocs[0].section, ObjSection::Text);
-        INF_CHECK_EQ(obj->relocs[0].offset, std::uint64_t{16});
+        INF_CHECK_EQ(obj->relocs[0].offset, std::uint64_t{12});
         INF_CHECK_EQ(obj->relocs[0].symbolIndex, std::uint32_t{1});
         INF_CHECK(obj->relocs[0].kind == ObjRelocKind::PCRel32);
         INF_CHECK_EQ(obj->relocs[0].addend, std::int64_t{-4});
     }
 }
 
-// (w3-6) Unsigned u64 -> f64 fails closed with a diagnostic (recorded
-// ledger gap) instead of silently converting the bit pattern as signed.
-INF_TEST(encode_inttofp_u64_unsigned_fail_closed) {
+// (w3-6) Wave 4: unsigned u64 -> f64 uses the exact hi/lo split (closes
+// the recorded gap; see the encoder sequence comment). With dst xmm0 and
+// src rax the bytes are the 11-instruction window; the fpconst 2^32 is
+// referenced by the PCRel32 relocation (placeholder disp32 zero).
+INF_TEST(encode_inttofp_u64_exact_split) {
     FInstr cvt = instr(lir::LOp::IntToFp, {phys("xmm0"), phys("rax")});
     cvt.srcWidthBits = 64;
     cvt.srcUnsigned = true;
     EncModule mod({cvt});
     diag::DiagnosticEngine engine;
     auto obj = encode(mod.fm, engine);
-    INF_CHECK(obj == nullptr);
-    INF_CHECK(engine.hasErrors());
+    INF_CHECK(obj != nullptr);
+    INF_CHECK(!engine.hasErrors());
+    if (obj == nullptr) {
+        return;
+    }
+    expectBytes(obj->text,
+                {0x48, 0x81, 0xEC, 0x10, 0x00, 0x00, 0x00,  // sub rsp, 16
+                 0x48, 0x89, 0x04, 0x24,                    // mov [rsp], rax
+                 0x48, 0x89, 0x44, 0x24, 0x08,              // mov [rsp+8], rax
+                 0x48, 0xC1, 0x2C, 0x24, 0x20,              // shr qword [rsp], 32
+                 0xC7, 0x44, 0x24, 0x0C, 0x00, 0x00, 0x00, 0x00,  // mov dword [rsp+12], 0
+                 0xF2, 0x48, 0x0F, 0x2A, 0x04, 0x24,        // cvtsi2sd xmm0, qword [rsp]
+                 0xF2, 0x0F, 0x59, 0x05, 0x00, 0x00, 0x00, 0x00,  // mulsd xmm0, [rip+2^32]
+                 0xF2, 0x0F, 0x11, 0x04, 0x24,              // movsd [rsp], xmm0
+                 0xF2, 0x48, 0x0F, 0x2A, 0x44, 0x24, 0x08,  // cvtsi2sd xmm0, qword [rsp+8]
+                 0xF2, 0x0F, 0x58, 0x04, 0x24,              // addsd xmm0, [rsp]
+                 0x48, 0x81, 0xC4, 0x10, 0x00, 0x00, 0x00,  // add rsp, 16
+                 0xC3},                                     // ret
+                "u64 -> f64 exact split");
+    INF_CHECK_EQ(obj->rodata.size(), std::size_t{8});
+    expectBytes(obj->rodata, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x41},
+                "2^32 double bits");
+    INF_CHECK_EQ(obj->relocs.size(), std::size_t{1});
 }
 
 // (w3-7) The ALU immediate form rejects values outside the imm32 field

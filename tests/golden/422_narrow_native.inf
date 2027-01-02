@@ -1,0 +1,43 @@
+// v0.4 wave 4 regression: the 8/16-bit native boundary (previously failed
+// closed at MovImm/Cmp/Div/IntToFp/shifts). i8/i16 literals, comparisons,
+// signed and unsigned division, immediate and dynamic shifts, and the
+// int -> f64 conversion must match the interpreter on the native path.
+i32 main() {
+    i8 a = -7;
+    i8 d8 = 3;
+    i8 q8 = a / d8;              // -2
+    i8 m8 = a % d8;              // -1
+    i16 e = -300;
+    i16 d16 = 7;
+    i16 q16 = e / d16;           // -42
+    u8 u = 200;
+    u8 ud = 21;
+    u8 uq = u / ud;              // 9
+    u16 w = 60000;
+    u16 wd = 7;
+    u16 wq = w / wd;             // 8571
+    i8 s = 5;
+    i8 n = 2;
+    i8 sh = s << n;              // 20
+    i8 sh2 = s << 9;             // count 9 masks to 1 mod 8 -> 10
+    i8 shd = s << n;             // dynamic count form
+    i16 t = 1000;
+    i16 th = t << 4;             // 16000
+    bool cf = a < 0;               // the narrow compare drives a branch
+    f64 fa = a as f64;           // -7.0
+    f64 fu = u as f64;           // 200.0
+    i32 ok = 1;
+    if (q8 != -2) { ok = 0; }
+    if (m8 != -1) { ok = 0; }
+    if (q16 != -42) { ok = 0; }
+    if (uq != 9) { ok = 0; }
+    if (wq != 8571) { ok = 0; }
+    if (sh != 20) { ok = 0; }
+    if (sh2 != 10) { ok = 0; }
+    if (shd != 20) { ok = 0; }
+    if (th != 16000) { ok = 0; }
+    if (!cf) { ok = 0; }
+    if (fa != -7.0) { ok = 0; }
+    if (fu != 200.0) { ok = 0; }
+    return ok;
+}

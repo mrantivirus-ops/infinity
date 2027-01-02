@@ -1,0 +1,6 @@
+{
+  "flags": [
+    "--interpret"
+  ],
+  "exit": 1
+}

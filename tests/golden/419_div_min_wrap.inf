@@ -1,0 +1,28 @@
+// v0.4 wave 4 regression: the INT_MIN / -1 wrap at every width (i64/i32/
+// i16/i8). The interpreter defines the quotient as the operand-width wrap
+// (§32.7); the native path's divisor==-1 guard (neg) reproduces it exactly
+// where hardware idiv would raise #DE.
+i32 main() {
+    i64 a = -9223372036854775807 - 1;   // INT64_MIN
+    i64 b = -1;
+    i64 q64 = a / b;                      // wraps to INT64_MIN
+    i32 c = -2147483647 - 1;              // INT32_MIN
+    i32 b32 = -1;
+    i32 q32 = c / b32;                    // wraps to INT32_MIN
+    i16 e = -32768;
+    i16 b16 = -1;
+    i16 q16 = e / b16;                    // wraps to INT16_MIN
+    i8 f = -128;
+    i8 b8 = -1;
+    i8 q8 = f / b8;                       // wraps to INT8_MIN
+    i32 ok = 1;
+    if (q64 != a) { ok = 0; }
+    if (q32 != c) { ok = 0; }
+    if (q16 != e) { ok = 0; }
+    if (q8 != f) { ok = 0; }
+    // The remainder's algebraic expansion (a - (a/b)*b) must yield 0 for
+    // the wrap case under wrapping arithmetic.
+    i64 r64 = a % b;                       // 0
+    if (r64 != 0) { ok = 0; }
+    return ok;                             // 1 when every width wrapped
+}

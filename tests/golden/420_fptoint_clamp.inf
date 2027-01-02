@@ -1,0 +1,17 @@
+// v0.4 wave 4 regression: the f64 -> i64 clamp rule. The interpreter clamps
+// into the signed 64-bit range (d >= 2^63 -> INT64_MAX, d <= -2^63 ->
+// INT64_MIN, NaN -> 0); the native path's comisd/jae clamp guard reproduces
+// the positive bound where cvttsd2si saturates to 0x8000... instead.
+i32 main() {
+    f64 big = 1e300;
+    f64 small = -1e300;
+    f64 nan = 0.0 / 0.0;
+    i64 a = big as i64;       // INT64_MAX
+    i64 b = small as i64;     // INT64_MIN
+    i64 z = nan as i64;       // 0
+    i32 ok = 1;
+    if (a != 9223372036854775807) { ok = 0; }
+    if (b + 1 != -9223372036854775807) { ok = 0; }
+    if (z != 0) { ok = 0; }
+    return ok;
+}

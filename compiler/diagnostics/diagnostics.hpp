@@ -21,7 +21,10 @@ enum class Severity : std::uint8_t { Note, Warning, Error, Ice };
 //   3000-3999  semantic        (user input errors)
 //   4000-4999  IR lowering and verifiers (compiler defect class; Design §28.5
 //               treats a verification failure as a compiler defect, not a user
-//               program error)
+//               program error) — except 4004, the toolchain/ENVIRONMENT
+//               failure class (linker/platform-cc/object-write failures:
+//               not compiler defects; wave 4's dedicated code, replacing the
+//               recorded E4002 borrow — docs/decisions.md "Wave 4")
 //   6000-6999  interpreter used by the conformance test vehicle only
 enum class DiagCode : std::uint32_t {
     // Lexer
@@ -63,6 +66,11 @@ enum class DiagCode : std::uint32_t {
     IrVerificationFailed = 4001,
     IrLoweringError = 4002,
     BackendOwnerReserved = 4003,
+    // Wave 4: the dedicated toolchain/environment failure class — a missing
+    // linker/platform cc or an unwritable output path is not a compiler
+    // defect; reported at Error severity with exit class 1 (environment),
+    // replacing the recorded v0.4 E4002 borrow (docs/decisions.md "Wave 4").
+    ToolchainEnvironmentFailure = 4004,
     // Interpreter (test vehicle)
     InterpRuntimeTrap = 6001,
     InterpBadFunctionValue = 6002,  // v0.3: indirect call through a fn-ptr

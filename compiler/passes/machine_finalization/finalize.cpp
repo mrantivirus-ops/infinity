@@ -512,7 +512,18 @@ public:
                      const target::TargetMachine& machine, const ir::TypeTable& types,
                      const SymbolTable& symbols, diag::DiagnosticEngine& diags)
         : fn_(fn), layout_(layout), machine_(machine), types_(types),
-          symbols_(symbols), diags_(diags), rsp_(machine.registerByName("rsp")) {}
+          symbols_(symbols), diags_(diags), rsp_(machine.registerByName("rsp")) {
+        // Wave 4 measured optimization (Directive 001): raw-id index over the
+        // (immutable during rewrite) vreg table. physOf/widthOfVReg/
+        // widthBytes scanned the whole table per call (O(P*V) per function —
+        // measured 3.9 s on the 200-local stress compile); the index makes
+        // each lookup O(1) with identical results and failure paths.
+        for (const lir::VRegInfo& vreg : fn_.vregs) {
+            // emplace: first-wins, mirroring the linear scan's first match
+            // (ids are unique per the §33.6 contract; defensive parity).
+            vregIndex_.emplace(rawId(vreg.id), &vreg);
+        }
+    }
 
     [[nodiscard]] bool run(FFunction& out);
 
@@ -528,13 +539,7 @@ private:
     // Physical register of a virtual register (§33.2 state 2: post-RA LIR
     // contains no unassigned virtual register; unassigned -> fail closed).
     [[nodiscard]] ir::RegisterId physOf(ir::VRegId vreg, source::SourceSpan span) {
-        const lir::VRegInfo* info = nullptr;
-        for (const lir::VRegInfo& candidate : fn_.vregs) {
-            if (candidate.id == vreg) {
-                info = &candidate;
-                break;
-            }
-        }
+        const lir::VRegInfo* info = lookupVReg(vreg);
         if (info == nullptr) {
             (void)fail(span, "virtual register v" + std::to_string(rawId(vreg)) +
                                 " is not registered in the function");
@@ -552,12 +557,16 @@ private:
     // encoder's widening/narrowing forms where the register root carries no
     // width of its own).
     [[nodiscard]] std::uint16_t widthOfVReg(ir::VRegId vreg) const {
-        for (const lir::VRegInfo& candidate : fn_.vregs) {
-            if (candidate.id == vreg) {
-                return static_cast<std::uint16_t>(candidate.widthBits);
-            }
-        }
-        return 0u;
+        const lir::VRegInfo* info = lookupVReg(vreg);
+        return info == nullptr ? 0u
+                               : static_cast<std::uint16_t>(info->widthBits);
+    }
+
+    // Raw-id index backing for physOf/widthOfVReg/widthBytes (see the
+    // constructor).
+    [[nodiscard]] const lir::VRegInfo* lookupVReg(ir::VRegId vreg) const {
+        const auto it = vregIndex_.find(rawId(vreg));
+        return it == vregIndex_.end() ? nullptr : it->second;
     }
 
     // A register operand in either variant form (pre-RA vreg / phys).
@@ -574,12 +583,8 @@ private:
     }
 
     [[nodiscard]] std::uint32_t widthBytes(ir::VRegId vreg) const {
-        for (const lir::VRegInfo& candidate : fn_.vregs) {
-            if (candidate.id == vreg) {
-                return candidate.widthBits / 8u;
-            }
-        }
-        return 0u;
+        const lir::VRegInfo* info = lookupVReg(vreg);
+        return info == nullptr ? 0u : info->widthBits / 8u;
     }
 
     // Block ordinal (blocks are laid out in fn.blocks order; BlockLabel
@@ -1444,6 +1449,8 @@ private:
     diag::DiagnosticEngine& diags_;
     ir::RegisterId rsp_;
     std::unordered_map<std::uint32_t, std::uint32_t> ordinals_;
+    // Raw-id index over fn_.vregs (see the constructor; Directive 001).
+    std::unordered_map<std::uint32_t, const lir::VRegInfo*> vregIndex_;
     bool failed_ = false;
 };
 
