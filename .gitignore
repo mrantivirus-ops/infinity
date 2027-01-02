@@ -4,3 +4,12 @@ build/
 __pycache__/
 .cache/
 core
+.lean/
+.lake/
+.hol/
+*.dumpedheap
+verification/lean/.lake/
+verification/hol4/.hol/
+verification/hol4/*Theory.sig
+verification/hol4/*Theory.ui
+verification/hol4/*Theory.uo

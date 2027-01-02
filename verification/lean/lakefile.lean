@@ -10,7 +10,7 @@ InfinityVerification/Audit.lean. This project is part of the separate
 offline verification workflow (Part XXXIII 33.2): it is never invoked by
 the compiler, the linker, or any build of the compiler itself. -/
 
-package «infinity-verification» where
-  defaultTargets := #[`InfinityVerification]
+package «infinity-verification»
 
+@[default_target]
 lean_lib «InfinityVerification»

@@ -83,3 +83,21 @@
 | OB-LAY-002 | z3 (5.5.0) | verification/z3/vcs/vc-0006-union-layout.smt2 | unsat (expected unsat) | candidate | 2026-12-31 |
 | OB-LAY-003 | z3 (5.5.0) | verification/z3/vcs/vc-0007-array-layout.smt2 | unsat (expected unsat) | candidate | 2026-12-31 |
 | OB-DIST-001 | z3 (5.5.0) | verification/z3/vcs/vc-0008-distinct-layout.smt2 | unsat (expected unsat) | candidate | 2026-12-31 |
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-DIAG-001 | z3 (5.5.0) | verification/z3/vcs/vc-0003-error-budget.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0004-locate-totality.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-LAY-001 | z3 (5.5.0) | verification/z3/vcs/vc-0005-struct-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-LAY-002 | z3 (5.5.0) | verification/z3/vcs/vc-0006-union-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-LAY-003 | z3 (5.5.0) | verification/z3/vcs/vc-0007-array-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-DIST-001 | z3 (5.5.0) | verification/z3/vcs/vc-0008-distinct-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-* | lean4 (4.37.1) | verification/lean (10 PROVED-obligation reconstruction) | kernel-checked, axiom audit clean (53 theorems: only propext/Classical.choice/Quot.sound) | PROVED set | 2027-01-02 |
+| OB-HOL4-001 | hol4 (Trindemossen-2, git 95726d30) | verification/hol4/InfinityVerificationScript.sml | kernel-checked (7 theorems over the same models as Lean; correspondence = shared statement) | PROVED | 2027-01-02 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0002-span-bounds.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-SM-001 | z3 (5.5.0) | verification/z3/vcs/vc-0004-locate-totality.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-TT-002 | z3 (5.5.0) | verification/z3/vcs/vc-0001-prim-bit-widths.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-DIAG-001 | z3 (5.5.0) | verification/z3/vcs/vc-0003-error-budget.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-LAY-001 | z3 (5.5.0) | verification/z3/vcs/vc-0005-struct-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-LAY-002 | z3 (5.5.0) | verification/z3/vcs/vc-0006-union-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-LAY-003 | z3 (5.5.0) | verification/z3/vcs/vc-0007-array-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |
+| OB-DIST-001 | z3 (5.5.0) | verification/z3/vcs/vc-0008-distinct-layout.smt2 | unsat (expected unsat) | candidate | 2027-01-02 |

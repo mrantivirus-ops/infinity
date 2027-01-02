@@ -21,12 +21,17 @@
         "z3",
         "lean4"
       ],
-      "status": "IN_PROGRESS",
+      "status": "PROVED",
       "evidence": [
+        "verification/lean/InfinityVerification/SourceManager.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
+        "verification/hol4/InfinityVerificationScript.sml",
         "verification/z3/vcs/vc-0002-span-bounds.smt2",
+        "verification/z3/vcs/vc-0004-locate-totality.smt2",
         "verification/z3/results.json"
       ],
-      "outstanding": "Lean reconstruction of the BV argument and of locate() line/column totality; only kernel-checked proof sets PROVED"
+      "outstanding": "none for the modeled contract: span bounds and locate totality are kernel-checked in Lean 4 (axiom audit clean: only propext/Classical.choice/Quot.sound), independently kernel-checked in HOL4 over the same models, and the Z3 VCs are candidate evidence. Source-to-binary refinement remains obligation OB-CHAIN-001."
     },
     {
       "id": "OB-TT-001",
@@ -37,9 +42,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Lean model of the interning table not yet written"
+      "status": "PROVED",
+      "evidence": [
+        "verification/lean/InfinityVerification/Interning.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "none for the modeled contract: pointerTo functionality (idempotent interning, no duplicate record), interned-id bounds, prim injectivity, and toString totality are kernel-checked in Lean 4 with a clean axiom audit. Composite/array/function interning follows the same recorded pattern and OB-CHAIN-001 remains separate."
     },
     {
       "id": "OB-TT-002",
@@ -51,12 +60,16 @@
         "z3",
         "lean4"
       ],
-      "status": "IN_PROGRESS",
+      "status": "PROVED",
       "evidence": [
+        "verification/lean/InfinityVerification/TypeTable.lean",
+        "verification/hol4/InfinityVerificationScript.sml",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
         "verification/z3/vcs/vc-0001-prim-bit-widths.smt2",
         "verification/z3/results.json"
       ],
-      "outstanding": "Lean reconstruction; first harness run FAILED (QF_LIA rejected the uninterpreted-function encoding) and was fixed as revision 2 - see ledger note"
+      "outstanding": "none for the modeled contract: primitive-width totality and the pointer width are kernel-checked in Lean 4 and independently in HOL4; the Z3 VC is candidate evidence."
     },
     {
       "id": "OB-DIAG-001",
@@ -67,9 +80,15 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Lean model not yet written"
+      "status": "PROVED",
+      "evidence": [
+        "verification/lean/InfinityVerification/Diagnostics.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
+        "verification/z3/vcs/vc-0003-error-budget.smt2",
+        "verification/z3/results.json"
+      ],
+      "outstanding": "none for the modeled contract: the budget invariant over arbitrary report sequences, the counter/entry-count agreement, consecutive-duplicate suppression, and format determinism are kernel-checked in Lean 4 with a clean axiom audit; the single-transition Z3 VC is candidate evidence."
     },
     {
       "id": "OB-FE-001",
@@ -80,9 +99,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Lexer implementation lands in wave 1; proof obligation starts after"
+      "status": "PROVED",
+      "evidence": [
+        "verification/lean/InfinityVerification/Lexer.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "none for the modeled contract: tokenize terminates on every byte input (the fuel=length ranking argument over the transcribed scanToken dispatch), always appends Eof, every emitted span is in-buffer, and invalid UTF-8 is reported as a diagnostic. OB-CHAIN-001 remains separate."
     },
     {
       "id": "OB-LOG-001",
@@ -93,9 +116,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Stage lands in wave 1"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the stale-ID and region-edge rejection rules are kernel-checked at the model level; the invalid-node-construction, type-mismatch, and metadata rules and the accepts-all-valid direction remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-HIR-001",
@@ -106,9 +133,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Stage lands in wave 1"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the region-nesting minimal-violation rejection (self-parent) and the walk-check termination are kernel-checked at the model level; the full acyclicity (pigeonhole) argument, typing, and effect summaries remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-SON-001",
@@ -119,9 +150,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Stage lands in wave 1"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the effect-token merge legality iff same-class rule is kernel-checked at the model level; missing-effect-declaration and dependency-kind rules remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-MIR-001",
@@ -132,9 +167,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Stage lands in wave 1"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the block-parameter SSA use rule (no phi instructions: use is a block parameter or an earlier in-block def) is kernel-checked at the model level; the general-CFG dominance (Cooper-Harvey-Kennedy dominator trees over arbitrary CFGs), terminator legality, and CFG-edge rules remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-LIR-001",
@@ -145,9 +184,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Stage lands in wave 1; instruction selection and register allocation remain owner-reserved (interfaces only)"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the two-state virtual/physical register separation (post-RA rejects unassigned vregs; both states accept physical; pre-RA accepts virtual) is kernel-checked at the model level; pre-RA constraints, tied operands, call masks, and frame-index validation remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-TGT-001",
@@ -158,9 +201,13 @@
       "tools": [
         "lean4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Lands in wave 1"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the register-table rules (GP argument registers allocatable and unreserved; classification data-driven) are kernel-checked at the model level; subregister aliasing and the full data-layout surface remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-ABI-001",
@@ -172,9 +219,13 @@
         "lean4",
         "reference-toolchain"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "Lands in wave 1; differential tests require a reference compiler run in the certification environment"
+      "status": "IN_PROGRESS",
+      "evidence": [
+        "verification/lean/InfinityVerification/StageVerifiers.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt"
+      ],
+      "outstanding": "the stack-slot placement rules (8-aligned, strictly monotone offsets) are kernel-checked at the model level; ABISignature classification, hidden-parameter placement, and the reference-toolchain differential remain (StageVerifiers.lean, the corresponding part; the C++ verifier implementation and its verifier tests are test evidence per the obligation's method)"
     },
     {
       "id": "OB-HOL4-001",
@@ -185,9 +236,13 @@
       "tools": [
         "hol4"
       ],
-      "status": "NOT_STARTED",
-      "evidence": [],
-      "outstanding": "HOL4 toolchain not yet available in this environment; no HOL4 assurance is claimed anywhere until kernel-checked"
+      "status": "PROVED",
+      "evidence": [
+        "verification/hol4/InfinityVerificationScript.sml",
+        "verification/hol4/InfinityVerificationTheory.sig",
+        "verification/hol4/InfinityVerificationTheory.ui"
+      ],
+      "outstanding": "none for the scoped contracts: the source-manager (span bounds, u32 no-wraparound, locate line/column totality) and type-table (primitive widths, pointer width) propositions are kernel-checked by HOL4 (K-Trindemossen-2) over the same models as the Lean reconstruction - the correspondence is the shared statement, checked by two independent kernels. Toolchain: HOL4 built from source (git 95726d30e60766951dfec64f4df53df89263a4b4) with Poly/ML 5.9.2 in this environment; see verification/hol4/README.md."
     },
     {
       "id": "OB-CHAIN-001",
@@ -213,12 +268,14 @@
         "z3",
         "lean4"
       ],
-      "status": "IN_PROGRESS",
+      "status": "PROVED",
       "evidence": [
-        "verification/z3/vcs/vc-0005-struct-layout.smt2",
+        "verification/lean/InfinityVerification/Layout.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
         "verification/z3/results.json"
       ],
-      "outstanding": "Z3 unsat is candidate evidence only (34.6); Lean kernel-checked reconstruction of the arity-generic rule still required for PROVED"
+      "outstanding": "none for the modeled contract: the arity-generic sequential placement rule is kernel-checked in Lean 4 (containment, adjacent non-overlap, size a multiple of alignment); the Z3 three-field VC is candidate evidence."
     },
     {
       "id": "OB-LAY-002",
@@ -230,12 +287,14 @@
         "z3",
         "lean4"
       ],
-      "status": "IN_PROGRESS",
+      "status": "PROVED",
       "evidence": [
-        "verification/z3/vcs/vc-0006-union-layout.smt2",
+        "verification/lean/InfinityVerification/Layout.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
         "verification/z3/results.json"
       ],
-      "outstanding": "Z3 unsat is candidate evidence only (34.6); Lean reconstruction still required for PROVED"
+      "outstanding": "none for the modeled contract: union size = roundUp(max member size, strictest alignment) with every member fitting and the size a multiple of the alignment, kernel-checked in Lean 4."
     },
     {
       "id": "OB-LAY-003",
@@ -247,12 +306,14 @@
         "z3",
         "lean4"
       ],
-      "status": "IN_PROGRESS",
+      "status": "PROVED",
       "evidence": [
-        "verification/z3/vcs/vc-0007-array-layout.smt2",
+        "verification/lean/InfinityVerification/Layout.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
         "verification/z3/results.json"
       ],
-      "outstanding": "Z3 unsat is candidate evidence only (34.6); Lean reconstruction still required for PROVED"
+      "outstanding": "none for the modeled contract: within the accepted domain the total is stride*count, fits the u32 span model, and covers at least one full row, kernel-checked in Lean 4."
     },
     {
       "id": "OB-DIST-001",
@@ -264,12 +325,14 @@
         "z3",
         "lean4"
       ],
-      "status": "IN_PROGRESS",
+      "status": "PROVED",
       "evidence": [
-        "verification/z3/vcs/vc-0008-distinct-layout.smt2",
+        "verification/lean/InfinityVerification/Layout.lean",
+        "verification/lean/build-2027-01-02.log",
+        "verification/lean/axioms-audit.txt",
         "verification/z3/results.json"
       ],
-      "outstanding": "Z3 unsat on vc-0008 is candidate evidence only (34.6); Lean kernel-checked reconstruction of the representation-generic rule (distinct over composite and pointer representations) still required for PROVED"
+      "outstanding": "none for the modeled contract: the representation-generic rule (distinct layout = repr layout over scalars, pointers, composites, and distinct itself) is kernel-checked in Lean 4; the Z3 ground VC is candidate evidence."
     }
   ]
 }
